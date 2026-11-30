@@ -13146,8 +13146,133 @@ async function refreshItems() {
     showToast('本地商品列表已刷新', 'success');
 }
 
+const itemSyncPolls = new Map();
+
+function resolveActionButton(triggerButton, fallbackId) {
+    if (triggerButton && typeof triggerButton.closest === 'function') {
+        const closest = triggerButton.closest('button');
+        if (closest) return closest;
+    }
+    if (typeof event !== 'undefined' && event && event.target && typeof event.target.closest === 'function') {
+        const fromEvent = event.target.closest('button');
+        if (fromEvent) return fromEvent;
+    }
+    return fallbackId ? document.getElementById(fallbackId) : null;
+}
+
+function renderItemSyncProgress(accountId, job) {
+    const progressEl = document.getElementById('itemSyncProgress');
+    const syncAllBtn = document.getElementById('syncAllItemsBtn');
+    const busy = job && (job.status === 'pending' || job.status === 'running');
+
+    if (progressEl) {
+        if (job && job.message) {
+            progressEl.textContent = `[${accountId}] ${job.message}`;
+            progressEl.style.display = 'block';
+            progressEl.className = 'small mt-2 ' + (
+                job.status === 'failed' || job.status === 'cancelled'
+                    ? 'text-danger'
+                    : (job.status === 'completed' ? 'text-success' : 'text-primary')
+            );
+        } else {
+            progressEl.textContent = '';
+            progressEl.style.display = 'none';
+        }
+    }
+
+    if (syncAllBtn) {
+        if (busy) {
+            if (syncAllBtn.dataset.originalHtml === undefined) {
+                syncAllBtn.dataset.originalHtml = syncAllBtn.innerHTML;
+            }
+            syncAllBtn.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>同步中...';
+            syncAllBtn.disabled = true;
+        } else if (itemSyncPolls.size === 0 && syncAllBtn.dataset.originalHtml !== undefined) {
+            syncAllBtn.innerHTML = syncAllBtn.dataset.originalHtml;
+            syncAllBtn.disabled = false;
+            delete syncAllBtn.dataset.originalHtml;
+        }
+    }
+}
+
+function finishItemSyncPolling(accountId, state, job) {
+    clearTimeout(state.timer);
+    if (itemSyncPolls.get(accountId) === state) itemSyncPolls.delete(accountId);
+    renderItemSyncProgress(accountId, job);
+}
+
+async function pollItemSyncJob(accountId, state) {
+    if (itemSyncPolls.get(accountId) !== state) return;
+    if (authToken !== state.token) {
+        finishItemSyncPolling(accountId, state, {status: 'cancelled', message: ''});
+        return;
+    }
+
+    try {
+        const response = await fetch(
+            `${apiBase}/items/sync-jobs/${encodeURIComponent(accountId)}/${encodeURIComponent(state.jobId)}`,
+            { headers: { 'Authorization': `Bearer ${state.token}` } }
+        );
+        const data = await response.json();
+        if (!response.ok || !data.success || !data.job) {
+            if ([401, 403, 404].includes(response.status)) {
+                const message = data.detail || data.message || '无法查询商品同步任务，请查看系统日志';
+                finishItemSyncPolling(accountId, state, {status: 'failed', message});
+                showToast(message, 'warning');
+                return;
+            }
+            throw new Error(data.detail || data.message || '暂时无法查询同步进度');
+        }
+        if (authToken !== state.token) {
+            finishItemSyncPolling(accountId, state, {status: 'cancelled', message: ''});
+            return;
+        }
+
+        state.failures = 0;
+        const job = data.job;
+        renderItemSyncProgress(accountId, job);
+
+        // 完整分页列表落库完成后先刷新一次表格，让用户立即看到全部商品
+        if (job.list_complete && !state.refreshedOnListComplete) {
+            state.refreshedOnListComplete = true;
+            await refreshItemsData();
+        }
+
+        if (!['pending', 'running'].includes(job.status)) {
+            finishItemSyncPolling(accountId, state, job);
+            const result = job.result || {};
+            if (job.status === 'completed') {
+                const tone = result.detail_error ? 'warning' : 'success';
+                showToast(job.message || `成功同步 ${job.total_count || 0} 个商品`, tone);
+                await refreshItemsData();
+            } else {
+                showToast(job.message || '同步商品信息失败', 'danger');
+                if (result.partial || Number(job.total_count) > 0) {
+                    await refreshItemsData();
+                }
+            }
+            return;
+        }
+    } catch (error) {
+        if (authToken !== state.token) {
+            finishItemSyncPolling(accountId, state, {status: 'cancelled', message: ''});
+            return;
+        }
+        state.failures += 1;
+        renderItemSyncProgress(accountId, {
+            status: 'running',
+            message: '同步进度暂时无法获取，后台任务继续执行，正在重新查询…'
+        });
+    }
+
+    state.timer = setTimeout(
+        () => pollItemSyncJob(accountId, state),
+        Math.min(10000, 2000 * (state.failures + 1))
+    );
+}
+
 // 获取商品信息
-async function getAllItemsFromAccount() {
+async function getAllItemsFromAccount(triggerButton) {
     const cookieSelect = document.getElementById('itemCookieFilter');
     const selectedCookieId = cookieSelect.value;
     const pageNumber = parseInt(document.getElementById('pageNumber').value) || 1;
@@ -13163,10 +13288,12 @@ async function getAllItemsFromAccount() {
     }
 
     // 显示加载状态
-    const button = event.target;
-    const originalText = button.innerHTML;
+    const button = resolveActionButton(triggerButton, 'syncPageItemsBtn');
+    const originalText = button ? button.innerHTML : '';
+    if (button) {
     button.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>同步中...';
     button.disabled = true;
+    }
 
     try {
     const response = await fetch(`${apiBase}/items/get-by-page`, {
@@ -13199,13 +13326,15 @@ async function getAllItemsFromAccount() {
     showToast('同步商品信息失败', 'danger');
     } finally {
     // 恢复按钮状态
+    if (button) {
     button.innerHTML = originalText;
     button.disabled = false;
     }
+    }
 }
 
-// 获取所有页商品信息
-async function getAllItemsFromAccountAll() {
+// 获取所有页商品信息（后台任务 + 进度轮询，避免反代超时）
+async function getAllItemsFromAccountAll(triggerButton) {
     const cookieSelect = document.getElementById('itemCookieFilter');
     const selectedCookieId = cookieSelect.value;
 
@@ -13214,46 +13343,73 @@ async function getAllItemsFromAccountAll() {
     return;
     }
 
-    // 显示加载状态
-    const button = event.target;
-    const originalText = button.innerHTML;
-    button.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>同步中...';
-    button.disabled = true;
+    if (itemSyncPolls.has(selectedCookieId)) {
+    showToast('该账号正在后台同步商品，正在查询最新进度', 'info');
+    return;
+    }
+
+    const button = resolveActionButton(triggerButton, 'syncAllItemsBtn');
+    const state = {
+        jobId: null,
+        token: authToken,
+        failures: 0,
+        timer: null,
+        refreshedOnListComplete: false
+    };
+    itemSyncPolls.set(selectedCookieId, state);
+    if (button && button.dataset.originalHtml === undefined) {
+        button.dataset.originalHtml = button.innerHTML;
+    }
+    renderItemSyncProgress(selectedCookieId, {status: 'pending', message: '正在启动全量商品同步…'});
 
     try {
     const response = await fetch(`${apiBase}/items/get-all-from-account`, {
         method: 'POST',
         headers: {
         'Content-Type': 'application/json',
-        'Authorization': `Bearer ${authToken}`
+        'Authorization': `Bearer ${state.token}`
         },
         body: JSON.stringify({
-        cookie_id: selectedCookieId
+        cookie_id: selectedCookieId,
+        background: true
         })
     });
 
-    if (response.ok) {
-        const data = await response.json();
-        if (data.success) {
-        const message = data.total_pages ?
-            `成功同步 ${data.total_count} 个商品（共${data.total_pages}页），最新详情已更新` :
-            `成功同步商品信息，最新详情已更新`;
-        showToast(message, 'success');
-        // 刷新商品列表（保持筛选器选择）
-        await refreshItemsData();
-        } else {
-        showToast(data.message || '同步商品信息失败', 'danger');
-        }
+    let data = {};
+    try {
+        data = await response.json();
+    } catch (_) {
+        data = {};
+    }
+    if (authToken !== state.token) {
+        finishItemSyncPolling(selectedCookieId, state, {status: 'cancelled', message: ''});
+        return;
+    }
+
+    if (!response.ok || !data.success) {
+        throw new Error(data.detail || data.message || `HTTP ${response.status}`);
+    }
+
+    if (data.accepted && data.job) {
+        state.jobId = data.job.job_id;
+        renderItemSyncProgress(selectedCookieId, data.job);
+        showToast('全量商品同步已在后台启动，列表完成后会自动刷新', 'info');
+        state.timer = setTimeout(() => pollItemSyncJob(selectedCookieId, state), 1000);
     } else {
-        throw new Error(`HTTP ${response.status}`);
+        const message = data.message || (data.total_pages ?
+            `成功同步 ${data.total_count} 个商品（共${data.total_pages}页），最新详情已更新` :
+            `成功同步商品信息，最新详情已更新`);
+        finishItemSyncPolling(selectedCookieId, state, {status: 'completed', message});
+        showToast(message, 'success');
+        await refreshItemsData();
     }
     } catch (error) {
     console.error('同步商品信息失败:', error);
-    showToast('同步商品信息失败', 'danger');
-    } finally {
-    // 恢复按钮状态
-    button.innerHTML = originalText;
-    button.disabled = false;
+    const message = authToken === state.token ? (error.message || '同步商品信息失败') : '';
+    finishItemSyncPolling(selectedCookieId, state, {status: 'failed', message});
+    if (message) {
+        showToast(message, 'danger');
+    }
     }
 }
 

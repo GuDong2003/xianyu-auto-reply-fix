@@ -2,6 +2,7 @@
 
 import asyncio
 from contextlib import contextmanager
+import inspect
 import threading
 import time
 
@@ -16,6 +17,20 @@ _sync_accounts = set()
 
 class ItemSyncInProgress(RuntimeError):
     pass
+
+
+async def _emit_progress(on_progress, payload):
+    """安全回报同步进度，回调异常不中断商品同步主流程。"""
+    if not callable(on_progress):
+        return
+    try:
+        outcome = on_progress(payload)
+        if inspect.isawaitable(outcome):
+            await outcome
+    except asyncio.CancelledError:
+        raise
+    except Exception as exc:
+        logger.debug(f'商品同步进度回调异常（已忽略）: {exc}')
 
 
 @contextmanager
@@ -33,23 +48,25 @@ def item_sync_slot(cookie_id):
 
 async def sync_all_item_pages(
     runtime, database, page_size=20, max_pages=None, sync_item_details=False,
-    *, reconcile_listing=True,
+    *, reconcile_listing=True, on_progress=None,
 ):
     """补拉缺页，并在分页冲突时最多重取三轮；只对完整的一轮结果对账。"""
     page_size = normalize_item_list_page_size(page_size)
     page_sizes = (page_size, page_size, max(1, page_size // 2))
+    defer_details = callable(getattr(runtime, 'refresh_items_details', None))
     items = []
     seen_ids = set()
     pages = 0
     saved = 0
     attempts = 0
 
-    def result(success, error=None, unlisted_count=0):
+    def result(success, error=None, unlisted_count=0, **extra):
         return {
             'success': success, 'complete': success, 'partial': bool(items) and not success,
             'total_pages': pages, 'total_count': len(items), 'total_saved': saved,
             'items': items, 'unlisted_count': unlisted_count, 'attempts': attempts,
             **({'error': error} if error else {}),
+            **extra,
         }
 
     try:
@@ -65,9 +82,15 @@ async def sync_all_item_pages(
                 while True:
                     if max_pages is not None and pages >= max_pages:
                         return result(False, '达到同步页数上限，商品列表尚未完整，不更新下架状态')
-                    response = await runtime.get_item_list_info(
-                        pages + 1, current_page_size, sync_item_details=sync_item_details,
-                    )
+                    if defer_details:
+                        response = await runtime.get_item_list_info(
+                            pages + 1, current_page_size,
+                            sync_item_details=False, fetch_item_details=False,
+                        )
+                    else:
+                        response = await runtime.get_item_list_info(
+                            pages + 1, current_page_size, sync_item_details=sync_item_details,
+                        )
                     pages += 1
                     if not isinstance(response, dict) or response.get('success') is not True:
                         error = response.get('error') if isinstance(response, dict) else None
@@ -100,6 +123,22 @@ async def sync_all_item_pages(
                     has_next = response.get('has_next')
                     if has_next is not None and not isinstance(has_next, bool):
                         return result(False, '商品分页结束标记无效')
+                    logger.info(
+                        f'【{runtime.cookie_id}】商品全量同步第 {attempts} 轮第 {pages} 页：'
+                        f'本页 {len(current)} 条，累计 {len(items)} 条，'
+                        f'has_next={has_next}，total_count={expected_total}'
+                    )
+                    await _emit_progress(on_progress, {
+                        'stage': 'fetching',
+                        'total_pages': pages,
+                        'total_count': len(items),
+                        'expected_total': expected_total,
+                        'message': (
+                            f'正在同步第 {pages} 页（已获取 {len(items)}/{expected_total} 件商品）…'
+                            if expected_total is not None
+                            else f'正在同步第 {pages} 页（已获取 {len(items)} 件商品）…'
+                        ),
+                    })
                     if not current and has_next:
                         retry_reason = '商品分页为空但仍提示下一页，无法确认完整列表'
                         break
@@ -128,7 +167,61 @@ async def sync_all_item_pages(
                                 database.reconcile_item_listing(runtime.cookie_id, seen_ids, started_ns)
                                 if reconcile_listing else 0
                             )
-                            return result(True, unlisted_count=unlisted)
+                            extra = {}
+                            if defer_details and sync_item_details and items:
+                                detail_total = len(items)
+                                await _emit_progress(on_progress, {
+                                    'stage': 'details',
+                                    'list_complete': True,
+                                    'total_pages': pages,
+                                    'total_count': len(items),
+                                    'expected_total': expected_total,
+                                    'unlisted_count': unlisted,
+                                    'detail_total': detail_total,
+                                    'detail_processed': 0,
+                                    'detail_success': 0,
+                                    'message': f'商品列表已完整同步（共 {len(items)} 件），正在刷新详情 0/{detail_total}…',
+                                })
+
+                                async def _detail_progress(detail_update):
+                                    processed = int(detail_update.get('processed') or 0)
+                                    success_cnt = int(detail_update.get('success') or 0)
+                                    total_cnt = int(detail_update.get('total') or detail_total)
+                                    await _emit_progress(on_progress, {
+                                        'stage': 'details',
+                                        'list_complete': True,
+                                        'total_pages': pages,
+                                        'total_count': len(items),
+                                        'unlisted_count': unlisted,
+                                        'detail_total': total_cnt,
+                                        'detail_processed': processed,
+                                        'detail_success': success_cnt,
+                                        'message': f'商品列表已完整同步（共 {len(items)} 件），正在刷新详情 {processed}/{total_cnt}…',
+                                    })
+
+                                try:
+                                    detail_stats = await runtime.refresh_items_details(
+                                        items,
+                                        force_refresh=True,
+                                        on_progress=_detail_progress,
+                                    )
+                                    if isinstance(detail_stats, dict):
+                                        extra['detail_total'] = int(detail_stats.get('total', detail_total) or 0)
+                                        extra['detail_processed'] = int(
+                                            detail_stats.get('processed', extra['detail_total']) or 0
+                                        )
+                                        extra['detail_success'] = int(detail_stats.get('success', 0) or 0)
+                                except asyncio.CancelledError:
+                                    raise
+                                except Exception as detail_exc:
+                                    logger.warning(
+                                        f'【{runtime.cookie_id}】商品列表已完整同步，但详情刷新异常: {detail_exc}'
+                                    )
+                                    extra['detail_total'] = detail_total
+                                    extra['detail_processed'] = 0
+                                    extra['detail_success'] = 0
+                                    extra['detail_error'] = '商品列表已同步完成，但部分商品详情刷新失败'
+                            return result(True, unlisted_count=unlisted, **extra)
                     await asyncio.sleep(1)
 
                 if attempts == len(page_sizes):

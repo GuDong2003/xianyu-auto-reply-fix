@@ -1083,10 +1083,10 @@
                     <input type="number" class="form-control" id="pageNumber" placeholder="页码" min="1" value="1" style="width: 80px;">
                   </div>
                   <div class="d-flex gap-2">
-                    <button class="btn btn-success" onclick="getAllItemsFromAccount()">
+                    <button id="syncPageItemsBtn" class="btn btn-success" onclick="getAllItemsFromAccount(this)">
                       <i class="bi bi-download me-1"></i>同步指定页
                     </button>
-                    <button class="btn btn-warning" onclick="getAllItemsFromAccountAll()">
+                    <button id="syncAllItemsBtn" class="btn btn-warning" onclick="getAllItemsFromAccountAll(this)">
                       <i class="bi bi-collection me-1"></i>同步所有页
                     </button>
                     <button class="btn btn-primary" onclick="refreshItems()">
@@ -1106,6 +1106,7 @@
               </select>
             </div>
             <p class="text-muted small mb-0">完整同步所有页后，平台未返回的旧商品会标记为非在售并保留历史关联；分页失败不会更新下架状态。“刷新列表”只重载本地内容。</p>
+            <div id="itemSyncProgress" class="small text-primary mt-2" style="display: none;" aria-live="polite"></div>
 
           </div>
         </div>

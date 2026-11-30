@@ -42,6 +42,7 @@ from utils.xianyu_utils import trans_cookies
 from utils.image_utils import image_manager
 from utils.item_pagination import MAX_ITEM_LIST_PAGE_SIZE
 from utils.item_sync import ItemSyncInProgress, item_sync_slot
+from utils.item_sync_jobs import ItemSyncJobs
 from utils.item_polish_jobs import ItemPolishJobs
 from utils.static_assets import (
     etag_matches,
@@ -11864,9 +11865,74 @@ async def clear_logs(current_user: Dict[str, Any] = Depends(get_current_user)):
 
 # ==================== 商品管理API ====================
 
+item_sync_jobs = ItemSyncJobs()
+
+
+async def _execute_item_sync_all(cookie_id: str, cookies_str: str, on_progress=None):
+    """执行全量商品同步并确保会话始终关闭。"""
+    from XianyuAutoAsync import XianyuLive
+
+    xianyu_instance = XianyuLive(cookies_str, cookie_id, register_instance=False)
+    logger.info(f"开始同步账号 {cookie_id} 的所有商品信息和最新详情")
+    try:
+        if on_progress is None:
+            result = await xianyu_instance.get_all_items(sync_item_details=True)
+        else:
+            result = await xianyu_instance.get_all_items(
+                sync_item_details=True,
+                on_progress=on_progress,
+            )
+    finally:
+        await xianyu_instance.close_session()
+
+    if not result.get('success'):
+        return {
+            'success': False,
+            'complete': False,
+            'partial': result.get('partial', False),
+            'message': result.get('error') or '商品同步未完成，未更新下架状态',
+            'total_count': result.get('total_count', 0),
+            'total_pages': result.get('total_pages', 0),
+        }
+
+    total_count = result.get('total_count', 0)
+    total_pages = result.get('total_pages', 1)
+    unlisted_count = result.get('unlisted_count', 0)
+    message = f"成功同步 {total_count} 个商品（共{total_pages}页），{unlisted_count} 个历史商品标记为非在售"
+    payload = {
+        "success": True,
+        "message": message,
+        "complete": True,
+        "unlisted_count": unlisted_count,
+        "total_count": total_count,
+        "total_pages": total_pages,
+    }
+    if 'detail_total' in result:
+        detail_total = int(result.get('detail_total') or 0)
+        detail_processed = int(result.get('detail_processed', detail_total) or 0)
+        detail_success = int(result.get('detail_success') or 0)
+        payload.update({
+            'detail_total': detail_total,
+            'detail_processed': detail_processed,
+            'detail_success': detail_success,
+        })
+        if result.get('detail_error'):
+            payload['detail_error'] = result['detail_error']
+            payload['message'] = f"{message}；{result['detail_error']}"
+        elif detail_total > 0:
+            payload['message'] = f"{message}，详情刷新 {detail_success}/{detail_total}"
+
+    logger.info(f"成功同步账号 {cookie_id} 的 {total_count} 个商品（共{total_pages}页）")
+    return payload
+
+
 @app.post("/items/get-all-from-account")
-async def get_all_items_from_account(request: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """从指定账号获取所有商品信息"""
+async def get_all_items_from_account(
+    request: dict,
+    background: bool = False,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """从指定账号获取所有商品信息（支持后台异步执行以避免反代超时）"""
     try:
         cookie_id = request.get('cookie_id')
         if not cookie_id:
@@ -11883,42 +11949,41 @@ async def get_all_items_from_account(request: dict, current_user: Dict[str, Any]
         if not cookies_str:
             return {"success": False, "message": "账号cookie信息为空"}
 
-        # 创建XianyuLive实例，传入正确的cookie_id
-        from XianyuAutoAsync import XianyuLive
-        xianyu_instance = XianyuLive(cookies_str, cookie_id, register_instance=False)
+        run_in_background = bool(background or request.get('background'))
+        if run_in_background:
+            job = item_sync_jobs.start(
+                cookie_id,
+                current_user['user_id'],
+                lambda progress: _execute_item_sync_all(cookie_id, cookies_str, progress),
+            )
+            return {'success': True, 'accepted': True, 'job': job}
 
-        # 调用获取所有商品信息的方法（自动分页）并同步最新商品详情
-        logger.info(f"开始同步账号 {cookie_id} 的所有商品信息和最新详情")
-        try:
-            result = await xianyu_instance.get_all_items(sync_item_details=True)
-        finally:
-            await xianyu_instance.close_session()
-
-        if not result.get('success'):
-            return {
-                'success': False, 'complete': False, 'partial': result.get('partial', False),
-                'message': result.get('error') or '商品同步未完成，未更新下架状态',
-                'total_count': result.get('total_count', 0),
-                'total_pages': result.get('total_pages', 0),
-            }
-        else:
-            total_count = result.get('total_count', 0)
-            total_pages = result.get('total_pages', 1)
-            logger.info(f"成功同步账号 {cookie_id} 的 {total_count} 个商品（共{total_pages}页）")
-            return {
-                "success": True,
-                "message": f"成功同步 {total_count} 个商品（共{total_pages}页），{result.get('unlisted_count', 0)} 个历史商品标记为非在售",
-                "complete": True,
-                "unlisted_count": result.get('unlisted_count', 0),
-                "total_count": total_count,
-                "total_pages": total_pages
-            }
+        return await _execute_item_sync_all(cookie_id, cookies_str)
 
     except HTTPException:
         raise
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
     except Exception as e:
         logger.error(f"获取账号商品信息异常: {str(e)}")
         return {"success": False, "message": f"获取商品信息异常: {str(e)}"}
+
+
+@app.get("/items/sync-jobs/{cookie_id}/{job_id}")
+async def get_item_sync_job(
+    cookie_id: str,
+    job_id: str,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """查询指定账号的商品全量同步后台任务进度"""
+    cookie_id = _ensure_cookie_access(cookie_id, current_user)
+    try:
+        job = item_sync_jobs.get(job_id, cookie_id, current_user['user_id'])
+    except LookupError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except PermissionError as exc:
+        raise HTTPException(status_code=403, detail=str(exc)) from exc
+    return {'success': True, 'job': job}
 
 
 @app.post("/items/get-by-page")

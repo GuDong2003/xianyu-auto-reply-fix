@@ -9824,12 +9824,13 @@ class XianyuLive:
                 logger.warning(f"停止playwright时出错: {self._safe_str(e)}")
 
 
-    async def save_items_list_to_db(self, items_list, sync_item_details=False):
+    async def save_items_list_to_db(self, items_list, sync_item_details=False, fetch_item_details=True):
         """批量保存商品列表信息到数据库（并发安全）
 
         Args:
             items_list: 从get_item_list_info获取的商品列表
             sync_item_details: 是否同步已存在商品的最新详情
+            fetch_item_details: 是否在保存列表后立即通过浏览器抓取商品详情
         """
         try:
             from db_manager import db_manager
@@ -9911,8 +9912,8 @@ class XianyuLive:
                 logger.info(f"更新商品标题和价格: {update_count}/{len(batch_update_data)} 个")
                 saved_count += update_count
 
-            # 异步获取商品详情
-            if items_need_detail:
+            # 异步获取商品详情（全量分页同步阶段可延迟到列表完整后再统一刷新）
+            if fetch_item_details and items_need_detail:
                 from config import config
                 auto_fetch_config = config.get('ITEM_DETAIL', {}).get('auto_fetch', {})
 
@@ -9933,17 +9934,60 @@ class XianyuLive:
             logger.error(f"批量保存商品信息异常: {self._safe_str(e)}")
             return 0
 
-    async def _fetch_item_details(self, items_need_detail, force_refresh=False):
+    async def refresh_items_details(self, items_list, force_refresh=False, on_progress=None):
+        """在完整列表同步结束后统一刷新商品详情，避免分页中途被浏览器抓取阻塞。"""
+        items_need_detail = []
+        seen_ids = set()
+        for item in items_list or []:
+            if not isinstance(item, dict):
+                continue
+            item_id = str(item.get('id') or item.get('item_id') or '').strip()
+            if not item_id or item_id.startswith('auto_') or item_id in seen_ids:
+                continue
+            seen_ids.add(item_id)
+            items_need_detail.append({
+                'item_id': item_id,
+                'item_title': item.get('title') or item.get('item_title') or '',
+            })
+
+        if not items_need_detail:
+            return {'total': 0, 'processed': 0, 'success': 0, 'enabled': True}
+
+        from config import config
+        auto_fetch_config = config.get('ITEM_DETAIL', {}).get('auto_fetch', {})
+        if not auto_fetch_config.get('enabled', True):
+            logger.info(f"有 {len(items_need_detail)} 个商品待刷新详情，但自动获取功能已禁用")
+            return {'total': 0, 'processed': 0, 'success': 0, 'enabled': False}
+
+        action_text = '同步最新详情' if force_refresh else '获取缺失详情'
+        logger.info(f"列表同步完成后，准备为 {len(items_need_detail)} 个商品{action_text}...")
+        detail_success_count = await self._fetch_item_details(
+            items_need_detail,
+            force_refresh=force_refresh,
+            on_progress=on_progress,
+        )
+        logger.info(f"成功为 {detail_success_count}/{len(items_need_detail)} 个商品{action_text}")
+        return {
+            'total': len(items_need_detail),
+            'processed': len(items_need_detail),
+            'success': detail_success_count,
+            'enabled': True,
+        }
+
+    async def _fetch_item_details(self, items_need_detail, force_refresh=False, on_progress=None):
         """批量获取或同步商品详情
 
         Args:
             items_need_detail: 需要获取详情的商品列表
             force_refresh: 是否绕过缓存强制拉取最新详情
+            on_progress: 可选进度回调函数
 
         Returns:
             int: 成功获取详情的商品数量
         """
         success_count = 0
+        processed_count = 0
+        total_count = len(items_need_detail)
 
         try:
             from db_manager import db_manager
@@ -9957,8 +10001,28 @@ class XianyuLive:
             # 限制并发数量，避免对API服务器造成压力
             semaphore = asyncio.Semaphore(max_concurrent)
 
+            async def report_progress(succeeded: int):
+                nonlocal processed_count, success_count
+                processed_count += 1
+                success_count += succeeded
+                if not callable(on_progress):
+                    return
+                try:
+                    outcome = on_progress({
+                        'processed': processed_count,
+                        'success': success_count,
+                        'total': total_count,
+                    })
+                    if hasattr(outcome, '__await__'):
+                        await outcome
+                except asyncio.CancelledError:
+                    raise
+                except Exception as cb_err:
+                    logger.debug(f"商品详情进度回调异常（已忽略）: {self._safe_str(cb_err)}")
+
             async def fetch_single_item_detail(item_info):
                 async with semaphore:
+                    succeeded = 0
                     try:
                         item_id = item_info['item_id']
                         item_title = item_info['item_title']
@@ -9974,33 +10038,38 @@ class XianyuLive:
                             success = await self.save_item_detail_only(item_id, item_detail_text)
                             if success:
                                 logger.info(f"✅ 成功获取并保存商品详情: {item_id} - {item_title}")
-                                return 1
+                                succeeded = 1
                             else:
                                 logger.warning(f"❌ 获取详情成功但保存失败: {item_id}")
                         else:
                             logger.warning(f"❌ 未能获取商品详情: {item_id} - {item_title}")
 
-                        # 添加延迟，避免请求过于频繁
-                        await asyncio.sleep(retry_delay)
-                        return 0
+                        if not succeeded:
+                            # 添加延迟，避免请求过于频繁
+                            await asyncio.sleep(retry_delay)
 
+                    except asyncio.CancelledError:
+                        raise
                     except Exception as e:
                         logger.error(f"获取单个商品详情异常: {item_info.get('item_id', 'unknown')}, 错误: {self._safe_str(e)}")
-                        return 0
+                    await report_progress(succeeded)
+                    return succeeded
 
             # 并发获取所有商品详情
             tasks = [fetch_single_item_detail(item_info) for item_info in items_need_detail]
             results = await asyncio.gather(*tasks, return_exceptions=True)
 
-            # 统计成功数量
+            # 记录非预期任务异常；取消信号向上传递
             for result in results:
-                if isinstance(result, int):
-                    success_count += result
-                elif isinstance(result, Exception):
+                if isinstance(result, asyncio.CancelledError):
+                    raise result
+                if isinstance(result, Exception):
                     logger.error(f"获取商品详情任务异常: {result}")
 
             return success_count
 
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
             logger.error(f"批量获取商品详情异常: {self._safe_str(e)}")
             return success_count
@@ -18172,7 +18241,10 @@ class XianyuLive:
             self._unregister_instance()
             logger.info(f"【{self.cookie_id}】XianyuLive主程序已完全退出")
 
-    async def get_item_list_info(self, page_number=1, page_size=20, retry_count=0, sync_item_details=False):
+    async def get_item_list_info(
+        self, page_number=1, page_size=20, retry_count=0,
+        sync_item_details=False, fetch_item_details=True,
+    ):
         """获取商品信息，自动处理token失效的情况
 
         Args:
@@ -18180,6 +18252,7 @@ class XianyuLive:
             page_size (int): 每页数量，默认20
             retry_count (int): 重试次数，内部使用
             sync_item_details (bool): 是否同步已存在商品的最新详情
+            fetch_item_details (bool): 是否在当前页入库后立即抓取详情
         """
         if retry_count >= 4:  # 最多重试3次
             logger.error("获取商品信息失败，重试次数过多")
@@ -18260,10 +18333,16 @@ class XianyuLive:
                         if not isinstance(card, dict):
                             return {'success': False, 'error': '商品列表包含无效记录'}
                         card_data = card.get('cardData', {})
-                        if isinstance(card_data, dict) and str(card_data.get('id') or '').strip():
+                        detail_params = card_data.get('detailParams') if isinstance(card_data, dict) else None
+                        raw_item_id = ''
+                        if isinstance(card_data, dict):
+                            raw_item_id = str(card_data.get('id') or '').strip()
+                            if not raw_item_id and isinstance(detail_params, dict):
+                                raw_item_id = str(detail_params.get('itemId') or '').strip()
+                        if isinstance(card_data, dict) and raw_item_id:
                             # 提取商品基本信息
                             item_info = {
-                                'id': str(card_data.get('id') or '').strip(),
+                                'id': raw_item_id,
                                 'title': card_data.get('title', ''),
                                 'price': card_data.get('priceInfo', {}).get('price', ''),
                                 'price_text': card_data.get('priceInfo', {}).get('preText', '') + card_data.get('priceInfo', {}).get('price', ''),
@@ -18309,10 +18388,17 @@ class XianyuLive:
 
                     # 自动保存商品信息到数据库
                     if items_list:
-                        saved_count = await self.save_items_list_to_db(
-                            items_list,
-                            sync_item_details=sync_item_details,
-                        )
+                        if fetch_item_details:
+                            saved_count = await self.save_items_list_to_db(
+                                items_list,
+                                sync_item_details=sync_item_details,
+                            )
+                        else:
+                            saved_count = await self.save_items_list_to_db(
+                                items_list,
+                                sync_item_details=sync_item_details,
+                                fetch_item_details=False,
+                            )
                         logger.info(f"已将 {saved_count} 个商品信息保存到数据库")
                         if saved_count < len(items_list):
                             return {'success': False, 'error': '商品未完整保存，未更新下架状态'}
@@ -18358,6 +18444,7 @@ class XianyuLive:
                             page_size,
                             retry_count + 1,
                             sync_item_details=sync_item_details,
+                            fetch_item_details=fetch_item_details,
                         )
                     else:
                         logger.error(f"获取商品信息失败: {res_json}")
@@ -18371,16 +18458,18 @@ class XianyuLive:
                 page_size,
                 retry_count + 1,
                 sync_item_details=sync_item_details,
+                fetch_item_details=fetch_item_details,
             )
 
     async def get_all_items(
         self, page_size=20, max_pages=None, sync_item_details=False,
-        *, reconcile_listing=True,
+        *, reconcile_listing=True, on_progress=None,
     ):
         """自动补拉和重取在售列表，完整性校验通过后按需对账下架状态。"""
         return await sync_all_item_pages(
             self, db_manager, page_size, max_pages, sync_item_details,
             reconcile_listing=reconcile_listing,
+            on_progress=on_progress,
         )
 
     def _get_item_polish_module(self):

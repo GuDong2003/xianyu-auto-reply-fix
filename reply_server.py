@@ -43,6 +43,11 @@ from utils.image_utils import image_manager
 from utils.item_pagination import MAX_ITEM_LIST_PAGE_SIZE
 from utils.item_sync import ItemSyncInProgress, item_sync_slot
 from utils.item_polish_jobs import ItemPolishJobs
+from utils.static_assets import (
+    etag_matches,
+    get_bundled_app_css,
+    inject_admin_asset_versions,
+)
 from utils.notification_templates import validate_channel_templates
 from utils.product_sku import ProductSkuValidationError, normalize_sku_config
 from utils.time_utils import (
@@ -1331,6 +1336,47 @@ static_dir = os.path.join(os.path.dirname(__file__), 'static')
 if not os.path.exists(static_dir):
     os.makedirs(static_dir, exist_ok=True)
 
+@app.api_route('/static/css/app.css', methods=['GET', 'HEAD'], include_in_schema=False)
+async def bundled_app_css(request: Request):
+    """合并输出主样式表，避免浏览器串行 @import 多个子样式并规避单路径缓存/WAF 拦截。"""
+    bundle = get_bundled_app_css(static_dir)
+    if bundle is None:
+        raise HTTPException(status_code=404, detail='Stylesheet not found')
+
+    requested_version = request.query_params.get('v')
+    cache_control = (
+        'public, max-age=31536000, immutable'
+        if requested_version and requested_version == bundle.version
+        else 'no-cache'
+    )
+    if etag_matches(request.headers.get('if-none-match'), bundle.etag):
+        return Response(
+            status_code=304,
+            headers={
+                'Cache-Control': cache_control,
+                'ETag': bundle.etag,
+            },
+        )
+
+    headers = {
+        'Cache-Control': cache_control,
+        'ETag': bundle.etag,
+        'Content-Length': str(len(bundle.content)),
+    }
+    if request.method == 'HEAD':
+        return Response(
+            content=b'',
+            media_type='text/css; charset=utf-8',
+            headers=headers,
+        )
+
+    return Response(
+        content=bundle.content,
+        media_type='text/css; charset=utf-8',
+        headers=headers,
+    )
+
+
 app.mount('/static', StaticFiles(directory=static_dir), name='static')
 
 # 确保图片上传目录存在
@@ -1515,41 +1561,14 @@ async def admin_page():
     index_path = os.path.join(static_dir, 'index.html')
     if not os.path.exists(index_path):
         return HTMLResponse('<h3>No front-end found</h3>')
-    
-    # 获取静态文件的修改时间作为版本号，解决浏览器缓存问题
-    def get_file_version(file_path, default='1.0.0'):
-        """获取文件的版本号（基于修改时间）"""
-        if os.path.exists(file_path):
-            try:
-                mtime = os.path.getmtime(file_path)
-                return str(int(mtime))
-            except Exception as e:
-                logger.warning(f"获取文件 {file_path} 修改时间失败: {e}")
-        return default
-    
-    app_js_path = os.path.join(static_dir, 'js', 'app.js')
-    app_css_path = os.path.join(static_dir, 'css', 'app.css')
-    
-    js_version = get_file_version(app_js_path, '2.2.0')
-    css_version = get_file_version(app_css_path, '1.0.0')
-    
+
     try:
         with open(index_path, 'r', encoding='utf-8') as f:
-            html_content = f.read()
-            
-            # 替换 app.js 的版本号参数
-            js_pattern = r'/static/js/app\.js\?v=[^"\'\s>]+'
-            js_new_url = f'/static/js/app.js?v={js_version}'
-            if re.search(js_pattern, html_content):
-                html_content = re.sub(js_pattern, js_new_url, html_content)
-                logger.debug(f"已替换 app.js 版本号: {js_version}")
-            
-            # 为 app.css 添加或更新版本号参数
-            css_pattern = r'/static/css/app\.css(\?v=[^"\'\s>]+)?'
-            css_new_url = f'/static/css/app.css?v={css_version}'
-            html_content = re.sub(css_pattern, css_new_url, html_content)
-            
-            return HTMLResponse(html_content)
+            html_content = inject_admin_asset_versions(f.read(), static_dir)
+            return HTMLResponse(
+                html_content,
+                headers={'Cache-Control': 'no-cache'},
+            )
     except Exception as e:
         logger.error(f"读取或处理 index.html 失败: {e}")
         return HTMLResponse('<h3>Error loading page</h3>')

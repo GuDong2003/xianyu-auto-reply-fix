@@ -844,4 +844,5 @@ test_php_stats.py
 !tests/test_order_detail_headers.py
 !tests/test_order_history_range.py
 !tests/test_slider_handler_close.py
+!tests/test_static_assets.py
 !docs/maintenance-progress.md

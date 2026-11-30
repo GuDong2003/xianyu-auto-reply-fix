@@ -18418,10 +18418,24 @@ class XianyuLive:
                                 return {'success': False, 'error': '平台商品分页标记无法识别'}
                             break
                     if 'totalCount' in items_data:
+                        raw_total = items_data['totalCount']
+                        if isinstance(raw_total, bool):
+                            return {'success': False, 'error': '平台商品总数无法识别'}
                         try:
-                            pagination['total_count'] = int(items_data['totalCount'])
+                            parsed_total = int(raw_total)
                         except (TypeError, ValueError):
                             return {'success': False, 'error': '平台商品总数无法识别'}
+                        if parsed_total == 0:
+                            # 闲鱼 mtop.idle.web.xyh.item.list（如鱼小铺 isShopUser=1）
+                            # 常返回默认占位值 totalCount=0，不代表真实商品总数；
+                            # 按未提供总数处理，交由 nextPage 与页长判断是否继续翻页。
+                            if items_list or pagination.get('has_next') is True or page_number > 1:
+                                logger.debug(
+                                    f"【{self.cookie_id}】商品列表第 {page_number} 页返回占位 totalCount=0"
+                                    f"（本页 {len(items_list)} 条，has_next={pagination.get('has_next')}），按未提供总数处理"
+                                )
+                        else:
+                            pagination['total_count'] = parsed_total
 
                     return {
                         "success": True,

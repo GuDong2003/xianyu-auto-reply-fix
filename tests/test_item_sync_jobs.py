@@ -190,6 +190,105 @@ class ItemPageFallbackParsingTests(unittest.IsolatedAsyncioTestCase):
             {'sync_item_details': False, 'fetch_item_details': False},
         )
 
+    async def test_placeholder_zero_total_count_allows_full_61_item_yuxiaopu_sync(self):
+        self.enterContext(mock.patch('utils.item_sync.asyncio.sleep', new=mock.AsyncMock()))
+        self.enterContext(mock.patch.object(logger, '_log'))
+        all_ids = [f'shop-item-{i}' for i in range(1, 62)]
+        page_responses = []
+        for page_idx in range(4):
+            chunk = all_ids[page_idx * 20:(page_idx + 1) * 20]
+            page_responses.append({
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'cardList': [{'cardData': {'id': item_id, 'title': f'商品 {item_id}'}} for item_id in chunk],
+                    'nextPage': page_idx < 3,
+                    'totalCount': 0,
+                },
+            })
+
+        self.response.json.side_effect = page_responses
+        self.runtime.save_items_list_to_db.side_effect = lambda items, **kwargs: len(items)
+        self.database.mark_items_listed.side_effect = lambda cid, ids: len(list(ids))
+        self.database.reconcile_item_listing.return_value = 0
+
+        result = await sync_all_item_pages(self.runtime, self.database, page_size=20)
+        self.assertTrue(result['success'])
+        self.assertEqual(result['attempts'], 1)
+        self.assertEqual(result['total_pages'], 4)
+        self.assertEqual(result['total_count'], 61)
+        self.assertEqual([row['id'] for row in result['items']], all_ids)
+        self.database.reconcile_item_listing.assert_called_once()
+        self.assertEqual(self.database.reconcile_item_listing.call_args.args[1], set(all_ids))
+
+    async def test_placeholder_zero_total_count_handles_exact_page_multiple_empty_tail_and_empty_store(self):
+        self.enterContext(mock.patch('utils.item_sync.asyncio.sleep', new=mock.AsyncMock()))
+        self.enterContext(mock.patch.object(logger, '_log'))
+        self.runtime.save_items_list_to_db.side_effect = lambda items, **kwargs: len(items)
+        self.database.mark_items_listed.side_effect = lambda cid, ids: len(list(ids))
+        self.database.reconcile_item_listing.return_value = 0
+
+        # 场景 1：恰好 60 件（20 的整数倍），第 4 页为空且返回 totalCount=0
+        all_ids = [f'exact-{i}' for i in range(1, 61)]
+        self.response.json.side_effect = [
+            {
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'cardList': [{'cardData': {'id': item_id, 'title': item_id}} for item_id in all_ids[p * 20:(p + 1) * 20]],
+                    'nextPage': True,
+                    'totalCount': 0,
+                },
+            }
+            for p in range(3)
+        ] + [{
+            'ret': ['SUCCESS::调用成功'],
+            'data': {'cardList': [], 'nextPage': False, 'totalCount': 0},
+        }]
+        res_exact = await sync_all_item_pages(self.runtime, self.database, page_size=20)
+        self.assertTrue(res_exact['success'])
+        self.assertEqual(res_exact['total_count'], 60)
+        self.assertEqual(res_exact['total_pages'], 4)
+
+        # 场景 2：真正 0 件商品的空店（第 1 页为空、nextPage=False、totalCount=0）
+        self.database.reconcile_item_listing.reset_mock()
+        self.response.json.side_effect = [{
+            'ret': ['SUCCESS::调用成功'],
+            'data': {'cardList': [], 'nextPage': False, 'totalCount': 0},
+        }]
+        res_empty = await sync_all_item_pages(self.runtime, self.database, page_size=20)
+        self.assertTrue(res_empty['success'])
+        self.assertEqual(res_empty['total_count'], 0)
+        self.assertEqual(res_empty['total_pages'], 1)
+        self.database.reconcile_item_listing.assert_called_once()
+        self.assertEqual(self.database.reconcile_item_listing.call_args.args[1], set())
+
+    async def test_placeholder_zero_on_later_page_preserves_positive_total_shortfall_check_and_rejects_bool(self):
+        self.enterContext(mock.patch('utils.item_sync.asyncio.sleep', new=mock.AsyncMock()))
+        self.enterContext(mock.patch.object(logger, '_log'))
+        self.runtime.save_items_list_to_db.side_effect = lambda items, **kwargs: len(items)
+        self.database.mark_items_listed.side_effect = lambda cid, ids: len(list(ids))
+
+        # 布尔值 totalCount 仍被拒绝
+        for bad_total in (True, False):
+            self.response.json.side_effect = None
+            self.response.json.return_value = {
+                'ret': ['SUCCESS::调用成功'],
+                'data': {'cardList': [], 'nextPage': False, 'totalCount': bad_total},
+            }
+            bad_res = await self.runtime.get_item_list_info(1, 20)
+            self.assertFalse(bad_res.get('success', False))
+
+        # 第 1 页返回真实 totalCount=25，第 2 页空且 totalCount=0，仍须捕获少页而不误下架
+        page_1_cards = [{'cardData': {'id': f'p1-{i}', 'title': f'p1-{i}'}} for i in range(20)]
+        shortfall_round = [
+            {'ret': ['SUCCESS::调用成功'], 'data': {'cardList': page_1_cards, 'nextPage': True, 'totalCount': 25}},
+            {'ret': ['SUCCESS::调用成功'], 'data': {'cardList': [], 'nextPage': False, 'totalCount': 0}},
+        ]
+        self.response.json.side_effect = shortfall_round * 3
+        res_short = await sync_all_item_pages(self.runtime, self.database, page_size=20)
+        self.assertFalse(res_short['success'])
+        self.assertIn('总数不一致', res_short['error'])
+        self.database.reconcile_item_listing.assert_not_called()
+
 
 class ItemSyncJobsApiTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):

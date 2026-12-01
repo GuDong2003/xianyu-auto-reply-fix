@@ -1120,6 +1120,9 @@ class XianyuSliderStealth:
         self.last_browser_cookie_warmup_verification_hint = None
         self.last_browser_cookie_warmup_session_unready = False
         self._slider_refresh_mode = False
+        self._seeded_login_cookie_baseline = {}
+        self._pre_login_cookie_baseline = {}
+        self._active_slider_cookie_baseline = {}
         self.risk_session_id = None
         self.risk_trigger_scene = None
         self._password_slider_runtime_hardened = False
@@ -1638,6 +1641,9 @@ class XianyuSliderStealth:
         current_cookies: Dict[str, str],
         fallback_page=None,
     ) -> Tuple[bool, str]:
+        if self._has_explicit_slider_failure_feedback():
+            return False, ""
+
         feedback = self.last_verification_feedback or {}
         feedback_source = str(feedback.get("source") or "")
         accepted_sources = {
@@ -1655,22 +1661,29 @@ class XianyuSliderStealth:
         if not monitor_page:
             return False, ""
 
+        monitor_url = self._safe_page_url(monitor_page)
+        page_has_slider = self._page_has_slider(monitor_page)
+        page_has_login_form = self._page_has_login_form(monitor_page)
+        page_looks_verify = self._page_looks_like_verification(monitor_page)
+
+        if page_has_slider or page_has_login_form:
+            return False, ""
+
         try:
             if self._check_login_success_by_element(monitor_page):
                 return True, "登录成功元素已出现，接受无 Cookie 变更的软成功"
         except Exception:
             pass
 
-        monitor_url = self._safe_page_url(monitor_page)
-        page_has_slider = self._page_has_slider(monitor_page)
-        page_looks_verify = self._page_looks_like_verification(monitor_page)
-
-        if feedback_source in accepted_sources and not page_has_slider and not page_looks_verify:
+        if feedback_source in accepted_sources and not page_looks_verify:
             return True, f"页面已脱离验证态({feedback_source})，接受软成功"
 
-        if self._has_completed_login_cookies(current_cookies) and not page_has_slider:
-            if not page_looks_verify or self._is_logged_in_url(monitor_url):
-                return True, "关键登录 Cookie 已完整，且页面已脱离滑块态"
+        if (
+            self._has_completed_login_cookies(current_cookies)
+            and self._has_fresh_login_cookies_since_baseline(current_cookies)
+            and (not page_looks_verify or self._is_logged_in_url(monitor_url))
+        ):
+            return True, "关键登录 Cookie 已刷新且完整，且页面已脱离滑块态"
 
         return False, ""
 
@@ -2567,10 +2580,38 @@ class XianyuSliderStealth:
             logger.warning(f"【{self.pure_user_id}】加载历史数据失败: {e}")
             return []
     
+    def _is_trusted_learning_success_record(self, record: Dict[str, Any]) -> bool:
+        """过滤历史假成功/未确认 Cookie 刷新的记录，防止旧污染样本继续误导轨迹学习与风险门控。"""
+        if not isinstance(record, dict) or not record.get("success"):
+            return False
+
+        verification_result = record.get("verification_result") or {}
+        if not isinstance(verification_result, dict):
+            return True
+
+        if verification_result.get("soft_success") is True:
+            return False
+        if verification_result.get("cookie_refresh_confirmed") is False:
+            return False
+
+        feedback = verification_result.get("feedback") or {}
+        if isinstance(feedback, dict):
+            source = str(feedback.get("source") or "").strip().lower()
+            if source in {"context_login_confirmed", "soft_success_cookie_pending"}:
+                return False
+
+        return True
+
     def _get_learning_history_with_fallback(self, reference_distance: Optional[float] = None,
                                             limit: int = 24) -> List[Dict[str, Any]]:
         """Cold-start fallback: reuse recent success samples from the same headless profile."""
-        history = self._load_success_history()
+        raw_history = self._load_success_history()
+        history = [r for r in raw_history if self._is_trusted_learning_success_record(r)]
+        filtered_out = len(raw_history) - len(history)
+        if filtered_out > 0:
+            logger.info(
+                f"【{self.pure_user_id}】已忽略 {filtered_out} 条不可信/上下文放宽类历史成功样本，剩余 {len(history)} 条"
+            )
         if len(history) >= 3 or not self._use_headless_stable_profile():
             return history
 
@@ -2595,7 +2636,7 @@ class XianyuSliderStealth:
                         continue
 
                     for record in raw_records:
-                        if not isinstance(record, dict) or not record.get("success"):
+                        if not self._is_trusted_learning_success_record(record):
                             continue
                         if not self._is_learning_sample_scene_compatible(history_path, record):
                             continue
@@ -2757,7 +2798,7 @@ class XianyuSliderStealth:
             if len(recent) >= threshold:
                 recent_successes = 0
                 for record in self._load_success_history():
-                    if not isinstance(record, dict) or not record.get('success'):
+                    if not self._is_trusted_learning_success_record(record):
                         continue
                     ts = record.get('timestamp')
                     if isinstance(ts, (int, float)) and now - float(ts) <= window_seconds:
@@ -3635,6 +3676,18 @@ class XianyuSliderStealth:
         '_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 'unb', 'sgcookie',
         'uc1', 'uc3', 'uc4', 'csg', 'sn',
     }
+    # 强认证会话 Cookie 字段（仅在真实登录/验证通过后才应新增或变化，排除匿名可轮换的 _m_h5_tk 和风控 x5secdata）
+    _AUTH_SESSION_FRESHNESS_COOKIE_FIELDS = (
+        'havana_lgc2_77',
+        'cookie2',
+        'sgcookie',
+        'csg',
+        'unb',
+        'uc1',
+        'uc3',
+        'uc4',
+        'sn',
+    )
     _PROTECTED_SESSION_COOKIE_FIELDS = (
         'unb',
         'sgcookie',
@@ -4707,6 +4760,39 @@ class XianyuSliderStealth:
         )
         return any(cookie_dict.get(key) for key in companion_keys)
 
+    def _get_stale_cookie_baseline(self) -> Dict[str, str]:
+        pre_login = getattr(self, '_pre_login_cookie_baseline', None)
+        if pre_login:
+            return dict(pre_login)
+        seeded = getattr(self, '_seeded_login_cookie_baseline', None)
+        if seeded:
+            return dict(seeded)
+        return {}
+
+    def _has_fresh_login_cookies_since_baseline(
+        self,
+        cookie_dict: Dict[str, str],
+        baseline: Optional[Dict[str, str]] = None,
+    ) -> bool:
+        effective_baseline = baseline if baseline is not None else self._get_stale_cookie_baseline()
+        if not effective_baseline:
+            return True
+
+        current = cookie_dict or {}
+        for field in self._AUTH_SESSION_FRESHNESS_COOKIE_FIELDS:
+            new_val = current.get(field)
+            if new_val and new_val != effective_baseline.get(field):
+                return True
+        return False
+
+    def _has_explicit_slider_failure_feedback(self) -> bool:
+        feedback = getattr(self, 'last_verification_feedback', None) or {}
+        status = str(feedback.get('status') or '').strip().lower()
+        source = str(feedback.get('source') or '').strip().lower()
+        if status == 'hard_block':
+            return True
+        return status == 'failure' and source in {'keyword', 'selector', 'fail_code'}
+
     def _is_logged_in_url(self, url: str) -> bool:
         current_url = str(url or '')
         if not current_url:
@@ -5064,6 +5150,8 @@ class XianyuSliderStealth:
                                           timeout_seconds: float = 8.0):
         if context:
             context.clear_cookies()
+        self._seeded_login_cookie_baseline = {}
+        self._pre_login_cookie_baseline = {}
 
         if clear_storage:
             cleared_pages = self._clear_page_storage_state(context, page)
@@ -5372,18 +5460,30 @@ class XianyuSliderStealth:
         monitor_page = self._select_monitor_page(context, fallback_page)
         cookie_dict = self._snapshot_context_cookies(context, page=monitor_page)
         pending_identity_markers = self._detect_pending_identity_verification_cookie_state(cookie_dict)
+        stale_cookie_baseline = self._get_stale_cookie_baseline()
+        cookies_refreshed_since_baseline = self._has_fresh_login_cookies_since_baseline(
+            cookie_dict,
+            stale_cookie_baseline,
+        )
+
+        monitor_has_slider = False
+        monitor_has_login_form = False
+        monitor_looks_verification = False
+        monitor_url = ''
 
         if monitor_page:
             try:
-                current_url = self._safe_page_url(monitor_page)
-                page_has_slider = self._page_has_slider(monitor_page)
-                page_looks_verification = self._page_looks_like_verification(monitor_page)
+                monitor_url = self._safe_page_url(monitor_page)
+                monitor_has_slider = self._page_has_slider(monitor_page)
+                monitor_has_login_form = self._page_has_login_form(monitor_page)
+                monitor_looks_verification = self._page_looks_like_verification(monitor_page)
                 if (
                     self._check_login_success_by_element(monitor_page) and
                     self._has_completed_login_cookies(cookie_dict) and
-                    self._is_logged_in_url(current_url) and
-                    not page_has_slider and
-                    not page_looks_verification and
+                    self._is_logged_in_url(monitor_url) and
+                    not monitor_has_slider and
+                    not monitor_has_login_form and
+                    not monitor_looks_verification and
                     not pending_identity_markers
                 ):
                     logger.success(f"【{self.pure_user_id}】✅ 当前监控页面已确认登录成功")
@@ -5394,21 +5494,28 @@ class XianyuSliderStealth:
         if not self._has_completed_login_cookies(cookie_dict):
             return False, monitor_page, cookie_dict
 
-        pending_identity_markers = self._detect_pending_identity_verification_cookie_state(cookie_dict)
         if monitor_page:
-            current_url = self._safe_page_url(monitor_page)
-            page_has_slider = self._page_has_slider(monitor_page)
-            page_looks_verification = self._page_looks_like_verification(monitor_page)
             if (
-                self._is_logged_in_url(current_url) and
-                not page_has_slider and
-                not page_looks_verification and
-                not pending_identity_markers
+                self._is_logged_in_url(monitor_url) and
+                not monitor_has_slider and
+                not monitor_has_login_form and
+                not monitor_looks_verification and
+                not pending_identity_markers and
+                cookies_refreshed_since_baseline
             ):
                 logger.success(
-                    f"【{self.pure_user_id}】✅ 检测到上下文已登录，当前URL: {current_url}"
+                    f"【{self.pure_user_id}】✅ 检测到上下文已登录，当前URL: {monitor_url}"
                 )
                 return True, monitor_page, cookie_dict
+
+        # 监控页仍停留在滑块或登录表单且关键认证 Cookie 相比基线毫无刷新时，
+        # 禁止通过新开 /im 标签页把预注入的过期 Cookie 误判为“已登录”。
+        if (monitor_has_slider or monitor_has_login_form) and not cookies_refreshed_since_baseline:
+            logger.debug(
+                f"【{self.pure_user_id}】监控页仍处于"
+                f"{'滑块验证' if monitor_has_slider else '登录表单'}状态且认证 Cookie 未刷新，跳过新开页面探测"
+            )
+            return False, monitor_page, cookie_dict
 
         probe_page = None
         try:
@@ -5419,31 +5526,40 @@ class XianyuSliderStealth:
             probe_cookies = self._snapshot_context_cookies(context, page=probe_page)
             probe_url = self._safe_page_url(probe_page)
             probe_has_slider = self._page_has_slider(probe_page)
+            probe_has_login_form = self._page_has_login_form(probe_page)
             probe_looks_verification = self._page_looks_like_verification(probe_page)
             probe_pending_identity_markers = self._detect_pending_identity_verification_cookie_state(probe_cookies)
+            probe_cookies_refreshed = self._has_fresh_login_cookies_since_baseline(
+                probe_cookies,
+                stale_cookie_baseline,
+            )
+            monitor_still_blocked = monitor_has_slider or monitor_has_login_form or monitor_looks_verification
             if (
                 self._check_login_success_by_element(probe_page) and
                 self._has_completed_login_cookies(probe_cookies) and
                 self._is_logged_in_url(probe_url) and
                 not probe_has_slider and
+                not probe_has_login_form and
                 not probe_looks_verification and
-                not probe_pending_identity_markers
+                not probe_pending_identity_markers and
+                (not monitor_still_blocked or probe_cookies_refreshed)
             ):
                 logger.success(f"【{self.pure_user_id}】✅ 通过探测页面确认登录成功")
-                return True, probe_page, probe_cookies
+                return True, monitor_page or fallback_page, probe_cookies
 
-            probe_has_slider = self._page_has_slider(probe_page)
-            probe_looks_verification = self._page_looks_like_verification(probe_page)
-            probe_pending_identity_markers = self._detect_pending_identity_verification_cookie_state(probe_cookies)
             if (
+                not monitor_has_slider and
+                not monitor_has_login_form and
                 self._has_completed_login_cookies(probe_cookies) and
                 self._is_logged_in_url(probe_url) and
                 not probe_has_slider and
+                not probe_has_login_form and
                 not probe_looks_verification and
-                not probe_pending_identity_markers
+                not probe_pending_identity_markers and
+                probe_cookies_refreshed
             ):
                 logger.success(f"【{self.pure_user_id}】✅ 通过探测页面URL和Cookie确认登录成功")
-                return True, probe_page, probe_cookies
+                return True, monitor_page or fallback_page, probe_cookies
         except Exception as e:
             logger.debug(f"【{self.pure_user_id}】探测上下文登录状态失败: {e}")
         finally:
@@ -5705,12 +5821,13 @@ class XianyuSliderStealth:
         if self.last_login_error and self.last_login_error != pending_identity_error_before:
             return None
 
+        done_scene_label = f"{scene}后" if str(scene).endswith("完成") else f"{scene}完成后"
         missing_protected_fields = [
             key for key in self._PROTECTED_SESSION_COOKIE_FIELDS
             if not cookies_dict.get(key)
         ]
         if missing_protected_fields and getattr(self, 'last_browser_cookie_warmup_session_unready', False):
-            self._log_cookie_snapshot_integrity(cookies_dict, f"{scene}完成后")
+            self._log_cookie_snapshot_integrity(cookies_dict, done_scene_label)
             logger.error(
                 f"【{self.pure_user_id}】❌ {scene}后关键Cookie仍未齐全，且浏览器业务预热仍提示服务端Session未就绪: "
                 f"{missing_protected_fields}"
@@ -5724,7 +5841,7 @@ class XianyuSliderStealth:
             if not cookies_dict.get(key)
         ]
         if missing_required_fields:
-            self._log_cookie_snapshot_integrity(cookies_dict, f"{scene}完成后")
+            self._log_cookie_snapshot_integrity(cookies_dict, done_scene_label)
             logger.error(
                 f"【{self.pure_user_id}】❌ {scene}后Cookie仍缺失核心字段: "
                 f"{missing_required_fields}"
@@ -5733,7 +5850,7 @@ class XianyuSliderStealth:
                 f"{scene}后Cookie仍缺失核心字段: {', '.join(missing_required_fields)}"
             )
 
-        self._log_cookie_snapshot_integrity(cookies_dict, f"{scene}完成后")
+        self._log_cookie_snapshot_integrity(cookies_dict, done_scene_label)
         logger.success(f"【{self.pure_user_id}】✅ {scene}后Cookie获取完成，字段数: {len(cookies_dict)}")
 
         # 验证成功后回填该账号悬挂在 processing 状态的验证类风控日志，
@@ -6135,9 +6252,51 @@ class XianyuSliderStealth:
         if not self.context:
             return False, {}
 
+        if self._has_explicit_slider_failure_feedback():
+            logger.debug(
+                f"【{self.pure_user_id}】滑块已检出明确失败/拦截反馈，禁止用上下文登录态覆盖失败结果"
+            )
+            return False, {}
+
+        target_page = fallback_page or self.page
+        slider_baseline = (
+            getattr(self, '_active_slider_cookie_baseline', None)
+            or self._get_stale_cookie_baseline()
+        )
         try:
-            login_success, _, cookies = self._probe_context_login_success(self.context, fallback_page or self.page)
+            if target_page and self._page_has_slider(target_page):
+                current_cookies = self._snapshot_context_cookies(self.context, page=target_page)
+                if slider_baseline and not self._has_fresh_login_cookies_since_baseline(
+                    current_cookies,
+                    slider_baseline,
+                ):
+                    logger.debug(
+                        f"【{self.pure_user_id}】当前页面滑块仍可见且认证 Cookie 未相对基线刷新，不按已登录收口"
+                    )
+                    return False, {}
+
+            login_success, confirmed_page, cookies = self._probe_context_login_success(
+                self.context,
+                target_page,
+            )
             if login_success:
+                if slider_baseline and not self._has_fresh_login_cookies_since_baseline(
+                    cookies or {},
+                    slider_baseline,
+                ):
+                    page_to_verify = confirmed_page or target_page
+                    dom_confirmed = bool(
+                        page_to_verify
+                        and not self._page_has_slider(page_to_verify)
+                        and not self._page_has_login_form(page_to_verify)
+                        and self._check_login_success_by_element(page_to_verify)
+                    )
+                    if not dom_confirmed:
+                        logger.debug(
+                            f"【{self.pure_user_id}】滑块阶段上下文探测未检测到新认证 Cookie 或已登录 DOM，拒绝假成功"
+                        )
+                        return False, {}
+
                 logger.success(f"【{self.pure_user_id}】✅ 滑块阶段检测到上下文已登录，停止继续重试")
                 self.last_verification_feedback = {
                     "status": "success",
@@ -9328,6 +9487,14 @@ class XianyuSliderStealth:
                 logger.info(f"【{self.pure_user_id}】页面URL仍处于验证链路，暂不判定成功")
                 return False
 
+            if self._page_has_slider(self.page):
+                logger.info(f"【{self.pure_user_id}】页面仍存在可见滑块元素，暂不判定成功")
+                return False
+
+            if self._page_looks_like_verification(self.page):
+                logger.info(f"【{self.pure_user_id}】页面内嵌框架仍处于验证链路，暂不判定成功")
+                return False
+
             logger.info(f"【{self.pure_user_id}】页面已脱离验证链路，判定验证成功")
             return True
             
@@ -9356,6 +9523,14 @@ class XianyuSliderStealth:
             if hasattr(self, '_detected_slider_frame') and self._detected_slider_frame is not None:
                 search_targets.append((self._detected_slider_frame, "已知Frame"))
             search_targets.append((self.page, "主页面"))
+            try:
+                main_frame = getattr(self.page, 'main_frame', None) if self.page else None
+                for frame_idx, frame in enumerate(list(getattr(self.page, 'frames', []) or [])):
+                    if frame is None or frame == self.page or frame == main_frame:
+                        continue
+                    search_targets.append((frame, f"子Frame#{frame_idx}"))
+            except Exception:
+                pass
             
             # 检查各种可能的验证失败提示元素
             failure_selectors = [
@@ -9594,12 +9769,18 @@ class XianyuSliderStealth:
         current_strategy = 'ultra_fast_optimized'  # 优化后的极速策略
         last_attempt = 0
 
+        previous_active_slider_baseline = getattr(self, '_active_slider_cookie_baseline', None)
+
+        def restore_active_slider_baseline():
+            self._active_slider_cookie_baseline = previous_active_slider_baseline
+
         def finalize_slider_success(
             attempt_no: int,
             success_note: Optional[str] = None,
             cookie_refresh_confirmed: Optional[bool] = None,
             soft_success: bool = False,
         ) -> bool:
+            restore_active_slider_baseline()
             if success_note:
                 logger.success(f"【{self.pure_user_id}】✅ {success_note}")
 
@@ -9619,9 +9800,21 @@ class XianyuSliderStealth:
                     note=success_note,
                 )
 
-            if self.enable_learning and hasattr(self, 'current_trajectory_data'):
+            feedback_source = str((self.last_verification_feedback or {}).get("source") or "").strip().lower()
+            should_save_learning = (
+                self.enable_learning
+                and hasattr(self, 'current_trajectory_data')
+                and not soft_success
+                and cookie_refresh_confirmed is not False
+                and feedback_source not in {"context_login_confirmed", "soft_success_cookie_pending"}
+            )
+            if should_save_learning:
                 self._save_success_record(self.current_trajectory_data)
                 logger.info(f"【{self.pure_user_id}】已保存成功记录用于参数优化")
+            elif self.enable_learning and hasattr(self, 'current_trajectory_data'):
+                logger.info(
+                    f"【{self.pure_user_id}】本次为非直接滑块/未确认 Cookie 刷新成功(soft={soft_success}, source={feedback_source or 'unknown'})，跳过写入轨迹学习样本"
+                )
 
             if attempt_no > 1:
                 logger.info(f"【{self.pure_user_id}】经过{attempt_no}次尝试后验证成功")
@@ -9632,6 +9825,7 @@ class XianyuSliderStealth:
 
         # 快照当前 Cookie 基线（用于验证成功后判定"有意义的刷新"）
         cookie_baseline = self._snapshot_context_cookies()
+        self._active_slider_cookie_baseline = dict(cookie_baseline or {})
         if cookie_baseline:
             x5_count = sum(1 for k in cookie_baseline if k.lower().startswith('x5'))
             key_count = sum(1 for k in self._KEY_COOKIE_NAMES if k in cookie_baseline)
@@ -9679,6 +9873,7 @@ class XianyuSliderStealth:
                     for kw in restricted_keywords:
                         if kw in page_text:
                             logger.error(f"【{self.pure_user_id}】检测到账号受限状态: '{kw}'，停止滑块处理")
+                            restore_active_slider_baseline()
                             return False
                 except Exception:
                     pass
@@ -9764,8 +9959,9 @@ class XianyuSliderStealth:
                     continue
                 
                 # 5. 检查验证结果（极速模式）
+                self.last_verification_feedback = {}
                 verification_success = self.check_verification_success_fast(slider_button)
-                if not verification_success:
+                if not verification_success and not self._has_explicit_slider_failure_feedback():
                     context_login_success, _ = self._probe_context_login_during_slider(self.page)
                     if context_login_success:
                         verification_success = True
@@ -9793,7 +9989,15 @@ class XianyuSliderStealth:
 
                         if not cookie_refreshed:
                             context_login_success, confirmed_cookies = self._probe_context_login_during_slider(self.page)
-                            if context_login_success:
+                            if context_login_success and (
+                                self._has_fresh_login_cookies_since_baseline(confirmed_cookies or current_cookies, cookie_baseline)
+                                or (
+                                    self.page is not None
+                                    and not self._page_has_slider(self.page)
+                                    and not self._page_has_login_form(self.page)
+                                    and self._check_login_success_by_element(self.page)
+                                )
+                            ):
                                 logger.success(
                                     f"【{self.pure_user_id}】✅ 页面显示验证通过且上下文已确认登录，放宽 Cookie 变化校验"
                                 )
@@ -9907,7 +10111,8 @@ class XianyuSliderStealth:
         strategy_stats.log_summary()
 
         self._save_debug_snapshot("solve_slider_failed", getattr(self, "_detected_slider_frame", None))
-        
+        restore_active_slider_baseline()
+
         return False
     
     def _release_concurrency_slot(self, reason: str = "") -> bool:
@@ -11187,8 +11392,14 @@ class XianyuSliderStealth:
                                 })
             if cookies_to_inject:
                 context.add_cookies(cookies_to_inject)
+                self._seeded_login_cookie_baseline = {
+                    c['name']: c['value']
+                    for c in cookies_to_inject
+                    if c.get('name')
+                }
                 logger.info(f"【{self.pure_user_id}】已注入 {len(cookies_to_inject)} 个历史 Cookie 到干净上下文")
             else:
+                self._seeded_login_cookie_baseline = {}
                 logger.info(f"【{self.pure_user_id}】未找到可注入的历史 Cookie，继续使用全新上下文")
         except Exception as inject_e:
             logger.warning(f"【{self.pure_user_id}】注入历史 Cookie 失败（不影响继续登录）: {inject_e}")
@@ -11275,7 +11486,11 @@ class XianyuSliderStealth:
                 show_browser = True
             self.last_login_error = ""
             previous_slider_refresh_mode = getattr(self, '_slider_refresh_mode', False)
+            previous_seeded_cookie_baseline = getattr(self, '_seeded_login_cookie_baseline', None)
+            previous_pre_login_cookie_baseline = getattr(self, '_pre_login_cookie_baseline', None)
             self._slider_refresh_mode = force_clean_context
+            self._seeded_login_cookie_baseline = {}
+            self._pre_login_cookie_baseline = {}
             previous_risk_trigger_scene = getattr(self, 'risk_trigger_scene', None)
             inferred_risk_trigger_scene = 'manual_password_refresh' if force_clean_context else 'password_login'
             if not previous_risk_trigger_scene:
@@ -11872,11 +12087,11 @@ class XianyuSliderStealth:
                                 notification_scene=notification_scene,
                             )
                     else:
-                        # 持久化上下文可能因浏览器缓存导致页面处于"半登录"状态
+                        # 持久化上下文或预注入过期 Cookie 的干净上下文，可能因缓存/旧票据导致页面处于"半登录"状态
                         # 既没有登录 iframe，也没有已登录元素
-                        if not effective_clean_context:
+                        if not effective_clean_context or bool(getattr(self, '_seeded_login_cookie_baseline', None)):
                             logger.warning(
-                                f"【{self.pure_user_id}】持久化上下文页面状态异常（无iframe、无已登录态），"
+                                f"【{self.pure_user_id}】上下文页面状态异常（无iframe、无已登录态），"
                                 f"清除Cookie和缓存后重新加载..."
                             )
                             page, login_frame, found_login_form, matched_selector, _ = (
@@ -11884,14 +12099,14 @@ class XianyuSliderStealth:
                                     context,
                                     page,
                                     clear_storage=True,
-                                    reopen_fresh_page=False,
+                                    reopen_fresh_page=effective_clean_context,
                                     timeout_seconds=8.0,
                                 )
                             )
 
                             if not found_login_form:
                                 logger.error(f"【{self.pure_user_id}】❌ 清除缓存后仍未找到登录表单")
-                                return self._fail_login("持久化上下文清除缓存后仍未找到登录表单")
+                                return self._fail_login("清除Cookie和缓存后仍未找到登录表单")
                             logger.info(f"【{self.pure_user_id}】✓ 清除缓存后找到登录表单: {matched_selector}")
                             # found_login_form=True → 继续走下面的账密输入流程
                         else:
@@ -11980,6 +12195,12 @@ class XianyuSliderStealth:
                 except Exception as e:
                     logger.warning(f"【{self.pure_user_id}】勾选用户协议失败: {e}")
                 
+                # 提交账密前快照当前 Cookie 基线，防止旧/预注入过期 Cookie 被误判为登录后新票据
+                try:
+                    self._pre_login_cookie_baseline = self._snapshot_context_cookies(context, page=page)
+                except Exception as baseline_err:
+                    logger.debug(f"【{self.pure_user_id}】提交登录前快照 Cookie 基线失败（忽略）: {baseline_err}")
+
                 # 点击登录按钮
                 logger.info(f"【{self.pure_user_id}】点击登录按钮...")
                 time.sleep(1)
@@ -12285,7 +12506,7 @@ class XianyuSliderStealth:
                         cookies_result = self._finalize_logged_in_cookies(
                             context,
                             active_page or page,
-                            scene="密码登录完成后",
+                            scene="密码登录完成",
                             notification_callback=notification_callback,
                             notification_scene=notification_scene,
                             extra_cookie_updates=observed_set_cookie_updates or None,
@@ -12319,6 +12540,8 @@ class XianyuSliderStealth:
             return self._fail_login(error_message if error_message else "密码登录流程异常")
         finally:
             self._slider_refresh_mode = previous_slider_refresh_mode
+            self._seeded_login_cookie_baseline = previous_seeded_cookie_baseline if previous_seeded_cookie_baseline is not None else {}
+            self._pre_login_cookie_baseline = previous_pre_login_cookie_baseline if previous_pre_login_cookie_baseline is not None else {}
             self._password_slider_runtime_hardened = False
             self.risk_trigger_scene = previous_risk_trigger_scene
     

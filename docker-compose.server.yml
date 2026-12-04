@@ -1,0 +1,42 @@
+services:
+  xianyu:
+    build:
+      context: .
+      dockerfile: Dockerfile.server
+      args:
+        BASE_IMAGE: python:3.11-slim-bookworm
+        NODE_IMAGE: node:24.22.2-bookworm-slim
+    image: xianyu-auto-reply-fix:server
+    container_name: xianyu
+    restart: unless-stopped
+    init: true
+    # 只监听本机，对外走 cloudflared 隧道（大陆机器未备案，80/443 不能直开）
+    ports:
+      - "127.0.0.1:9000:8090"
+    # Chromium 需要足够的 /dev/shm，否则随机崩
+    shm_size: "512m"
+    # 硬限额：和财资/发卡同机，宁可它自己被 OOM 也不许拖垮别人
+    mem_limit: 1150m
+    memswap_limit: 2600m
+    cpus: 1.5
+    volumes:
+      - ./data:/app/data:rw
+      - ./logs:/app/logs:rw
+      - ./global_config.yml:/app/global_config.yml:ro
+    env_file:
+      - .env.server
+    environment:
+      - TZ=Asia/Shanghai
+      - USE_XVFB=true
+      - ENABLE_HEADFUL=true
+      - ENABLE_VNC=false
+      - DISPLAY=:99
+      - DB_PATH=/app/data/xianyu_data.db
+      - SQL_LOG_ENABLED=false
+      - RELOAD=false
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:8090/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s

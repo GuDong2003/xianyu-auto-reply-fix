@@ -846,4 +846,8 @@ test_php_stats.py
 !tests/test_order_history_range.py
 !tests/test_slider_handler_close.py
 !tests/test_static_assets.py
+!tests/test_item_publisher_local_images.py
 !docs/maintenance-progress.md
+
+# 本地 Windows 启动脚本：写死绝对路径并带默认后台口令，不入库
+/*.cmd

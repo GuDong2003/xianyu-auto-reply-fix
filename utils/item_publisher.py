@@ -21,6 +21,12 @@ from utils.product_sku import build_sku_payload_fields, normalize_sku_config
 DEFAULT_ITEM_QUANTITY_FALLBACK = 800
 MAX_ITEM_QUANTITY = 9999
 
+# 站内图片根目录：发布时如果拿到的是 static/uploads/... 这种相对路径，
+# 必须先读本地文件转存到闲鱼 CDN。直接把这个相对路径交给平台，平台会拼成
+# img.alicdn.com/bao/uploaded/static/... 并返回 404，商品就成了无图状态。
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIC_ROOT = os.path.join(PROJECT_ROOT, "static")
+
 
 def _parse_default_quantity() -> int:
     """解析环境变量里的库存默认值。
@@ -561,6 +567,27 @@ class ItemPublisher:
             "items": [dict(item) for item in sku_config.get("items") or []],
         }
 
+    @staticmethod
+    def _resolve_local_image_path(image_url: str) -> Optional[str]:
+        """把站内相对路径解析成本地绝对路径；外链或非法路径返回 None。"""
+        text = str(image_url or "").strip()
+        if not text or text.startswith(("http://", "https://", "//", "data:")):
+            return None
+        cleaned = text.split("?", 1)[0].split("#", 1)[0].lstrip("/")
+        if not cleaned:
+            return None
+        if cleaned.startswith("static/"):
+            candidate = os.path.join(PROJECT_ROOT, cleaned)
+        else:
+            candidate = os.path.join(STATIC_ROOT, cleaned)
+        candidate = os.path.abspath(candidate)
+        root = os.path.abspath(PROJECT_ROOT)
+        if candidate != root and not candidate.startswith(root + os.sep):
+            return None
+        if not os.path.isfile(candidate):
+            return None
+        return candidate
+
     async def prepare_image_for_publish(self, image: Dict[str, Any]) -> Dict[str, Any]:
         """将前端/素材中的图片描述统一转换为发布接口可用的图片信息。"""
         if not isinstance(image, dict):
@@ -568,6 +595,18 @@ class ItemPublisher:
 
         image_url = str(image.get("url") or image.get("image_url") or image.get("src") or "").strip()
         if image_url:
+            local_path = self._resolve_local_image_path(image_url)
+            if local_path:
+                try:
+                    with open(local_path, "rb") as file_handle:
+                        raw_bytes = file_handle.read()
+                except OSError as exc:
+                    raise ValueError(f"读取站内图片失败: {image_url}") from exc
+                logger.info(f"站内图片转存闲鱼 CDN: {image_url} ({len(raw_bytes)} bytes)")
+                return await self.upload_image(
+                    image_bytes=raw_bytes,
+                    filename=os.path.basename(local_path),
+                )
             return {
                 "url": image_url,
                 "width": self._parse_dimension(image.get("width") or image.get("widthSize"), 800),

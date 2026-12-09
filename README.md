@@ -18,6 +18,10 @@
 
 本项目接受赞助合作，如有意向可[联系我](mailto:contact@gudong226.com)进一步沟通。
 
+<p align="center">
+  <a href="https://cloud.tencent.com/act/cps/redirect?redirect=2446&amp;cps_key=e0aca6de3da57aa9a86e66b1a08c0122&amp;from=console" title="腾讯云国内站推广链接"><img src="https://dscache.tencent-cloud.cn/upload//345_200-013e419e2b86ff48a531fabce2694bd3bb27f844.png" alt="腾讯云国内站（推广链接）" width="46.9%" align="top"></a>&ensp;<a href="https://www.tencentcloud.com/act/pro/cps?intl_cps_key=e0aca6de3da57aa9a86e66b1a08c0122" title="腾讯云国际站推广链接"><img src="https://dscache.tencent-cloud.cn/upload/nodir/tci-promo-cps-dcbfd3d35c9788d7ac144695ae7dcf7dbaf22887.png" alt="腾讯云国际站（推广链接）" width="50.3%" align="top"></a>
+</p>
+
 ## ✨ 核心特性
 
 - **多用户系统**：支持注册登录、邮箱验证、图形验证码、权限控制和用户数据隔离。

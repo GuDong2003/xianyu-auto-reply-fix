@@ -8955,18 +8955,15 @@ class XianyuLive:
             
             if result:
                 logger.info(f"【{self.cookie_id}】密码登录成功，获取到Cookie")
-                logger.info(f"【{self.cookie_id}】Cookie内容: {result}")
                 XianyuLive.clear_password_login_failure_backoff(self.cookie_id)
                 
-                # 打印密码登录获取的Cookie字段详情
-                logger.info(f"【{self.cookie_id}】========== 密码登录Cookie字段详情 ==========")
+                # 仅记录 Cookie 字段名与长度，绝不向日志输出明文值
+                logger.info(f"【{self.cookie_id}】========== 密码登录Cookie字段摘要 ==========")
                 logger.info(f"【{self.cookie_id}】Cookie字段数: {len(result)}")
                 logger.info(f"【{self.cookie_id}】Cookie字段列表:")
                 for i, (key, value) in enumerate(result.items(), 1):
-                    if len(str(value)) > 50:
-                        logger.info(f"【{self.cookie_id}】  {i:2d}. {key}: {str(value)[:30]}...{str(value)[-20:]} (长度: {len(str(value))})")
-                    else:
-                        logger.info(f"【{self.cookie_id}】  {i:2d}. {key}: {value}")
+                    val_len = len(str(value)) if value is not None else 0
+                    logger.info(f"【{self.cookie_id}】  {i:2d}. {key} (长度: {val_len})")
                 
                 # 检查关键字段
                 important_keys = ['unb', '_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'cna']
@@ -14659,15 +14656,11 @@ class XianyuLive:
             logger.info(f"【{target_cookie_id}】Cookie字符串长度: {len(real_cookies_str)}")
             logger.info(f"【{target_cookie_id}】Cookie摘要: {self._summarize_cookie_string(real_cookies_str)}")
 
-            # 打印所有Cookie字段的详细信息
-            logger.info(f"【{target_cookie_id}】=== Cookie字段详细信息 ===")
+            # 仅打印 Cookie 字段名与长度，避免短值或长值前后缀泄露明文会话
+            logger.info(f"【{target_cookie_id}】=== Cookie字段列表摘要 ===")
             for i, (name, value) in enumerate(real_cookies_dict.items(), 1):
-                # 对于长值，显示前后部分
-                if len(value) > 50:
-                    display_value = f"{value[:20]}...{value[-20:]}"
-                else:
-                    display_value = value
-                logger.info(f"【{target_cookie_id}】{i:2d}. {name}: {display_value}")
+                val_len = len(str(value)) if value is not None else 0
+                logger.info(f"【{target_cookie_id}】{i:2d}. {name} (长度: {val_len})")
 
             # 打印原始扫码Cookie对比
             logger.info(f"【{target_cookie_id}】=== 扫码Cookie对比 ===")

@@ -3010,6 +3010,52 @@ NIGHT_MODE_SYSTEM_SETTING_KEYS = {
     'risk_control_night_end_hour',
 }
 
+PUBLIC_READABLE_SYSTEM_SETTING_KEYS = frozenset({
+    'theme_color',
+    'registration_enabled',
+    'show_default_login_info',
+    'login_captcha_enabled',
+    'message_debounce_delay',
+})
+
+ADMIN_MUTABLE_SYSTEM_SETTING_KEYS = frozenset({
+    'theme_color',
+    'registration_enabled',
+    'show_default_login_info',
+    'login_captcha_enabled',
+    'message_debounce_delay',
+    'risk_control_night_mode_enabled',
+    'risk_control_night_start_hour',
+    'risk_control_night_end_hour',
+    'smtp_server',
+    'smtp_port',
+    'smtp_user',
+    'smtp_password',
+    'smtp_from',
+    'smtp_use_tls',
+    'smtp_use_ssl',
+    'verification_email_api_url',
+    'qq_notification_api_url',
+    'auto_comment_api_url',
+    'auto_red_flower_interval_seconds',
+    'qq_reply_secret_key',
+})
+
+URL_SYSTEM_SETTING_KEYS = frozenset({
+    'verification_email_api_url',
+    'qq_notification_api_url',
+    'auto_comment_api_url',
+})
+
+BOOLEAN_SYSTEM_SETTING_KEYS = frozenset({
+    'registration_enabled',
+    'show_default_login_info',
+    'login_captcha_enabled',
+    'smtp_use_tls',
+    'smtp_use_ssl',
+    'risk_control_night_mode_enabled',
+})
+
 
 def _validate_system_setting_value(key: str, value: str) -> str:
     if key == 'qq_reply_secret_key':
@@ -3020,13 +3066,13 @@ def _validate_system_setting_value(key: str, value: str) -> str:
             raise HTTPException(status_code=400, detail='秘钥长度至少需要8位字符')
         return normalized
 
-    if key == 'risk_control_night_mode_enabled':
+    if key in BOOLEAN_SYSTEM_SETTING_KEYS:
         normalized = str(value).strip().lower()
         if normalized in {'true', '1', 'yes', 'on'}:
             return 'true'
         if normalized in {'false', '0', 'no', 'off'}:
             return 'false'
-        raise HTTPException(status_code=400, detail='夜间降频开关只能为 true 或 false')
+        raise HTTPException(status_code=400, detail=f'{key} 只能为 true 或 false')
 
     if key in {'risk_control_night_start_hour', 'risk_control_night_end_hour'}:
         try:
@@ -3036,6 +3082,47 @@ def _validate_system_setting_value(key: str, value: str) -> str:
         if hour < 0 or hour > 23:
             raise HTTPException(status_code=400, detail='夜间时间必须是 0-23 的整数')
         return str(hour)
+
+    if key == 'message_debounce_delay':
+        try:
+            delay = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='防抖延迟必须是 1-60 的整数秒')
+        if delay < 1 or delay > 60:
+            raise HTTPException(status_code=400, detail='防抖延迟必须是 1-60 的整数秒')
+        return str(delay)
+
+    if key == 'smtp_port':
+        raw = str(value).strip()
+        if not raw:
+            return ''
+        try:
+            port = int(raw)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='SMTP 端口必须是 1-65535 的整数')
+        if port < 1 or port > 65535:
+            raise HTTPException(status_code=400, detail='SMTP 端口必须是 1-65535 的整数')
+        return str(port)
+
+    if key == 'auto_red_flower_interval_seconds':
+        try:
+            interval = int(str(value).strip())
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail='自动求小红花检查间隔必须是 30-86400 的整数秒')
+        if interval < 30 or interval > 86400:
+            raise HTTPException(status_code=400, detail='自动求小红花检查间隔必须是 30-86400 的整数秒')
+        return str(interval)
+
+    if key in URL_SYSTEM_SETTING_KEYS:
+        normalized = str(value or '').strip()
+        if not normalized:
+            return ''
+        if any(ch.isspace() or ord(ch) < 32 for ch in normalized):
+            raise HTTPException(status_code=400, detail=f'{key} 包含非法空白或控制字符')
+        parsed = urlparse(normalized)
+        if parsed.scheme.lower() not in {'http', 'https'} or not parsed.netloc or not parsed.hostname:
+            raise HTTPException(status_code=400, detail=f'{key} 必须是有效的 http/https 地址')
+        return normalized
 
     return value
 
@@ -8336,39 +8423,45 @@ def get_default_notification_template(template_type: str, current_user: Dict[str
 
 @app.get('/system-settings')
 def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取系统设置（排除敏感信息）"""
+    """获取系统设置（非管理员仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
     from db_manager import db_manager
     try:
         settings = db_manager.get_all_system_settings()
-        # 移除敏感信息
-        if 'admin_password_hash' in settings:
-            del settings['admin_password_hash']
-        if not (current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME):
-            settings.pop('qq_reply_secret_key', None)
+        settings.pop('admin_password_hash', None)
+
+        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        if not is_admin:
+            return {
+                key: value
+                for key, value in settings.items()
+                if key in PUBLIC_READABLE_SYSTEM_SETTING_KEYS
+            }
+
+        raw_smtp_password = settings.get('smtp_password', '')
+        settings['smtp_password'] = ''
+        settings['smtp_password_configured'] = 'true' if bool(raw_smtp_password) else 'false'
         return settings
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
-
-
-
 @app.put('/system-settings/{key}')
-def update_system_setting(key: str, setting_data: SystemSettingIn, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """更新系统设置"""
+def update_system_setting(
+    key: str,
+    setting_data: SystemSettingIn,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """更新系统设置（仅管理员，且限制在显式白名单键内）"""
     from db_manager import db_manager
     try:
         # 禁止直接修改密码哈希
         if key == 'admin_password_hash':
             raise HTTPException(status_code=400, detail='请使用密码修改接口')
 
-        if key == 'qq_reply_secret_key':
-            require_admin(current_user)
+        if key not in ADMIN_MUTABLE_SYSTEM_SETTING_KEYS:
+            raise HTTPException(status_code=400, detail='不允许修改该系统设置')
 
         value = _validate_system_setting_value(key, setting_data.value)
-
-        if key in NIGHT_MODE_SYSTEM_SETTING_KEYS and not current_user.get('is_admin'):
-            raise HTTPException(status_code=403, detail='仅管理员可修改夜间风控降频设置')
 
         success = db_manager.set_system_setting(key, value, setting_data.description)
         if success:
@@ -11679,8 +11772,8 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
 # ==================== 日志管理API ====================
 
 @app.get("/logs")
-async def get_logs(lines: int = 200, level: str = None, source: str = None, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取实时系统日志"""
+async def get_logs(lines: int = 200, level: str = None, source: str = None, admin_user: Dict[str, Any] = Depends(require_admin)):
+    """获取实时系统日志（管理员专用）"""
     try:
         # 获取文件日志收集器
         collector = get_file_log_collector()
@@ -11847,8 +11940,8 @@ async def delete_risk_control_log(
 
 
 @app.get("/logs/stats")
-async def get_log_stats(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取日志统计信息"""
+async def get_log_stats(admin_user: Dict[str, Any] = Depends(require_admin)):
+    """获取日志统计信息（管理员专用）"""
     try:
         collector = get_file_log_collector()
         stats = collector.get_stats()
@@ -11860,8 +11953,8 @@ async def get_log_stats(current_user: Dict[str, Any] = Depends(get_current_user)
 
 
 @app.post("/logs/clear")
-async def clear_logs(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """清空日志"""
+async def clear_logs(admin_user: Dict[str, Any] = Depends(require_admin)):
+    """清空日志（管理员专用）"""
     try:
         collector = get_file_log_collector()
         collector.clear_logs()

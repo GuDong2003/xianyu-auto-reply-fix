@@ -6663,11 +6663,20 @@ async function checkAuth() {
         riskControlSettings.style.display = 'block';
         }
 
+        const debounceDelayControl = document.getElementById('debounce-delay-control');
+        if (debounceDelayControl) {
+        debounceDelayControl.style.display = 'flex';
+        }
+
         await loadRiskControlNightSettings();
     } else {
         const riskControlSettings = document.getElementById('risk-control-settings');
         if (riskControlSettings) {
         riskControlSettings.style.display = 'none';
+        }
+        const debounceDelayControl = document.getElementById('debounce-delay-control');
+        if (debounceDelayControl) {
+        debounceDelayControl.style.display = 'none';
         }
     }
 
@@ -16946,7 +16955,8 @@ async function saveDebounceDelay() {
         if (response.ok) {
             showToast('防抖延迟已保存', 'success');
         } else {
-            showToast('保存防抖延迟失败', 'danger');
+            const errorData = await response.json().catch(() => ({}));
+            showToast(errorData.detail || '保存防抖延迟失败', 'danger');
         }
     } catch (error) {
         console.error('保存防抖延迟失败:', error);
@@ -17061,6 +17071,7 @@ function renderOutgoingConfigs(settings) {
     
     // 渲染SMTP配置
     const smtpConfig = outgoingConfigs.smtp;
+    const smtpPasswordConfigured = settings.smtp_password_configured === 'true';
     html += `
         <div class="col-12">
             <div class="card">
@@ -17072,16 +17083,19 @@ function renderOutgoingConfigs(settings) {
                 </div>
                 <div class="card-body">
                     <p class="text-muted">${smtpConfig.description}</p>
-                    <form id="smtp-config-form">
+                    <form id="smtp-config-form" data-smtp-password-configured="${smtpPasswordConfigured ? 'true' : 'false'}">
                         <div class="row">`;
     
     smtpConfig.fields.forEach(field => {
         const value = settings[field.id] || '';
+        const fieldConfig = (field.id === 'smtp_password' && smtpPasswordConfigured)
+            ? { ...field, required: false, placeholder: '已配置，留空保持不变' }
+            : field;
         html += `
             <div class="col-md-6 mb-3">
-                <label for="${field.id}" class="form-label">${field.label}</label>
-                ${generateOutgoingFieldHtml(field, value)}
-                <div class="form-text">${field.help}</div>
+                <label for="${fieldConfig.id}" class="form-label">${fieldConfig.label}</label>
+                ${generateOutgoingFieldHtml(fieldConfig, value)}
+                <div class="form-text">${fieldConfig.help}</div>
             </div>`;
     });
     
@@ -17138,10 +17152,14 @@ async function saveOutgoingConfigs(event) {
     
     const form = event.target;
     const formData = new FormData(form);
+    const smtpPasswordConfigured = form.dataset.smtpPasswordConfigured === 'true';
     const configs = {};
     
-    // 收集表单数据
+    // 收集表单数据（已配置 SMTP 密码且留空时不覆盖原密码）
     for (let [key, value] of formData.entries()) {
+        if (key === 'smtp_password' && !value && smtpPasswordConfigured) {
+            continue;
+        }
         configs[key] = value;
     }
     

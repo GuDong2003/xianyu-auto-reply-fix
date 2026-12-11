@@ -2034,11 +2034,7 @@ def patch_login_with_password_headful():
                                 logger.info(f"【{user_id}】正在验证登录状态...")
                                 if _check_login_success_by_element(page, user_id):
                                     logger.success("✅ 登录成功！Cookie有效")
-                                    logger.info(f"获取到 {len(cookies_dict)} 个Cookie字段")
-                                    
-                                    # 生成Cookie字符串
-                                    cookie_str = '; '.join([f"{k}={v}" for k, v in cookies_dict.items()])
-                                    logger.info(f"Cookie字符串:" + cookie_str)
+                                    logger.info(f"获取到 {len(cookies_dict)} 个Cookie字段: {list(cookies_dict.keys())}")
                                     return cookies_dict
                                 else:
                                     logger.error("❌ 登录验证失败，页面元素未找到")

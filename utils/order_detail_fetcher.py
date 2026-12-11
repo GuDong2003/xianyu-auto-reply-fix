@@ -777,6 +777,37 @@ class OrderDetailFetcher:
         qty_int = int(match.group(1))
         return str(qty_int) if qty_int > 0 else None
 
+    def _is_valid_order_detail_payload_for_quantity(self, payload: Any, order_id: str) -> bool:
+        """校验订单详情接口响应是否属于当前订单且调用成功，避免错单或失败响应污染数量。"""
+        if not isinstance(payload, dict):
+            return False
+
+        if 'ret' in payload:
+            ret = payload.get('ret')
+            if not isinstance(ret, list) or not ret or not all(str(value).startswith('SUCCESS::') for value in ret):
+                return False
+
+        order_id_text = str(order_id or '').strip()
+        data = payload.get('data')
+        explicit_order_ids = []
+        if isinstance(data, dict):
+            for key in ('orderId', 'bizOrderId'):
+                raw_id = data.get(key)
+                if raw_id not in (None, ''):
+                    explicit_order_ids.append(str(raw_id).strip())
+        for key in ('orderId', 'bizOrderId'):
+            raw_id = payload.get(key)
+            if raw_id not in (None, ''):
+                explicit_order_ids.append(str(raw_id).strip())
+
+        if explicit_order_ids:
+            return bool(order_id_text) and all(candidate_id == order_id_text for candidate_id in explicit_order_ids)
+
+        if payload.get('api') == 'mtop.idle.web.trade.order.detail':
+            return False
+
+        return True
+
     def _extract_quantity_candidates_from_payload(
         self,
         payload: Any,
@@ -787,44 +818,75 @@ class OrderDetailFetcher:
         if payload is None or depth > 8:
             return []
 
-        path_lower = str(path or '').lower()
+        rel_path_lower = re.sub(r'^response\[[^\]]*\]', '', str(path or '')).lower()
         ignored_path_tokens = (
             'recommend', 'guess', 'feed', 'banner', 'coupon', 'coin',
             'discount', 'hongbao', 'voucher', 'unread', 'comment',
-            'rate', 'timeline', 'logistics', 'freight'
+            'rating', 'ratelist', 'rateinfo', 'timeline', 'logistics', 'freight',
+            'sellerinfo', 'buyerinfo', 'userinfo', 'shopinfo', 'storeinfo',
+            'credit', 'member', 'serviceinfo', 'footer', 'bottom'
         )
-        if any(token in path_lower for token in ignored_path_tokens):
+        if any(token in rel_path_lower for token in ignored_path_tokens):
             return []
 
         candidates: List[Dict[str, Any]] = []
 
         if isinstance(payload, dict):
-            in_item_info = '.iteminfo' in path_lower
-            in_order_scope = any(
-                token in path_lower for token in ('.components[', '.orderinfo', '.tradeinfo', '.goodsinfo')
+            ignored_component_tokens = (
+                'recommend', 'guess', 'feed', 'banner', 'coupon', 'coin',
+                'discount', 'hongbao', 'voucher', 'unread', 'comment',
+                'rating', 'ratelist', 'rateinfo', 'timeline', 'logistics', 'freight',
+                'orderstatus', 'statusvo', 'button', 'footer', 'bottom',
+                'sellerinfo', 'buyerinfo', 'userinfo', 'shopinfo', 'storeinfo',
+                'sellercard', 'buyercard', 'usercard', 'servicevo', 'serviceinfo',
+                'customerservice', 'imvo', 'chat'
             )
-            strong_qty_keys = {
-                'buyamount', 'buy_amount', 'buynum', 'buy_num',
-                'itemcount', 'item_count', 'orderquantity', 'order_quantity'
+            for meta_key in ('render', 'componentType', 'componentName', 'cardType'):
+                meta_val = payload.get(meta_key)
+                if isinstance(meta_val, str):
+                    meta_lower = meta_val.strip().lower()
+                    if meta_lower and any(token in meta_lower for token in ignored_component_tokens):
+                        return []
+
+            in_item_info = any(token in rel_path_lower for token in ('.iteminfo', '.goodsinfo'))
+            in_order_info = any(token in rel_path_lower for token in ('.orderinfo', '.tradeinfo'))
+            in_component_scope = '.components[' in rel_path_lower
+            in_order_scope = in_item_info or in_order_info or in_component_scope
+
+            explicit_buy_qty_keys = {
+                'buyamount', 'buy_amount',
+                'buynum', 'buy_num',
+                'buycount', 'buy_count',
+            }
+            order_qty_keys = {
+                'orderquantity', 'order_quantity',
+            }
+            item_count_keys = {
+                'itemcount', 'item_count',
             }
 
-            title_text = ''
-            for title_key in ('title', 'label', 'name', 'preText', 'displayText'):
-                raw_title = payload.get(title_key)
-                if isinstance(raw_title, str) and raw_title.strip():
-                    title_text = raw_title.strip().rstrip(':：').strip()
-                    break
+            if in_order_scope:
+                matched_title_key = None
+                for title_key in ('title', 'label', 'name', 'preText', 'displayText'):
+                    raw_title = payload.get(title_key)
+                    if isinstance(raw_title, str):
+                        normalized_title = raw_title.strip().rstrip(':：').strip()
+                        if normalized_title in ('数量', '购买数量', '商品数量', '件数'):
+                            matched_title_key = title_key
+                            break
 
-            if title_text in ('数量', '购买数量', '商品数量', '件数'):
-                for val_key in ('value', 'text', 'content', 'displayText'):
-                    qty = self._normalize_strict_quantity_text(payload.get(val_key))
-                    if qty:
-                        candidates.append({
-                            'quantity': qty,
-                            'path': f'{path}.{val_key}',
-                            'score': 260 if in_item_info else 220,
-                        })
-                        break
+                if matched_title_key:
+                    for val_key in ('value', 'text', 'content', 'displayText'):
+                        if val_key == matched_title_key:
+                            continue
+                        qty = self._normalize_strict_quantity_text(payload.get(val_key))
+                        if qty:
+                            candidates.append({
+                                'quantity': qty,
+                                'path': f'{path}.{val_key}',
+                                'score': 260 if in_item_info else 210,
+                            })
+                            break
 
             for key, value in payload.items():
                 key_text = str(key)
@@ -833,20 +895,30 @@ class OrderDetailFetcher:
 
                 if isinstance(value, (int, float, str)) and not isinstance(value, bool):
                     score = 0
-                    if key_lower in strong_qty_keys:
+                    if key_lower in explicit_buy_qty_keys:
+                        if in_item_info:
+                            score = 280
+                        elif in_order_info:
+                            score = 220
+                        elif in_component_scope:
+                            score = 190
+                    elif key_lower in order_qty_keys:
                         if in_item_info:
                             score = 260
-                        elif in_order_scope:
+                        elif in_order_info:
                             score = 210
-                        else:
-                            score = 150
-                    elif key_lower == 'quantity':
+                        elif in_component_scope:
+                            score = 190
+                    elif key_lower in item_count_keys:
                         if in_item_info:
                             score = 240
-                        elif any(t in path_lower for t in ('.orderinfo', '.tradeinfo', '.goodsinfo')):
+                        elif in_order_info:
                             score = 180
-                    elif key_lower in ('count', 'num') and path_lower.endswith('.iteminfo'):
-                        score = 180
+                    elif key_lower == 'quantity':
+                        if in_item_info:
+                            score = 220
+                        elif in_order_info:
+                            score = 180
 
                     if score > 0:
                         qty = self._normalize_strict_quantity_text(value)
@@ -987,9 +1059,13 @@ class OrderDetailFetcher:
 
         if isinstance(payload, dict):
             quantity_context = None
-            for quantity_key in ('buyAmount', 'buy_amount', 'quantity', 'itemCount', 'count', 'num'):
+            for quantity_key in (
+                'buyAmount', 'buy_amount', 'buyNum', 'buy_num',
+                'buyCount', 'buy_count', 'orderQuantity', 'order_quantity',
+                'quantity', 'itemCount', 'item_count'
+            ):
                 if quantity_key in payload:
-                    quantity_context = self._normalize_quantity_text(payload.get(quantity_key))
+                    quantity_context = self._normalize_strict_quantity_text(payload.get(quantity_key))
                     if quantity_context:
                         break
 
@@ -1025,7 +1101,7 @@ class OrderDetailFetcher:
                         break
 
             if not quantity_context and title_text and value_text and any(token in title_text for token in ('数量', '购买数量', '件数')):
-                quantity_context = self._normalize_quantity_text(value_text)
+                quantity_context = self._normalize_strict_quantity_text(value_text)
 
             if (
                 title_text and value_text and
@@ -1403,16 +1479,17 @@ class OrderDetailFetcher:
                     f"quantity={best_sku_candidate.get('quantity') or ''}, path={best_sku_candidate.get('path')}"
                 )
 
-            quantity_candidates = self._extract_quantity_candidates_from_payload(
-                payload, path=f"response[{url.split('?')[0]}]"
-            )
-            self._captured_quantity_candidates.extend(quantity_candidates)
-            if quantity_candidates:
-                best_qty_candidate = max(quantity_candidates, key=lambda item: item.get('score', 0))
-                logger.info(
-                    f"捕获订单数量候选: order_id={order_id}, quantity={best_qty_candidate.get('quantity')}, "
-                    f"score={best_qty_candidate.get('score')}, path={best_qty_candidate.get('path')}"
+            if str(order_id) == self._active_order_id and self._is_valid_order_detail_payload_for_quantity(payload, order_id):
+                quantity_candidates = self._extract_quantity_candidates_from_payload(
+                    payload, path=f"response[{url.split('?')[0]}]"
                 )
+                self._captured_quantity_candidates.extend(quantity_candidates)
+                if quantity_candidates:
+                    best_qty_candidate = max(quantity_candidates, key=lambda item: item.get('score', 0))
+                    logger.info(
+                        f"捕获订单数量候选: order_id={order_id}, quantity={best_qty_candidate.get('quantity')}, "
+                        f"score={best_qty_candidate.get('score')}, path={best_qty_candidate.get('path')}"
+                    )
         except Exception as e:
             logger.debug(f"解析订单详情响应失败: {e}")
 
@@ -1555,7 +1632,7 @@ class OrderDetailFetcher:
             if not (sanitized.get('spec_name') and sanitized.get('spec_value')):
                 continue
 
-            quantity = self._normalize_quantity_text(candidate.get('quantity'))
+            quantity = self._normalize_strict_quantity_text(candidate.get('quantity'))
             if quantity:
                 sanitized['quantity'] = quantity
 
@@ -1573,17 +1650,35 @@ class OrderDetailFetcher:
         if not self._captured_quantity_candidates:
             return None
 
-        best_candidate = max(
-            self._captured_quantity_candidates,
-            key=lambda item: (item.get('score', 0), str(item.get('path', '')))
-        )
-        quantity = self._normalize_strict_quantity_text(best_candidate.get('quantity'))
-        if quantity:
-            logger.info(
-                f"采用结构化响应数量候选: quantity={quantity}, "
-                f"score={best_candidate.get('score')}, path={best_candidate.get('path')}"
+        valid_candidates = []
+        for candidate in self._captured_quantity_candidates:
+            qty = self._normalize_strict_quantity_text(candidate.get('quantity'))
+            if qty:
+                valid_candidates.append({
+                    'quantity': qty,
+                    'score': candidate.get('score', 0),
+                    'path': str(candidate.get('path', '')),
+                })
+
+        if not valid_candidates:
+            return None
+
+        max_score = max(item['score'] for item in valid_candidates)
+        top_candidates = [item for item in valid_candidates if item['score'] == max_score]
+        distinct_quantities = {item['quantity'] for item in top_candidates}
+        if len(distinct_quantities) > 1:
+            logger.warning(
+                "结构化响应最高分数量候选存在冲突，保守跳过数量采用: "
+                f"score={max_score}, candidates={[(c['quantity'], c['path']) for c in top_candidates]}"
             )
-        return quantity
+            return None
+
+        chosen = top_candidates[0]
+        logger.info(
+            f"采用结构化响应数量候选: quantity={chosen['quantity']}, "
+            f"score={chosen['score']}, path={chosen['path']}"
+        )
+        return chosen['quantity']
 
     async def _extract_amount_from_semantic_blocks(self) -> Tuple[Optional[str], str]:
         semantic_keywords = [

@@ -225,6 +225,226 @@ class TestOrderQuantityExtraction(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(fetcher._extract_sku_from_text("猜你喜欢\n出闲置 数量200个\n").get('quantity'))
         self.assertIsNone(fetcher._extract_sku_from_text("订单详情\n数量：0\n").get('quantity'))
 
+    async def test_non_order_components_out_of_scope_and_ambiguous_counts_are_ignored(self):
+        fetcher = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher._reset_amount_capture('1000000000000000007')
+        resp = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000007',
+                    'itemCount': 77,
+                    'buyNum': 66,
+                    'components': [
+                        {
+                            'render': 'recommendVO',
+                            'data': {'itemInfo': {'buyAmount': 50}},
+                        },
+                        {
+                            'render': 'sellerInfoVO',
+                            'data': {'itemCount': 45, 'buyNum': 12},
+                        },
+                        {
+                            'render': 'orderStatusVO',
+                            'data': {'orderStatusInfo': {'title': '买家已付款，请尽快发货'}, 'buyNum': 9},
+                        },
+                        {
+                            'render': 'orderInfoVO',
+                            'data': {
+                                'sellerInfo': {'buyAmount': 33},
+                                'otherCard': {'itemCount': 22},
+                                'itemInfo': {'title': '无规格单件商品', 'num': 99, 'count': 50},
+                                'priceInfo': {'amount': {'title': '实付款', 'value': '0.26'}},
+                            },
+                        },
+                    ],
+                },
+            },
+        )
+        await fetcher._process_order_detail_response(resp, '1000000000000000007')
+
+        result = await fetcher._get_sku_content()
+        self.assertEqual(result.get('quantity'), '1')
+
+    async def test_wrong_order_failed_ret_and_stale_order_responses_are_rejected(self):
+        fetcher = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher._reset_amount_capture('1000000000000000008')
+
+        wrong_order_resp = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '9999999999999999999',
+                    'components': [{'data': {'itemInfo': {'buyAmount': 8}}}],
+                },
+            },
+        )
+        failed_ret_resp = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=2',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['FAIL_SYS_SESSION_EXPIRED::会话过期'],
+                'data': {
+                    'orderId': '1000000000000000008',
+                    'components': [{'data': {'itemInfo': {'buyAmount': 7}}}],
+                },
+            },
+        )
+        stale_task_resp = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=3',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000000',
+                    'components': [{'data': {'itemInfo': {'buyAmount': 6}}}],
+                },
+            },
+        )
+
+        await fetcher._process_order_detail_response(wrong_order_resp, '1000000000000000008')
+        await fetcher._process_order_detail_response(failed_ret_resp, '1000000000000000008')
+        await fetcher._process_order_detail_response(stale_task_resp, '1000000000000000000')
+
+        result = await fetcher._get_sku_content()
+        self.assertEqual(result.get('quantity'), '1')
+
+    async def test_quantity_priority_and_top_score_conflict_fail_closed(self):
+        # buyAmount 优先级高于 itemCount（不按字段名字典序反选）
+        fetcher_priority = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher_priority._reset_amount_capture('1000000000000000009')
+        resp_priority = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000009',
+                    'components': [
+                        {
+                            'render': 'sellerOrderInfoVO',
+                            'data': {
+                                'itemInfo': {'buyAmount': 2, 'itemCount': 5},
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        await fetcher_priority._process_order_detail_response(resp_priority, '1000000000000000009')
+        res_priority = await fetcher_priority._get_sku_content()
+        self.assertEqual(res_priority.get('quantity'), '2')
+
+        # 最高分同级候选数值冲突时保守退回 1
+        fetcher_conflict = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher_conflict._reset_amount_capture('1000000000000000010')
+        resp_conflict = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000010',
+                    'components': [
+                        {
+                            'render': 'orderInfoVO',
+                            'data': {
+                                'itemInfo': {'buyAmount': 2, 'buyNum': 5},
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        await fetcher_conflict._process_order_detail_response(resp_conflict, '1000000000000000010')
+        res_conflict = await fetcher_conflict._get_sku_content()
+        self.assertEqual(res_conflict.get('quantity'), '1')
+
+    async def test_buy_count_and_labeled_quantity_and_multi_spec_strict_noise(self):
+        fetcher_buy_count = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher_buy_count._reset_amount_capture('1000000000000000011')
+        resp_buy_count = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000011',
+                    'components': [
+                        {
+                            'render': 'orderInfoVO',
+                            'data': {
+                                'itemInfo': {'title': '无规格商品', 'buyCount': '4件'},
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        await fetcher_buy_count._process_order_detail_response(resp_buy_count, '1000000000000000011')
+        res_buy_count = await fetcher_buy_count._get_sku_content()
+        self.assertEqual(res_buy_count.get('quantity'), '4')
+
+        fetcher_labeled = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher_labeled._reset_amount_capture('1000000000000000012')
+        resp_labeled = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000012',
+                    'components': [
+                        {
+                            'render': 'orderInfoVO',
+                            'data': {
+                                'itemInfo': {'title': '商品信息', 'label': '购买数量：', 'value': 'x3'},
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        await fetcher_labeled._process_order_detail_response(resp_labeled, '1000000000000000012')
+        res_labeled = await fetcher_labeled._get_sku_content()
+        self.assertEqual(res_labeled.get('quantity'), '3')
+
+        # 多规格结构化路径也严格过滤非数量文案与泛化 num/count
+        fetcher_multi = self._make_fetcher(body_text='订单详情\n', sku_texts=[])
+        fetcher_multi._reset_amount_capture('1000000000000000013')
+        resp_multi = _DummyResponse(
+            url='https://h5api.m.goofish.com/h5/mtop.idle.web.trade.order.detail/1.0/?t=1',
+            payload={
+                'api': 'mtop.idle.web.trade.order.detail',
+                'ret': ['SUCCESS::调用成功'],
+                'data': {
+                    'orderId': '1000000000000000013',
+                    'components': [
+                        {
+                            'render': 'orderInfoVO',
+                            'data': {
+                                'itemInfo': {
+                                    'skuInfo': '时长:月卡',
+                                    'buyAmount': True,
+                                    'count': '满200减10',
+                                    'num': 99,
+                                },
+                            },
+                        }
+                    ],
+                },
+            },
+        )
+        await fetcher_multi._process_order_detail_response(resp_multi, '1000000000000000013')
+        res_multi = await fetcher_multi._get_sku_content()
+        self.assertEqual(res_multi.get('spec_name'), '时长')
+        self.assertEqual(res_multi.get('spec_value'), '月卡')
+        self.assertEqual(res_multi.get('quantity'), '1')
+
 
 if __name__ == '__main__':
     unittest.main()

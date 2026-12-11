@@ -73,12 +73,12 @@ from order_event_hub import order_event_hub, publish_order_update_event
 
 from loguru import logger
 
-# 刮刮乐远程控制路由
+# 远程过滑块路由
 try:
     from api_captcha_remote import router as captcha_router
     CAPTCHA_ROUTER_AVAILABLE = True
 except ImportError:
-    logger.warning("⚠️ api_captcha_remote 未找到，刮刮乐远程控制功能不可用")
+    logger.warning("⚠️ api_captcha_remote 未找到，远程过滑块接口不可用")
     CAPTCHA_ROUTER_AVAILABLE = False
 
 # 关键字文件路径
@@ -171,6 +171,11 @@ ip_blacklist = set()
 captcha_storage = {}
 CAPTCHA_EXPIRE_SECONDS = 300  # 验证码5分钟过期
 CAPTCHA_REQUIRE_AFTER_FAILURES = 2  # 失败2次后要求验证码
+CAPTCHA_MAX_STORAGE_SIZE = 2000  # 内存中同时保存的验证码上限
+CAPTCHA_GENERATE_WINDOW_SECONDS = 60  # 单IP生成验证码限流窗口（秒）
+CAPTCHA_GENERATE_MAX_REQUESTS_PER_IP = 30  # 单IP每分钟最多生成验证码次数
+CAPTCHA_RATE_TRACKER_MAX_IPS = 10000  # 限流追踪表最多保留IP条数
+captcha_generate_rate_tracker: Dict[str, List[float]] = {}
 
 # 防暴力破解参数
 BRUTE_FORCE_CONFIG = {
@@ -834,13 +839,71 @@ def generate_captcha_code(length: int = 4) -> str:
     return ''.join(secrets.choice(chars) for _ in range(length))
 
 
-def cleanup_expired_captchas():
+def cleanup_expired_captchas(now: Optional[float] = None):
     """清理过期的验证码"""
-    current_time = time.time()
-    expired = [cid for cid, data in captcha_storage.items() 
-               if current_time - data['created_at'] > CAPTCHA_EXPIRE_SECONDS]
+    current_time = time.time() if now is None else now
+    expired = [
+        cid for cid, data in captcha_storage.items()
+        if current_time - data['created_at'] > CAPTCHA_EXPIRE_SECONDS
+    ]
     for cid in expired:
         del captcha_storage[cid]
+
+
+def enforce_captcha_storage_limit(max_size: Optional[int] = None):
+    """限制验证码内存存储上限，超限时优先淘汰最旧的记录。"""
+    limit = CAPTCHA_MAX_STORAGE_SIZE if max_size is None else max_size
+    if limit <= 0:
+        captcha_storage.clear()
+        return
+    overflow = len(captcha_storage) - limit
+    if overflow <= 0:
+        return
+    oldest_ids = sorted(
+        captcha_storage.keys(),
+        key=lambda cid: captcha_storage[cid].get('created_at', 0.0),
+    )[:overflow]
+    for cid in oldest_ids:
+        captcha_storage.pop(cid, None)
+
+
+def check_captcha_generate_rate_limit(client_ip: str, now: Optional[float] = None) -> tuple[bool, int]:
+    """检查单IP生成验证码的滑动窗口限流。返回 (是否允许, 建议重试秒数)。"""
+    current_time = time.time() if now is None else now
+    window = CAPTCHA_GENERATE_WINDOW_SECONDS
+    max_requests = CAPTCHA_GENERATE_MAX_REQUESTS_PER_IP
+    cutoff = current_time - window
+
+    stale_ips = []
+    for ip_key, timestamps in captcha_generate_rate_tracker.items():
+        fresh = [ts for ts in timestamps if ts > cutoff]
+        if fresh:
+            captcha_generate_rate_tracker[ip_key] = fresh
+        else:
+            stale_ips.append(ip_key)
+    for ip_key in stale_ips:
+        captcha_generate_rate_tracker.pop(ip_key, None)
+
+    if (
+        client_ip not in captcha_generate_rate_tracker
+        and len(captcha_generate_rate_tracker) >= CAPTCHA_RATE_TRACKER_MAX_IPS
+    ):
+        evict_count = len(captcha_generate_rate_tracker) - CAPTCHA_RATE_TRACKER_MAX_IPS + 1
+        oldest_ips = sorted(
+            captcha_generate_rate_tracker.keys(),
+            key=lambda ip_key: captcha_generate_rate_tracker[ip_key][-1] if captcha_generate_rate_tracker[ip_key] else 0.0,
+        )[:evict_count]
+        for ip_key in oldest_ips:
+            captcha_generate_rate_tracker.pop(ip_key, None)
+
+    timestamps = captcha_generate_rate_tracker.get(client_ip, [])
+    if len(timestamps) >= max_requests:
+        retry_after = max(1, int(window - (current_time - timestamps[0])) + 1)
+        return False, retry_after
+
+    timestamps.append(current_time)
+    captcha_generate_rate_tracker[client_ip] = timestamps
+    return True, 0
 
 
 def verify_login_captcha(captcha_id: str, captcha_code: str, client_ip: str) -> tuple[bool, str]:
@@ -1265,12 +1328,12 @@ app = FastAPI(
     redoc_url="/redoc"
 )
 
-# 注册刮刮乐远程控制路由
+# 注册远程过滑块路由
 if CAPTCHA_ROUTER_AVAILABLE:
     app.include_router(captcha_router)
-    logger.info("✅ 已注册刮刮乐远程控制路由: /api/captcha")
+    logger.info("✅ 已注册远程过滑块路由: /api/captcha")
 else:
-    logger.warning("⚠️ 刮刮乐远程控制路由未注册")
+    logger.warning("⚠️ 远程过滑块路由未注册")
 
 # 初始化文件日志收集器
 setup_file_logging()
@@ -1453,21 +1516,34 @@ async def root():
 async def generate_captcha(request: Request):
     """生成验证码图片"""
     # 获取客户端IP
-    client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or \
-                request.headers.get('X-Real-IP', '') or \
-                request.client.host if request.client else 'unknown'
-    
-    # 清理过期验证码
-    cleanup_expired_captchas()
-    
+    client_ip = (
+        request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
+        or request.headers.get('X-Real-IP', '').strip()
+        or (request.client.host if request.client else 'unknown')
+    )
+
+    now = time.time()
+    allowed, retry_after = check_captcha_generate_rate_limit(client_ip, now=now)
+    if not allowed:
+        logger.warning(f"🚫 IP {client_ip} 生成验证码过于频繁，已限流 ({retry_after}s)")
+        raise HTTPException(
+            status_code=429,
+            detail="验证码请求过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    # 清理过期验证码，并限制内存存储上限
+    cleanup_expired_captchas(now=now)
+    enforce_captcha_storage_limit(CAPTCHA_MAX_STORAGE_SIZE - 1)
+
     # 生成验证码
     code = generate_captcha_code(4)
     captcha_id = secrets.token_urlsafe(16)
-    
+
     # 存储验证码
     captcha_storage[captcha_id] = {
         'code': code,
-        'created_at': time.time(),
+        'created_at': now,
         'ip': client_ip
     }
     
@@ -10394,18 +10470,6 @@ def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] =
         raise HTTPException(status_code=500, detail=f"获取商品信息失败: {str(e)}")
 
 
-# ==================== 商品搜索 API ====================
-
-class ItemSearchRequest(BaseModel):
-    keyword: str
-    page: int = 1
-    page_size: int = 20
-
-class ItemSearchMultipleRequest(BaseModel):
-    keyword: str
-    total_pages: int = 1
-
-
 class ProductMaterialRequest(BaseModel):
     title: str
     description: str
@@ -11231,154 +11295,6 @@ def get_product_publish_batch_status(
         "success": True,
         **db_manager.get_publish_batch_status(batch_id, current_user['user_id']),
     }
-
-
-@app.post("/items/search")
-async def search_items(
-    search_request: ItemSearchRequest,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
-):
-    """搜索闲鱼商品"""
-    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】" if current_user else "【未登录】"
-
-    try:
-        logger.info(f"{user_info} 开始单页搜索: 关键词='{search_request.keyword}', 页码={search_request.page}, 每页={search_request.page_size}")
-
-        from utils.item_search import search_xianyu_items
-
-        # 执行搜索
-        result = await search_xianyu_items(
-            keyword=search_request.keyword,
-            page=search_request.page,
-            page_size=search_request.page_size
-        )
-
-        # 检查是否有错误
-        has_error = result.get("error")
-        items_count = len(result.get("items", []))
-
-        logger.info(f"{user_info} 单页搜索完成: 获取到 {items_count} 条数据" +
-                   (f", 错误: {has_error}" if has_error else ""))
-
-        response_data = {
-            "success": True,
-            "data": result.get("items", []),
-            "total": result.get("total", 0),
-            "page": search_request.page,
-            "page_size": search_request.page_size,
-            "keyword": search_request.keyword,
-            "is_real_data": result.get("is_real_data", False),
-            "source": result.get("source", "unknown")
-        }
-
-        # 如果有错误信息，也包含在响应中
-        if has_error:
-            response_data["error"] = has_error
-
-        return response_data
-
-    except Exception as e:
-        error_msg = str(e)
-        logger.error(f"{user_info} 商品搜索失败: {error_msg}")
-        raise HTTPException(status_code=500, detail=f"商品搜索失败: {error_msg}")
-
-
-@app.get("/cookies/check")
-async def check_valid_cookies(
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
-):
-    """检查是否有有效的cookies账户（必须是启用状态）"""
-    try:
-        if cookie_manager.manager is None:
-            return {
-                "success": True,
-                "hasValidCookies": False,
-                "validCount": 0,
-                "enabledCount": 0,
-                "totalCount": 0
-            }
-
-        from db_manager import db_manager
-
-        # 获取所有cookies
-        all_cookies = db_manager.get_all_cookies()
-
-        # 检查启用状态和有效性
-        valid_cookies = []
-        enabled_cookies = []
-
-        for cookie_id, cookie_value in all_cookies.items():
-            # 检查是否启用
-            is_enabled = cookie_manager.manager.get_cookie_status(cookie_id)
-            if is_enabled:
-                enabled_cookies.append(cookie_id)
-                # 检查是否有效（长度大于50）
-                if len(cookie_value) > 50:
-                    valid_cookies.append(cookie_id)
-
-        return {
-            "success": True,
-            "hasValidCookies": len(valid_cookies) > 0,
-            "validCount": len(valid_cookies),
-            "enabledCount": len(enabled_cookies),
-            "totalCount": len(all_cookies)
-        }
-
-    except Exception as e:
-        logger.error(f"检查cookies失败: {str(e)}")
-        return {
-            "success": False,
-            "hasValidCookies": False,
-            "error": str(e)
-        }
-
-@app.post("/items/search_multiple")
-async def search_multiple_pages(
-    search_request: ItemSearchMultipleRequest,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional)
-):
-    """搜索多页闲鱼商品"""
-    user_info = f"【{current_user.get('username', 'unknown')}#{current_user.get('user_id', 'unknown')}】" if current_user else "【未登录】"
-
-    try:
-        logger.info(f"{user_info} 开始多页搜索: 关键词='{search_request.keyword}', 页数={search_request.total_pages}")
-
-        from utils.item_search import search_multiple_pages_xianyu
-
-        # 执行多页搜索
-        result = await search_multiple_pages_xianyu(
-            keyword=search_request.keyword,
-            total_pages=search_request.total_pages
-        )
-
-        # 检查是否有错误
-        has_error = result.get("error")
-        items_count = len(result.get("items", []))
-
-        logger.info(f"{user_info} 多页搜索完成: 获取到 {items_count} 条数据" +
-                   (f", 错误: {has_error}" if has_error else ""))
-
-        response_data = {
-            "success": True,
-            "data": result.get("items", []),
-            "total": result.get("total", 0),
-            "total_pages": search_request.total_pages,
-            "keyword": search_request.keyword,
-            "is_real_data": result.get("is_real_data", False),
-            "is_fallback": result.get("is_fallback", False),
-            "source": result.get("source", "unknown")
-        }
-
-        # 如果有错误信息，也包含在响应中
-        if has_error:
-            response_data["error"] = has_error
-
-        return response_data
-
-    except Exception as e:
-        error_msg = str(e)
-        logger.error(f"{user_info} 多页商品搜索失败: {error_msg}")
-        raise HTTPException(status_code=500, detail=f"多页商品搜索失败: {error_msg}")
 
 
 @app.post("/item-publish")

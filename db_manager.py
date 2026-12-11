@@ -1592,8 +1592,10 @@ Cookie数量: {cookie_count}
             admin_exists = cursor.fetchone()[0] > 0
 
             if not admin_exists:
-                # 首次创建admin用户，设置默认密码和管理员权限
-                default_password_hash = self._hash_password("admin123")
+                # 首次创建admin用户，优先读取环境变量 ADMIN_PASSWORD，未配置时沿用默认密码
+                configured_admin_password = os.getenv('ADMIN_PASSWORD', '').strip()
+                initial_admin_password = configured_admin_password or "admin123"
+                default_password_hash = self._hash_password(initial_admin_password)
                 # 检查is_admin列是否存在
                 try:
                     cursor.execute('SELECT is_admin FROM users LIMIT 1')
@@ -1607,7 +1609,10 @@ Cookie数量: {cookie_count}
                     INSERT INTO users (username, email, password_hash) VALUES
                     ('admin', 'admin@localhost', ?)
                     ''', (default_password_hash,))
-                logger.info("创建默认admin用户，默认密码已初始化，请尽快修改")
+                if configured_admin_password and configured_admin_password != "admin123":
+                    logger.info("创建默认admin用户，已使用环境变量 ADMIN_PASSWORD 初始化密码")
+                else:
+                    logger.info("创建默认admin用户，默认密码已初始化，请尽快修改")
 
             # 获取admin用户ID，用于历史数据绑定
             self._execute_sql(cursor, "SELECT id FROM users WHERE username = 'admin'")

@@ -4,6 +4,7 @@ import json
 import os
 import time
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, urlsplit
 
 import aiohttp
 from PIL import Image
@@ -20,6 +21,15 @@ from utils.product_sku import build_sku_payload_fields, normalize_sku_config
 # 这里改为可配置：环境变量 PUBLISH_ITEM_QUANTITY，缺省给足 800。
 DEFAULT_ITEM_QUANTITY_FALLBACK = 800
 MAX_ITEM_QUANTITY = 9999
+
+# 站内上传图片根目录：发布时如果拿到的是 static/uploads/images/... 这类相对路径，
+# 必须先读取本地文件转存到闲鱼 CDN；直接把相对路径传给平台会被拼到
+# img.alicdn.com/bao/uploaded/... 返回 404，导致商品上架无图。
+PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+STATIC_ROOT = os.path.join(PROJECT_ROOT, "static")
+UPLOAD_IMAGES_ROOT = os.path.join(STATIC_ROOT, "uploads", "images")
+MAX_LOCAL_IMAGE_BYTES = 20 * 1024 * 1024
+EXCLUDED_LOCAL_IMAGE_PREFIXES = ("face_verify_",)
 
 
 def _parse_default_quantity() -> int:
@@ -561,6 +571,78 @@ class ItemPublisher:
             "items": [dict(item) for item in sku_config.get("items") or []],
         }
 
+    @staticmethod
+    def _is_remote_image_url(image_url: str) -> bool:
+        lower_url = str(image_url or "").strip().lower()
+        return lower_url.startswith(("http://", "https://", "//"))
+
+    @classmethod
+    def _resolve_local_image_path(cls, image_url: str) -> Optional[str]:
+        """将站内上传图片路径解析为受限目录内的真实绝对路径；非法或不存在返回 None。"""
+        text = str(image_url or "").strip()
+        if not text or "\x00" in text or "\\" in text:
+            return None
+        if cls._is_remote_image_url(text) or text.lower().startswith("data:"):
+            return None
+
+        parsed = urlsplit(text)
+        if parsed.scheme or parsed.netloc:
+            return None
+
+        unquoted_path = unquote(parsed.path)
+        if "\x00" in unquoted_path or "\\" in unquoted_path:
+            return None
+
+        cleaned = unquoted_path.lstrip("/")
+        if cleaned.startswith("static/uploads/images/"):
+            relative_subpath = cleaned[len("static/uploads/images/"):]
+        elif cleaned.startswith("uploads/images/"):
+            relative_subpath = cleaned[len("uploads/images/"):]
+        else:
+            return None
+
+        if not relative_subpath or os.path.isabs(relative_subpath):
+            return None
+
+        parts = [part for part in relative_subpath.split("/") if part]
+        if not parts or any(part.startswith(".") for part in parts):
+            return None
+
+        allowed_root = os.path.realpath(UPLOAD_IMAGES_ROOT)
+        candidate = os.path.realpath(os.path.join(allowed_root, *parts))
+        try:
+            if os.path.commonpath([allowed_root, candidate]) != allowed_root:
+                return None
+        except ValueError:
+            return None
+
+        if candidate == allowed_root or not os.path.isfile(candidate):
+            return None
+
+        resolved_name = os.path.basename(candidate).lower()
+        if resolved_name.startswith(".") or any(
+            resolved_name.startswith(prefix) for prefix in EXCLUDED_LOCAL_IMAGE_PREFIXES
+        ):
+            return None
+
+        return candidate
+
+    @staticmethod
+    def _read_local_image_bytes(local_path: str, image_url: str) -> bytes:
+        try:
+            with open(local_path, "rb") as file_handle:
+                raw_bytes = file_handle.read(MAX_LOCAL_IMAGE_BYTES + 1)
+        except OSError as exc:
+            raise ValueError(f"读取站内图片失败: {image_url}") from exc
+
+        if not raw_bytes:
+            raise ValueError(f"站内图片内容为空: {image_url}")
+        if len(raw_bytes) > MAX_LOCAL_IMAGE_BYTES:
+            raise ValueError(
+                f"站内图片超过大小限制({MAX_LOCAL_IMAGE_BYTES // (1024 * 1024)}MB): {image_url}"
+            )
+        return raw_bytes
+
     async def prepare_image_for_publish(self, image: Dict[str, Any]) -> Dict[str, Any]:
         """将前端/素材中的图片描述统一转换为发布接口可用的图片信息。"""
         if not isinstance(image, dict):
@@ -568,11 +650,37 @@ class ItemPublisher:
 
         image_url = str(image.get("url") or image.get("image_url") or image.get("src") or "").strip()
         if image_url:
-            return {
-                "url": image_url,
-                "width": self._parse_dimension(image.get("width") or image.get("widthSize"), 800),
-                "height": self._parse_dimension(image.get("height") or image.get("heightSize"), 800),
-            }
+            if self._is_remote_image_url(image_url):
+                return {
+                    "url": image_url,
+                    "width": self._parse_dimension(image.get("width") or image.get("widthSize"), 800),
+                    "height": self._parse_dimension(image.get("height") or image.get("heightSize"), 800),
+                }
+
+            if image_url.lower().startswith("data:"):
+                header, sep, _ = image_url.partition(",")
+                lower_header = header.lower()
+                if not sep or not lower_header.startswith("data:image/") or not lower_header.endswith(";base64"):
+                    raise ValueError("图片 Data URI 格式无效，仅支持 Base64 图片")
+                image_content = self._decode_base64_image(image_url)
+                if not image_content:
+                    raise ValueError("图片内容为空")
+                return await self.upload_image(
+                    image_bytes=image_content,
+                    filename=image.get("filename") or image.get("name") or "item.jpg",
+                )
+
+            local_path = self._resolve_local_image_path(image_url)
+            if not local_path:
+                raise ValueError(f"站内图片不存在或路径不被允许: {image_url}")
+
+            raw_bytes = self._read_local_image_bytes(local_path, image_url)
+            safe_name = os.path.basename(local_path)
+            logger.info(f"【{self.cookie_id}】站内图片转存闲鱼 CDN: {safe_name} ({len(raw_bytes)} bytes)")
+            return await self.upload_image(
+                image_bytes=raw_bytes,
+                filename=safe_name,
+            )
 
         image_content = image.get("content") or image.get("data") or image.get("base64")
         if isinstance(image_content, str):

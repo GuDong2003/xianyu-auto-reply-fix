@@ -10217,16 +10217,22 @@ def export_backup(current_user: Dict[str, Any] = Depends(get_current_user)):
         raise HTTPException(status_code=500, detail=f"导出备份失败: {str(e)}")
 
 
+MAX_BACKUP_JSON_BYTES = 20 * 1024 * 1024
+
+
 @app.post("/backup/import")
 def import_backup(file: UploadFile = File(...), current_user: Dict[str, Any] = Depends(get_current_user)):
     """导入用户备份"""
     try:
         # 验证文件类型
-        if not file.filename.endswith('.json'):
+        filename = (file.filename or '').strip()
+        if not filename.lower().endswith('.json'):
             raise HTTPException(status_code=400, detail="只支持JSON格式的备份文件")
 
-        # 读取文件内容
-        content = file.file.read()
+        # 读取文件内容并限制体积，防止大文件占用过多内存
+        content = file.file.read(MAX_BACKUP_JSON_BYTES + 1)
+        if len(content) > MAX_BACKUP_JSON_BYTES:
+            raise HTTPException(status_code=400, detail="备份文件大小不能超过20MB")
         backup_data = json.loads(content.decode('utf-8'))
 
         # 导入备份到当前用户
@@ -10248,10 +10254,13 @@ def import_backup(file: UploadFile = File(...), current_user: Dict[str, Any] = D
         else:
             raise HTTPException(status_code=400, detail="备份导入失败")
 
-    except json.JSONDecodeError:
+    except HTTPException:
+        raise
+    except (UnicodeDecodeError, json.JSONDecodeError):
         raise HTTPException(status_code=400, detail="备份文件格式无效")
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"导入备份失败: {str(e)}")
+        logger.error(f"导入备份异常: {e}")
+        raise HTTPException(status_code=500, detail="导入备份失败")
 
 
 @app.post("/system/reload-cache")

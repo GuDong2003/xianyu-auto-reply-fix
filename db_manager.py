@@ -2,6 +2,8 @@ import sqlite3
 import os
 import threading
 import hashlib
+import hmac
+import secrets
 import time
 import json
 import random
@@ -1591,7 +1593,7 @@ Cookie数量: {cookie_count}
 
             if not admin_exists:
                 # 首次创建admin用户，设置默认密码和管理员权限
-                default_password_hash = hashlib.sha256("admin123".encode()).hexdigest()
+                default_password_hash = self._hash_password("admin123")
                 # 检查is_admin列是否存在
                 try:
                     cursor.execute('SELECT is_admin FROM users LIMIT 1')
@@ -4146,21 +4148,257 @@ Cookie数量: {cookie_count}
                 logger.error(f"导出备份失败: {e}")
                 raise
 
+    # 备份导入安全白名单与表顺序
+    _SAFE_SQL_IDENTIFIER_RE = re.compile(r'^[A-Za-z_][A-Za-z0-9_]*$')
+    _USER_BACKUP_TABLES = (
+        'cookies',
+        'keywords',
+        'cookie_status',
+        'default_replies',
+        'message_notifications',
+        'item_info',
+        'ai_reply_settings',
+        'ai_conversations',
+    )
+    _USER_BACKUP_COOKIE_SCOPED_TABLES = frozenset({
+        'keywords',
+        'cookie_status',
+        'default_replies',
+        'message_notifications',
+        'item_info',
+        'ai_reply_settings',
+        'ai_conversations',
+    })
+    _USER_BACKUP_STRIP_AUTOINC_ID_TABLES = frozenset({
+        'item_info',
+        'message_notifications',
+        'ai_conversations',
+    })
+    _SYSTEM_BACKUP_TABLES = (
+        'cookies',
+        'cards',
+        'delivery_rules',
+        'notification_channels',
+        'message_notifications',
+        'cookie_status',
+        'keywords',
+        'default_replies',
+        'system_settings',
+        'item_info',
+        'ai_reply_settings',
+        'ai_conversations',
+        'ai_item_cache',
+    )
+    _COOKIE_SECRET_COLUMNS = ('value', 'password', 'proxy_pass')
+
+    def _get_table_columns(self, cursor, table_name: str) -> set:
+        """读取白名单表的真实列名集合"""
+        cursor.execute(f'PRAGMA table_info("{table_name}")')
+        return {row[1] for row in cursor.fetchall()}
+
+    def _validate_backup_table(
+        self,
+        cursor,
+        table_name: str,
+        table_data: Any,
+    ) -> Tuple[List[str], List[List[Any]]]:
+        """校验单张备份表的结构、列名白名单与行数据长度"""
+        if not isinstance(table_data, dict):
+            raise ValueError(f"备份数据中 {table_name} 格式无效")
+
+        columns = table_data.get('columns')
+        rows = table_data.get('rows')
+        if not isinstance(columns, list) or not isinstance(rows, list):
+            raise ValueError(f"备份数据中 {table_name} 缺少有效的 columns/rows")
+
+        if not rows and not columns:
+            return [], []
+
+        if not columns:
+            raise ValueError(f"备份数据中 {table_name} 列名不能为空")
+
+        valid_columns = self._get_table_columns(cursor, table_name)
+        seen_columns = set()
+        validated_columns: List[str] = []
+        for col in columns:
+            if (
+                not isinstance(col, str)
+                or not self._SAFE_SQL_IDENTIFIER_RE.match(col)
+                or col not in valid_columns
+                or col in seen_columns
+            ):
+                raise ValueError(f"备份数据中 {table_name} 的列名无效")
+            seen_columns.add(col)
+            validated_columns.append(col)
+
+        validated_rows: List[List[Any]] = []
+        expected_len = len(validated_columns)
+        for row in rows:
+            if not isinstance(row, (list, tuple)) or len(row) != expected_len:
+                raise ValueError(f"备份数据中 {table_name} 的行数据列数不匹配")
+            validated_rows.append(list(row))
+
+        return validated_columns, validated_rows
+
     def import_backup(self, backup_data: Dict[str, any], user_id: int = None) -> bool:
-        """导入系统备份数据（支持用户隔离）"""
+        """导入系统备份数据（支持用户隔离与列名白名单防护）"""
         with self.lock:
             try:
                 # 验证备份数据格式
-                if not isinstance(backup_data, dict) or 'data' not in backup_data:
+                if not isinstance(backup_data, dict) or not isinstance(backup_data.get('data'), dict):
                     raise ValueError("备份数据格式无效")
 
-                # 开始事务
                 cursor = self.conn.cursor()
+                data = backup_data['data']
+
+                allowed_tables_order = (
+                    self._USER_BACKUP_TABLES if user_id is not None else self._SYSTEM_BACKUP_TABLES
+                )
+                allowed_tables = set(allowed_tables_order)
+
+                # 先完整校验所有表名、列名和行结构，避免执行任何清理后再失败
+                parsed_tables: Dict[str, Tuple[List[str], List[List[Any]]]] = {}
+                for table_name, table_data in data.items():
+                    if not isinstance(table_name, str) or table_name not in allowed_tables:
+                        if user_id is not None:
+                            raise ValueError(f"用户备份不允许导入表: {table_name}")
+                        continue
+                    cols, rows = self._validate_backup_table(cursor, table_name, table_data)
+                    parsed_tables[table_name] = (cols, rows)
+
+                # 用户级导入归属权预校验
+                user_import_cookie_ids = set()
+                if user_id is not None:
+                    cookies_entry = parsed_tables.get('cookies')
+                    if cookies_entry and cookies_entry[1]:
+                        cookie_cols, cookie_rows = cookies_entry
+                        if 'id' not in cookie_cols:
+                            raise ValueError("备份数据中 cookies 缺少 id 列")
+                        id_idx = cookie_cols.index('id')
+                        for row in cookie_rows:
+                            cid = row[id_idx]
+                            if not isinstance(cid, str) or not cid.strip():
+                                raise ValueError("备份数据中 cookies 包含无效账号ID")
+                            if cid in user_import_cookie_ids:
+                                raise ValueError("备份数据中 cookies 包含重复账号ID")
+                            user_import_cookie_ids.add(cid)
+
+                        # 禁止抢占其他用户已存在的 cookie_id（分批查询避免超出 SQLite 参数数量上限）
+                        cookie_id_list = list(user_import_cookie_ids)
+                        for start in range(0, len(cookie_id_list), 500):
+                            chunk = cookie_id_list[start:start + 500]
+                            placeholders = ','.join(['?' for _ in chunk])
+                            cursor.execute(
+                                f'SELECT id FROM cookies WHERE id IN ({placeholders}) AND user_id != ?',
+                                [*chunk, user_id],
+                            )
+                            if cursor.fetchone():
+                                raise ValueError("备份数据包含不属于当前用户的账号")
+
+                        # 强制写入/覆盖 user_id 为当前用户，并对敏感字段幂等加密
+                        normalized_cols = list(cookie_cols)
+                        if 'user_id' in normalized_cols:
+                            uid_idx = normalized_cols.index('user_id')
+                            append_uid = False
+                        else:
+                            normalized_cols.append('user_id')
+                            uid_idx = len(normalized_cols) - 1
+                            append_uid = True
+
+                        secret_indices = [
+                            normalized_cols.index(col)
+                            for col in self._COOKIE_SECRET_COLUMNS
+                            if col in normalized_cols
+                        ]
+
+                        updated_cookie_rows: List[List[Any]] = []
+                        for row in cookie_rows:
+                            new_row = list(row)
+                            if append_uid:
+                                new_row.append(user_id)
+                            else:
+                                new_row[uid_idx] = user_id
+                            for sec_idx in secret_indices:
+                                if new_row[sec_idx] not in (None, ''):
+                                    new_row[sec_idx] = self._encrypt_secret(new_row[sec_idx])
+                            updated_cookie_rows.append(new_row)
+                        parsed_tables['cookies'] = (normalized_cols, updated_cookie_rows)
+
+                    # 校验所有 cookie 关联表的 cookie_id 与外部引用归属
+                    owned_channel_ids = None
+                    for table_name in self._USER_BACKUP_COOKIE_SCOPED_TABLES:
+                        entry = parsed_tables.get(table_name)
+                        if not entry or not entry[1]:
+                            continue
+                        cols, rows = entry
+                        if 'cookie_id' not in cols:
+                            raise ValueError(f"备份数据中 {table_name} 缺少 cookie_id 列")
+                        cid_idx = cols.index('cookie_id')
+                        for row in rows:
+                            if row[cid_idx] not in user_import_cookie_ids:
+                                raise ValueError(f"备份数据中 {table_name} 包含不属于当前用户的账号")
+
+                        if table_name == 'message_notifications':
+                            if 'channel_id' not in cols:
+                                raise ValueError("备份数据中 message_notifications 缺少 channel_id 列")
+                            ch_idx = cols.index('channel_id')
+                            if owned_channel_ids is None:
+                                self._execute_sql(
+                                    cursor,
+                                    "SELECT id FROM notification_channels WHERE user_id = ?",
+                                    (user_id,),
+                                )
+                                owned_channel_ids = {r[0] for r in cursor.fetchall()}
+                            for row in rows:
+                                ch_id = row[ch_idx]
+                                if isinstance(ch_id, bool) or not isinstance(ch_id, int) or ch_id not in owned_channel_ids:
+                                    raise ValueError("备份数据中 message_notifications 包含不属于当前用户的通知渠道")
+
+                        # 剥离无外部引用的自增 id 列，防止与其他用户自增主键冲突或 ID 探测
+                        if table_name in self._USER_BACKUP_STRIP_AUTOINC_ID_TABLES and 'id' in cols:
+                            auto_id_idx = cols.index('id')
+                            stripped_cols = [c for i, c in enumerate(cols) if i != auto_id_idx]
+                            stripped_rows = [
+                                [val for i, val in enumerate(row) if i != auto_id_idx]
+                                for row in rows
+                            ]
+                            parsed_tables[table_name] = (stripped_cols, stripped_rows)
+                else:
+                    # 系统级导入：cookies 敏感字段幂等加密，system_settings 校验 key 列
+                    cookies_entry = parsed_tables.get('cookies')
+                    if cookies_entry and cookies_entry[1]:
+                        cookie_cols, cookie_rows = cookies_entry
+                        secret_indices = [
+                            cookie_cols.index(col)
+                            for col in self._COOKIE_SECRET_COLUMNS
+                            if col in cookie_cols
+                        ]
+                        if secret_indices:
+                            encrypted_rows: List[List[Any]] = []
+                            for row in cookie_rows:
+                                new_row = list(row)
+                                for sec_idx in secret_indices:
+                                    if new_row[sec_idx] not in (None, ''):
+                                        new_row[sec_idx] = self._encrypt_secret(new_row[sec_idx])
+                                encrypted_rows.append(new_row)
+                            parsed_tables['cookies'] = (cookie_cols, encrypted_rows)
+
+                    settings_entry = parsed_tables.get('system_settings')
+                    if settings_entry and settings_entry[1]:
+                        settings_cols, settings_rows = settings_entry
+                        if 'key' not in settings_cols:
+                            raise ValueError("备份数据中 system_settings 缺少 key 列")
+                        key_idx = settings_cols.index('key')
+                        filtered_settings_rows = [
+                            row for row in settings_rows if row[key_idx] != 'admin_password_hash'
+                        ]
+                        parsed_tables['system_settings'] = (settings_cols, filtered_settings_rows)
+
+                # 开始事务
                 self._execute_sql(cursor, "BEGIN TRANSACTION")
 
                 if user_id is not None:
                     # 用户级导入：只清空该用户的数据
-                    # 获取用户的cookie_id列表
                     self._execute_sql(cursor, "SELECT id FROM cookies WHERE user_id = ?", (user_id,))
                     user_cookie_ids = [row[0] for row in cursor.fetchall()]
 
@@ -4172,7 +4410,7 @@ Cookie数量: {cookie_count}
                                         'cookie_status', 'keywords', 'ai_conversations', 'ai_reply_settings']
 
                         for table in related_tables:
-                            cursor.execute(f"DELETE FROM {table} WHERE cookie_id IN ({placeholders})", user_cookie_ids)
+                            cursor.execute(f'DELETE FROM "{table}" WHERE cookie_id IN ({placeholders})', user_cookie_ids)
 
                         # 删除用户的cookies
                         self._execute_sql(cursor, "DELETE FROM cookies WHERE user_id = ?", (user_id,))
@@ -4185,46 +4423,26 @@ Cookie数量: {cookie_count}
                     ]
 
                     for table in tables:
-                        cursor.execute(f"DELETE FROM {table}")
+                        cursor.execute(f'DELETE FROM "{table}"')
 
                     # 清空系统设置（保留管理员密码）
                     self._execute_sql(cursor, "DELETE FROM system_settings WHERE key != 'admin_password_hash'")
 
-                # 导入数据
-                data = backup_data['data']
-                for table_name, table_data in data.items():
-                    if table_name not in ['cookies', 'keywords', 'cookie_status', 'cards',
-                                        'delivery_rules', 'default_replies', 'notification_channels',
-                                        'message_notifications', 'system_settings', 'item_info',
-                                        'ai_reply_settings', 'ai_conversations', 'ai_item_cache']:
+                # 按固定依赖顺序插入已校验的数据
+                for table_name in allowed_tables_order:
+                    entry = parsed_tables.get(table_name)
+                    if not entry:
                         continue
-
-                    columns = table_data['columns']
-                    rows = table_data['rows']
-
+                    columns, rows = entry
                     if not rows:
                         continue
 
-                    # 如果是用户级导入，需要确保cookies表的user_id正确
-                    if user_id is not None and table_name == 'cookies':
-                        # 更新所有导入的cookies的user_id
-                        updated_rows = []
-                        for row in rows:
-                            row_dict = dict(zip(columns, row))
-                            row_dict['user_id'] = user_id
-                            updated_rows.append([row_dict[col] for col in columns])
-                        rows = updated_rows
-
-                    # 构建插入语句
-                    placeholders = ','.join(['?' for _ in columns])
-
-                    if table_name == 'system_settings':
-                        # 系统设置需要特殊处理，避免覆盖管理员密码
-                        for row in rows:
-                            if len(row) >= 1 and row[0] != 'admin_password_hash':
-                                cursor.execute(f"INSERT INTO {table_name} ({','.join(columns)}) VALUES ({placeholders})", row)
-                    else:
-                        cursor.executemany(f"INSERT INTO {table_name} ({','.join(columns)}) VALUES ({placeholders})", rows)
+                    quoted_columns = ', '.join(f'"{col}"' for col in columns)
+                    placeholders = ', '.join(['?' for _ in columns])
+                    cursor.executemany(
+                        f'INSERT INTO "{table_name}" ({quoted_columns}) VALUES ({placeholders})',
+                        rows,
+                    )
 
                 # 提交事务
                 self.conn.commit()
@@ -4233,7 +4451,8 @@ Cookie数量: {cookie_count}
 
             except Exception as e:
                 logger.error(f"导入备份失败: {e}")
-                self.conn.rollback()
+                if self.conn and self.conn.in_transaction:
+                    self.conn.rollback()
                 return False
 
     # -------------------- 系统设置操作 --------------------
@@ -4286,12 +4505,125 @@ Cookie数量: {cookie_count}
 
     # ==================== 用户管理方法 ====================
 
+    _PASSWORD_SCRYPT_N = 16384
+    _PASSWORD_SCRYPT_R = 8
+    _PASSWORD_SCRYPT_P = 1
+    _PASSWORD_SCRYPT_DKLEN = 32
+    _PASSWORD_SCRYPT_MAXMEM = 64 * 1024 * 1024
+    _PASSWORD_PBKDF2_ITERATIONS = 600000
+    _PASSWORD_SALT_BYTES = 16
+
+    @classmethod
+    def _hash_password(cls, password: str) -> str:
+        """生成带随机盐的密码哈希（优先使用 scrypt，不可用时回退 PBKDF2-SHA256）。"""
+        salt = secrets.token_bytes(cls._PASSWORD_SALT_BYTES)
+        password_bytes = password.encode('utf-8')
+        if hasattr(hashlib, 'scrypt'):
+            derived = hashlib.scrypt(
+                password_bytes,
+                salt=salt,
+                n=cls._PASSWORD_SCRYPT_N,
+                r=cls._PASSWORD_SCRYPT_R,
+                p=cls._PASSWORD_SCRYPT_P,
+                maxmem=cls._PASSWORD_SCRYPT_MAXMEM,
+                dklen=cls._PASSWORD_SCRYPT_DKLEN,
+            )
+            return (
+                f"scrypt${cls._PASSWORD_SCRYPT_N}${cls._PASSWORD_SCRYPT_R}$"
+                f"{cls._PASSWORD_SCRYPT_P}${salt.hex()}${derived.hex()}"
+            )
+        derived = hashlib.pbkdf2_hmac(
+            'sha256',
+            password_bytes,
+            salt,
+            cls._PASSWORD_PBKDF2_ITERATIONS,
+            dklen=cls._PASSWORD_SCRYPT_DKLEN,
+        )
+        return f"pbkdf2_sha256${cls._PASSWORD_PBKDF2_ITERATIONS}${salt.hex()}${derived.hex()}"
+
+    @classmethod
+    def _verify_password_hash(cls, password: str, stored_hash: str) -> Tuple[bool, bool]:
+        """校验密码哈希，返回 (是否匹配, 是否需要平滑升级哈希)。"""
+        if not isinstance(password, str) or not isinstance(stored_hash, str) or not stored_hash:
+            return False, False
+
+        password_bytes = password.encode('utf-8')
+
+        if stored_hash.startswith('scrypt$'):
+            if not hasattr(hashlib, 'scrypt'):
+                return False, False
+            parts = stored_hash.split('$')
+            if len(parts) != 6:
+                return False, False
+            try:
+                n = int(parts[1])
+                r = int(parts[2])
+                p = int(parts[3])
+                salt = bytes.fromhex(parts[4])
+                expected = bytes.fromhex(parts[5])
+            except ValueError:
+                return False, False
+            if (
+                n < 1024
+                or n > (1 << 18)
+                or (n & (n - 1)) != 0
+                or r < 1
+                or r > 32
+                or p < 1
+                or p > 8
+                or not salt
+                or not expected
+                or 128 * r * n > cls._PASSWORD_SCRYPT_MAXMEM
+            ):
+                return False, False
+            try:
+                derived = hashlib.scrypt(
+                    password_bytes,
+                    salt=salt,
+                    n=n,
+                    r=r,
+                    p=p,
+                    maxmem=cls._PASSWORD_SCRYPT_MAXMEM,
+                    dklen=len(expected),
+                )
+            except ValueError:
+                return False, False
+            matched = hmac.compare_digest(derived, expected)
+            needs_upgrade = matched and (
+                n < cls._PASSWORD_SCRYPT_N
+                or r < cls._PASSWORD_SCRYPT_R
+                or p < cls._PASSWORD_SCRYPT_P
+            )
+            return matched, needs_upgrade
+
+        if stored_hash.startswith('pbkdf2_sha256$'):
+            parts = stored_hash.split('$')
+            if len(parts) != 4:
+                return False, False
+            try:
+                iterations = int(parts[1])
+                salt = bytes.fromhex(parts[2])
+                expected = bytes.fromhex(parts[3])
+            except ValueError:
+                return False, False
+            if iterations < 10000 or iterations > 2000000 or not salt or not expected:
+                return False, False
+            derived = hashlib.pbkdf2_hmac('sha256', password_bytes, salt, iterations, dklen=len(expected))
+            matched = hmac.compare_digest(derived, expected)
+            needs_upgrade = matched and (hasattr(hashlib, 'scrypt') or iterations < cls._PASSWORD_PBKDF2_ITERATIONS)
+            return matched, needs_upgrade
+
+        # 兼容历史无盐 SHA-256 哈希，登录成功后由调用方自动升级为带盐哈希
+        legacy_hash = hashlib.sha256(password_bytes).hexdigest()
+        matched = hmac.compare_digest(legacy_hash, stored_hash)
+        return matched, matched
+
     def create_user(self, username: str, email: str, password: str) -> bool:
         """创建新用户"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                password_hash = hashlib.sha256(password.encode()).hexdigest()
+                password_hash = self._hash_password(password)
 
                 cursor.execute('''
                 INSERT INTO users (username, email, password_hash)
@@ -4395,20 +4727,38 @@ Cookie数量: {cookie_count}
                 return None
 
     def verify_user_password(self, username: str, password: str) -> bool:
-        """验证用户密码"""
+        """验证用户密码（兼容历史 SHA-256 并在验证成功后无感升级为带盐 scrypt 哈希）"""
         user = self.get_user_by_username(username)
         if not user:
             return False
 
-        password_hash = hashlib.sha256(password.encode()).hexdigest()
-        return user['password_hash'] == password_hash and user['is_active']
+        matched, needs_upgrade = self._verify_password_hash(password, user['password_hash'])
+        if not (matched and user['is_active']):
+            return False
+
+        if needs_upgrade:
+            with self.lock:
+                try:
+                    new_hash = self._hash_password(password)
+                    cursor = self.conn.cursor()
+                    cursor.execute('''
+                    UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    ''', (new_hash, user['id']))
+                    self.conn.commit()
+                    logger.info(f"用户 {username} 的密码哈希已自动升级为加盐格式")
+                except Exception as e:
+                    logger.warning(f"自动升级用户 {username} 密码哈希失败: {e}")
+                    if self.conn and self.conn.in_transaction:
+                        self.conn.rollback()
+        return True
 
     def update_user_password(self, username: str, new_password: str) -> bool:
         """更新用户密码"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                password_hash = hashlib.sha256(new_password.encode()).hexdigest()
+                password_hash = self._hash_password(new_password)
 
                 cursor.execute('''
                 UPDATE users SET password_hash = ?, updated_at = CURRENT_TIMESTAMP
@@ -5084,7 +5434,7 @@ Cookie数量: {cookie_count}
                            c.is_multi_spec, c.spec_name, c.spec_value,
                            c.spec_name_2, c.spec_value_2
                     FROM delivery_rules dr
-                    LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.user_id = ?
                     ORDER BY dr.created_at DESC
                     ''', (user_id,))
@@ -5148,7 +5498,7 @@ Cookie数量: {cookie_count}
                            c.delay_seconds as card_delay_seconds,
                            c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2
                     FROM delivery_rules dr
-                    LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.enabled = 1 AND c.enabled = 1 AND dr.user_id = ?
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     {non_multi_filter}
@@ -5234,7 +5584,7 @@ Cookie数量: {cookie_count}
                            c.is_multi_spec, c.spec_name, c.spec_value,
                            c.spec_name_2, c.spec_value_2
                     FROM delivery_rules dr
-                    LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.id = ? AND dr.user_id = ?
                     ''', (rule_id, user_id))
                 else:
@@ -5710,7 +6060,7 @@ Cookie数量: {cookie_count}
                 cursor = self.conn.cursor()
 
                 # 构建user_id过滤条件
-                user_filter = "AND dr.user_id = ?" if user_id is not None else ""
+                user_filter = "AND dr.user_id = ? AND c.user_id = dr.user_id" if user_id is not None else ""
 
                 def _normalize_spec_for_match(value: str) -> str:
                     """规格匹配标准化：忽略大小写、前后空白、半角/全角空格差异。"""

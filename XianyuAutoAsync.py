@@ -12848,14 +12848,77 @@ class XianyuLive:
             if total_steps > 1 and index < total_steps:
                 await asyncio.sleep(0.3)
 
+    @staticmethod
+    def _parse_api_card_timeout(raw_timeout, default: float = 10.0) -> float:
+        try:
+            parsed = float(raw_timeout)
+            if parsed > 0:
+                return parsed
+        except (TypeError, ValueError):
+            pass
+        return float(default)
+
+    @staticmethod
+    def _parse_api_card_max_retries(api_config: dict) -> int:
+        """API 卡券默认单次请求不自动重试，避免结果不明确时重复领取。
+
+        仅当 api_config 显式配置了 max_retries（正整数，上限 3）时才允许重试。
+        """
+        raw_retries = api_config.get('max_retries')
+        if raw_retries is None or raw_retries == '':
+            return 0
+        try:
+            parsed = int(raw_retries)
+        except (TypeError, ValueError):
+            return 0
+        return max(0, min(parsed, 3))
+
+    @staticmethod
+    def _normalize_api_card_dict_field(raw_value, field_name: str):
+        if raw_value is None:
+            return {}
+        if isinstance(raw_value, str):
+            stripped = raw_value.strip()
+            if not stripped:
+                return {}
+            parsed = json.loads(stripped)
+        else:
+            parsed = raw_value
+        if not isinstance(parsed, dict):
+            raise ValueError(f"API配置中的 {field_name} 必须是 JSON 对象")
+        return parsed
+
+    @staticmethod
+    def _sanitize_api_url_for_log(url: str) -> str:
+        try:
+            parsed = urlparse(url)
+            if parsed.scheme and parsed.netloc:
+                return f"{parsed.scheme}://{parsed.netloc}{parsed.path}"
+        except Exception:
+            pass
+        return url
+
+    @staticmethod
+    def _normalize_api_query_params(params: dict) -> dict:
+        normalized = {}
+        for key, value in params.items():
+            if key is None:
+                continue
+            key_str = str(key)
+            if value is None:
+                normalized[key_str] = ''
+            elif isinstance(value, bool):
+                normalized[key_str] = 'true' if value else 'false'
+            elif isinstance(value, (dict, list)):
+                normalized[key_str] = json.dumps(value, ensure_ascii=False)
+            elif isinstance(value, (str, int, float)):
+                normalized[key_str] = value
+            else:
+                normalized[key_str] = str(value)
+        return normalized
+
     async def _get_api_card_content(self, rule, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None, retry_count=0):
-        """调用API获取卡券内容，支持动态参数替换和重试机制"""
-        max_retries = 4
-
-        if retry_count >= max_retries:
-            logger.error(f"API调用失败，已达到最大重试次数({max_retries})")
-            return None
-
+        """调用第三方 API 获取卡券内容（使用独立 ClientSession 隔离事件循环与闲鱼 Cookie）。"""
         try:
             import aiohttp
             import json
@@ -12863,53 +12926,69 @@ class XianyuLive:
             api_config = rule.get('api_config')
             if not api_config:
                 logger.error(f"API配置为空，规则ID: {rule.get('id')}, 卡券名称: {rule.get('card_name')}")
-                logger.warning(f"规则详情: {rule}")
                 return None
 
             # 解析API配置
             if isinstance(api_config, str):
                 api_config = json.loads(api_config)
+            if not isinstance(api_config, dict):
+                logger.error(f"API配置格式无效，规则ID: {rule.get('id')}")
+                return None
 
-            url = api_config.get('url')
-            method = api_config.get('method', 'GET').upper()
-            timeout = api_config.get('timeout', 10)
-            headers = api_config.get('headers', '{}')
-            params = api_config.get('params', '{}')
+            max_retries = self._parse_api_card_max_retries(api_config)
+            if retry_count > max_retries:
+                logger.error(f"API调用失败，已达到最大重试次数({max_retries})")
+                return None
 
-            # 解析headers和params
-            if isinstance(headers, str):
-                headers = json.loads(headers)
-            if isinstance(params, str):
-                params = json.loads(params)
+            url = str(api_config.get('url') or '').strip()
+            parsed_url = urlparse(url)
+            if not url or parsed_url.scheme.lower() not in ('http', 'https') or not parsed_url.netloc:
+                logger.error(f"API地址无效，规则ID: {rule.get('id')}")
+                return None
+
+            method = str(api_config.get('method') or 'GET').strip().upper()
+            if method not in ('GET', 'POST'):
+                logger.error(f"不支持的HTTP方法: {method}")
+                return None
+
+            timeout_seconds = self._parse_api_card_timeout(api_config.get('timeout', 10), default=10.0)
+            headers_dict = self._normalize_api_card_dict_field(api_config.get('headers'), 'headers')
+            request_headers = {
+                str(k): str(v)
+                for k, v in headers_dict.items()
+                if k is not None and v is not None
+            }
+            params = self._normalize_api_card_dict_field(api_config.get('params'), 'params')
 
             # 有动态参数时进行替换（GET 的 query 参数同样需要，
             # 否则 {order_id} 等占位符会原样发给对方接口）
             if params:
                 params = await self._replace_api_dynamic_params(params, order_id, item_id, buyer_id, spec_name, spec_value)
 
-            retry_info = f" (重试 {retry_count + 1}/{max_retries})" if retry_count > 0 else ""
-            logger.info(f"调用API获取卡券: {method} {url}{retry_info}")
-            if method == 'POST' and params:
-                logger.warning(f"POST请求参数: {json.dumps(params, ensure_ascii=False)}")
+            safe_url = self._sanitize_api_url_for_log(url)
+            retry_info = f" (重试 {retry_count}/{max_retries})" if retry_count > 0 else ""
+            logger.info(
+                f"调用API获取卡券: {method} {safe_url}{retry_info} "
+                f"(timeout={timeout_seconds}s, param_keys={list(params.keys()) if isinstance(params, dict) else []})"
+            )
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
-            # 发起HTTP请求
-            timeout_obj = aiohttp.ClientTimeout(total=timeout)
-
-            if method == 'GET':
-                async with self.session.get(url, headers=headers, params=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            elif method == 'POST':
-                async with self.session.post(url, headers=headers, json=params, timeout=timeout_obj) as response:
-                    status_code = response.status
-                    response_text = await response.text()
-            else:
-                logger.error(f"不支持的HTTP方法: {method}")
-                return None
+            # 在当前运行事件循环内创建并关闭独立 ClientSession：
+            # 1) 不复用绑定到其他事件循环的 self.session，避免跨循环 timeout 上下文异常；
+            # 2) 使用空 CookieJar 且仅携带卡券配置的请求头，不泄露闲鱼账号 Cookie 和默认请求头。
+            timeout_obj = aiohttp.ClientTimeout(total=timeout_seconds)
+            async with aiohttp.ClientSession(
+                timeout=timeout_obj,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as api_session:
+                if method == 'GET':
+                    query_params = self._normalize_api_query_params(params) if params else None
+                    async with api_session.get(url, headers=request_headers, params=query_params) as response:
+                        status_code = response.status
+                        response_text = await response.text()
+                else:
+                    async with api_session.post(url, headers=request_headers, json=params) as response:
+                        status_code = response.status
+                        response_text = await response.text()
 
             if status_code == 200:
                 # 尝试解析JSON响应，如果失败则使用原始文本
@@ -12917,7 +12996,18 @@ class XianyuLive:
                     result = json.loads(response_text)
                     # 如果返回的是对象，尝试提取常见的内容字段
                     if isinstance(result, dict):
-                        content = result.get('data') or result.get('content') or result.get('card') or str(result)
+                        raw_content = None
+                        for field in ('data', 'content', 'card'):
+                            candidate = result.get(field)
+                            if candidate is not None and candidate != '':
+                                raw_content = candidate
+                                break
+                        if raw_content is None:
+                            content = json.dumps(result, ensure_ascii=False)
+                        elif isinstance(raw_content, (dict, list)):
+                            content = json.dumps(raw_content, ensure_ascii=False)
+                        else:
+                            content = str(raw_content)
                     else:
                         content = str(result)
                 except Exception:
@@ -12926,30 +13016,41 @@ class XianyuLive:
                 logger.info(f"API调用成功，返回内容长度: {len(content)}")
                 return content
             else:
-                logger.warning(f"API调用失败: {status_code} - {response_text[:200]}...")
+                logger.warning(f"API调用失败: HTTP {status_code} - {response_text[:200]}...")
 
-                # 如果是服务器错误(5xx)或请求超时，进行重试
+                # 结果不明确时默认不自动重试，避免对有领卡副作用的接口造成重复领取；
+                # 仅在显式配置 max_retries > 0 时重试 5xx / 408。
                 if status_code >= 500 or status_code == 408:
-                    if retry_count < max_retries - 1:
+                    if retry_count < max_retries:
                         wait_time = (retry_count + 1) * 2  # 递增等待时间: 2s, 4s, 6s
-                        logger.info(f"等待 {wait_time} 秒后重试...")
+                        logger.info(f"等待 {wait_time} 秒后重试 API 卡券请求...")
                         await asyncio.sleep(wait_time)
                         return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1)
+                    logger.warning("API返回结果不明确，不自动重试以避免重复领取，请先核对上游发卡状态")
 
                 return None
 
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
-            logger.warning(f"API调用网络异常: {self._safe_str(e)}")
+            error_kind = type(e).__name__
+            logger.warning(f"API调用网络/超时异常({error_kind}): {self._safe_str(e)}")
 
-            # 网络异常也进行重试
-            if retry_count < max_retries - 1:
+            configured_max_retries = 0
+            try:
+                cfg = rule.get('api_config')
+                if isinstance(cfg, str):
+                    cfg = json.loads(cfg)
+                if isinstance(cfg, dict):
+                    configured_max_retries = self._parse_api_card_max_retries(cfg)
+            except Exception:
+                configured_max_retries = 0
+
+            if retry_count < configured_max_retries:
                 wait_time = (retry_count + 1) * 2  # 递增等待时间
-                logger.info(f"等待 {wait_time} 秒后重试...")
+                logger.info(f"等待 {wait_time} 秒后重试 API 卡券请求...")
                 await asyncio.sleep(wait_time)
                 return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1)
-            else:
-                logger.error(f"API调用网络异常，已达到最大重试次数: {self._safe_str(e)}")
-                return None
+            logger.error(f"API调用结果不明确({error_kind})，已停止自动重试以避免重复领取: {self._safe_str(e)}")
+            return None
 
         except Exception as e:
             logger.error(f"API调用异常: {self._safe_str(e)}")
@@ -13035,86 +13136,86 @@ class XianyuLive:
 
             logger.info(f"调用亦凡API: 商户ID={user_id}, 商品ID={goods_id}, 充值账号={recharge_account}, 回调URL={callback_url if callback_url else '无'}")
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
-            # 发起API请求（使用data而不是json，发送form格式）
+            # 发起API请求（使用独立会话隔离事件循环与闲鱼 Cookie，发送 form 格式）
             api_url = "http://price.78shuk.top/dockapiv3/order/create"
             
             timeout_obj = aiohttp.ClientTimeout(total=30)
-            async with self.session.post(api_url, data=params, timeout=timeout_obj) as response:
-                status_code = response.status
-                response_text = await response.text()
+            async with aiohttp.ClientSession(
+                timeout=timeout_obj,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as yifan_session:
+                async with yifan_session.post(api_url, data=params) as response:
+                    status_code = response.status
+                    response_text = await response.text()
 
-                logger.info(f"亦凡API返回状态码: {status_code}, 响应: {response_text}")
+            logger.info(f"亦凡API返回状态码: {status_code}, 响应: {response_text}")
 
-                if status_code == 200:
-                    try:
-                        result = json.loads(response_text)
-                        # 根据亦凡API的返回格式处理：code为1表示成功
-                        if result.get('code') == 1:
-                            # 提取订单信息
-                            data = result.get('data', {})
-                            order_no = data.get('orderno', '')
-                            us_order_no = data.get('usorderno', '')
-                            
-                            # 构建成功消息
-                            success_msg = f"✅ 自动发货订单已提交成功\n\n"
-                            success_msg += f"📋 订单信息：\n"
-                            success_msg += f"平台订单号: {order_no}\n"
-                            if us_order_no:
-                                success_msg += f"商家订单号: {us_order_no}\n"
-                            
-                            # 添加查询地址（从全局配置读取）
-                            query_url = YIFAN_API.get('query_url', 'http://116.196.116.76/yifan.php')
-                            success_msg += f"\n🔍 查询卡密：\n"
-                            success_msg += f"{query_url}\n"
-                            success_msg += f"(输入订单号查询)\n"
-                            
-                            # 添加提示信息
-                            success_msg += f"\n⏰ 温馨提示：\n"
-                            success_msg += f"订单处理需要一定时间，请耐心等待。\n"
-                            success_msg += f"如果1小时后仍未看到卡密信息，\n"
-                            success_msg += f"请联系客服处理。"
-                            
-                            logger.info(f"亦凡API调用成功: order_no={order_no}")
-                            
-                            # 将亦凡订单号记录到数据库（用于后续回调匹配）
-                            if order_id and order_no:
-                                try:
-                                    from db_manager import db_manager
-                                    # 更新订单的亦凡订单号和chat_id
-                                    db_manager.update_order_yifan_status(
-                                        order_id=order_id,
-                                        yifan_orderno=order_no,
-                                        delivery_status='processing'
-                                    )
-                                    if chat_id:
-                                        db_manager.update_order_chat_id(order_id, chat_id)
-                                    logger.info(f"已记录亦凡订单信息: order_id={order_id}, yifan_orderno={order_no}")
-                                except Exception as e:
-                                    logger.error(f"记录亦凡订单信息失败: {e}")
-                            
-                            return success_msg
-                        else:
-                            # code不为1，下单失败，需要通知用户
-                            error_msg = result.get('msg', '未知错误')
-                            logger.error(f"亦凡API调用失败: code={result.get('code')}, msg={error_msg}")
-                            
-                            # 发送通知给用户
-                            if chat_id and buyer_id:
+            if status_code == 200:
+                try:
+                    result = json.loads(response_text)
+                    # 根据亦凡API的返回格式处理：code为1表示成功
+                    if result.get('code') == 1:
+                        # 提取订单信息
+                        data = result.get('data', {})
+                        order_no = data.get('orderno', '')
+                        us_order_no = data.get('usorderno', '')
+                        
+                        # 构建成功消息
+                        success_msg = f"✅ 自动发货订单已提交成功\n\n"
+                        success_msg += f"📋 订单信息：\n"
+                        success_msg += f"平台订单号: {order_no}\n"
+                        if us_order_no:
+                            success_msg += f"商家订单号: {us_order_no}\n"
+                        
+                        # 添加查询地址（从全局配置读取）
+                        query_url = YIFAN_API.get('query_url', 'http://116.196.116.76/yifan.php')
+                        success_msg += f"\n🔍 查询卡密：\n"
+                        success_msg += f"{query_url}\n"
+                        success_msg += f"(输入订单号查询)\n"
+                        
+                        # 添加提示信息
+                        success_msg += f"\n⏰ 温馨提示：\n"
+                        success_msg += f"订单处理需要一定时间，请耐心等待。\n"
+                        success_msg += f"如果1小时后仍未看到卡密信息，\n"
+                        success_msg += f"请联系客服处理。"
+                        
+                        logger.info(f"亦凡API调用成功: order_no={order_no}")
+                        
+                        # 将亦凡订单号记录到数据库（用于后续回调匹配）
+                        if order_id and order_no:
+                            try:
                                 from db_manager import db_manager
-                                notification_msg = f"❌ 自动发货失败\n错误信息: {error_msg}\n请联系客服处理"
-                                await self.send_notification("系统", buyer_id, notification_msg, item_id or "unknown", chat_id)
-                            
-                            return None
-                    except Exception as e:
-                        logger.error(f"解析亦凡API返回失败: {self._safe_str(e)}")
+                                # 更新订单的亦凡订单号和chat_id
+                                db_manager.update_order_yifan_status(
+                                    order_id=order_id,
+                                    yifan_orderno=order_no,
+                                    delivery_status='processing'
+                                )
+                                if chat_id:
+                                    db_manager.update_order_chat_id(order_id, chat_id)
+                                logger.info(f"已记录亦凡订单信息: order_id={order_id}, yifan_orderno={order_no}")
+                            except Exception as e:
+                                logger.error(f"记录亦凡订单信息失败: {e}")
+                        
+                        return success_msg
+                    else:
+                        # code不为1，下单失败，需要通知用户
+                        error_msg = result.get('msg', '未知错误')
+                        logger.error(f"亦凡API调用失败: code={result.get('code')}, msg={error_msg}")
+                        
+                        # 发送通知给用户
+                        if chat_id and buyer_id:
+                            from db_manager import db_manager
+                            notification_msg = f"❌ 自动发货失败\n错误信息: {error_msg}\n请联系客服处理"
+                            await self.send_notification("系统", buyer_id, notification_msg, item_id or "unknown", chat_id)
+                        
                         return None
-                else:
-                    logger.error(f"亦凡API调用失败: HTTP {status_code} - {response_text[:200]}")
+                except Exception as e:
+                    logger.error(f"解析亦凡API返回失败: {self._safe_str(e)}")
                     return None
+            else:
+                logger.error(f"亦凡API调用失败: HTTP {status_code} - {response_text[:200]}")
+                return None
 
         except Exception as e:
             logger.error(f"亦凡API调用异常: {self._safe_str(e)}")
@@ -13175,57 +13276,57 @@ class XianyuLive:
 
             logger.info(f"调用亦凡API: 商户ID={user_id}, 商品ID={goods_id}, 充值账号={account}, 回调URL={callback_url if callback_url else '无'}")
 
-            # 确保session存在
-            if not self.session:
-                await self.create_session()
-
-            # 发起API请求（使用data而不是json，发送form格式）
+            # 发起API请求（使用独立会话隔离事件循环与闲鱼 Cookie，发送 form 格式）
             api_url = "http://price.78shuk.top/dockapiv3/order/create"
             
             timeout_obj = aiohttp.ClientTimeout(total=30)
-            async with self.session.post(api_url, data=params, timeout=timeout_obj) as response:
-                status_code = response.status
-                response_text = await response.text()
+            async with aiohttp.ClientSession(
+                timeout=timeout_obj,
+                cookie_jar=aiohttp.DummyCookieJar(),
+            ) as yifan_session:
+                async with yifan_session.post(api_url, data=params) as response:
+                    status_code = response.status
+                    response_text = await response.text()
 
-                logger.info(f"亦凡API返回状态码: {status_code}, 响应: {response_text}")
+            logger.info(f"亦凡API返回状态码: {status_code}, 响应: {response_text}")
 
-                if status_code == 200:
-                    try:
-                        result = json.loads(response_text)
-                        if result.get('code') == 1:
-                            # 下单成功
-                            data = result.get('data', {})
-                            order_no = data.get('orderno', '')
-                            us_order_no = data.get('usorderno', '')
-                            
-                            success_msg = f"✅ 下单成功\n"
-                            success_msg += f"订单号: {order_no}\n"
-                            if us_order_no:
-                                success_msg += f"用户订单号: {us_order_no}\n"
-                            success_msg += f"充值账号: {account}\n"
-                            success_msg += f"返回信息: {result.get('msg', '提交成功')}\n"
-                            success_msg += f"有任何问题，请及时联系客服处理。"
-                            
-                            logger.info(f"亦凡API调用成功: {success_msg}")
-                            return success_msg
-                        else:
-                            # 下单失败
-                            error_msg = result.get('msg', '未知错误')
-                            logger.error(f"亦凡API调用失败: code={result.get('code')}, msg={error_msg}")
-                            
-                            # 发送通知给用户
-                            if chat_id and buyer_id:
-                                from db_manager import db_manager
-                                notification_msg = f"❌ 自动发货失败\n错误信息: {error_msg}\n请联系客服处理"
-                                await self.send_notification("系统", buyer_id, notification_msg, item_id or "unknown", chat_id)
-                            
-                            return None
-                    except Exception as e:
-                        logger.error(f"解析亦凡API返回失败: {self._safe_str(e)}")
+            if status_code == 200:
+                try:
+                    result = json.loads(response_text)
+                    if result.get('code') == 1:
+                        # 下单成功
+                        data = result.get('data', {})
+                        order_no = data.get('orderno', '')
+                        us_order_no = data.get('usorderno', '')
+                        
+                        success_msg = f"✅ 下单成功\n"
+                        success_msg += f"订单号: {order_no}\n"
+                        if us_order_no:
+                            success_msg += f"用户订单号: {us_order_no}\n"
+                        success_msg += f"充值账号: {account}\n"
+                        success_msg += f"返回信息: {result.get('msg', '提交成功')}\n"
+                        success_msg += f"有任何问题，请及时联系客服处理。"
+                        
+                        logger.info(f"亦凡API调用成功: {success_msg}")
+                        return success_msg
+                    else:
+                        # 下单失败
+                        error_msg = result.get('msg', '未知错误')
+                        logger.error(f"亦凡API调用失败: code={result.get('code')}, msg={error_msg}")
+                        
+                        # 发送通知给用户
+                        if chat_id and buyer_id:
+                            from db_manager import db_manager
+                            notification_msg = f"❌ 自动发货失败\n错误信息: {error_msg}\n请联系客服处理"
+                            await self.send_notification("系统", buyer_id, notification_msg, item_id or "unknown", chat_id)
+                        
                         return None
-                else:
-                    logger.error(f"亦凡API调用失败: HTTP {status_code} - {response_text[:200]}")
+                except Exception as e:
+                    logger.error(f"解析亦凡API返回失败: {self._safe_str(e)}")
                     return None
+            else:
+                logger.error(f"亦凡API调用失败: HTTP {status_code} - {response_text[:200]}")
+                return None
 
         except Exception as e:
             logger.error(f"亦凡API调用异常: {self._safe_str(e)}")

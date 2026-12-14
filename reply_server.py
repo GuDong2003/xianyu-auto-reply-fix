@@ -13368,14 +13368,18 @@ async def _run_order_history_sync_job(job_id: str) -> None:
                     if fetch_details:
                         try:
                             if live_instance is not None:
-                                detail_result = await live_instance.fetch_order_detail_info(
-                                    order_id=order_id,
-                                    item_id=_normalize_history_optional_text(candidate.get('item_id')),
-                                    buyer_id=_normalize_history_optional_text(candidate.get('buyer_id')),
-                                    sid=_normalize_history_optional_text(candidate.get('sid')),
-                                    force_refresh=True,
-                                    buyer_nick=_normalize_history_optional_text(candidate.get('buyer_nick')),
-                                    buyer_id_source='history_sync',
+                                detail_result = await _run_live_instance_on_manager_loop(
+                                    cookie_id,
+                                    lambda: live_instance.fetch_order_detail_info(
+                                        order_id=order_id,
+                                        item_id=_normalize_history_optional_text(candidate.get('item_id')),
+                                        buyer_id=_normalize_history_optional_text(candidate.get('buyer_id')),
+                                        sid=_normalize_history_optional_text(candidate.get('sid')),
+                                        force_refresh=True,
+                                        buyer_nick=_normalize_history_optional_text(candidate.get('buyer_nick')),
+                                        buyer_id_source='history_sync',
+                                    ),
+                                    timeout=90,
                                 )
                                 detail_saved = bool(detail_result)
                             else:
@@ -13561,14 +13565,18 @@ async def recover_order_by_id(request: OrderRecoverRequest, current_user: Dict[s
         before_order = db_manager.get_order_by_id(order_id) or {}
         before_status = normalize_order_status_value(before_order.get('order_status')) if before_order else None
 
-        detail_result = await xianyu_instance.fetch_order_detail_info(
-            order_id=order_id,
-            item_id=_normalize_history_optional_text(request.item_id) or before_order.get('item_id'),
-            buyer_id=_normalize_history_optional_text(request.buyer_id) or before_order.get('buyer_id'),
-            sid=_normalize_history_optional_text(request.sid) or before_order.get('sid'),
-            buyer_nick=_normalize_history_optional_text(request.buyer_nick) or before_order.get('buyer_nick'),
-            buyer_id_source='manual_order_recover',
-            force_refresh=True,
+        detail_result = await _run_live_instance_on_manager_loop(
+            cookie_id,
+            lambda: xianyu_instance.fetch_order_detail_info(
+                order_id=order_id,
+                item_id=_normalize_history_optional_text(request.item_id) or before_order.get('item_id'),
+                buyer_id=_normalize_history_optional_text(request.buyer_id) or before_order.get('buyer_id'),
+                sid=_normalize_history_optional_text(request.sid) or before_order.get('sid'),
+                buyer_nick=_normalize_history_optional_text(request.buyer_nick) or before_order.get('buyer_nick'),
+                buyer_id_source='manual_order_recover',
+                force_refresh=True,
+            ),
+            timeout=90,
         )
         if not detail_result:
             return {"success": False, "recovered": False, "delivered": False, "message": "订单详情补抓失败，请确认订单ID和账号是否匹配"}
@@ -13577,16 +13585,20 @@ async def recover_order_by_id(request: OrderRecoverRequest, current_user: Dict[s
         latest_status = normalize_order_status_value(latest_order.get('order_status')) if latest_order else None
         delivered = False
         if request.auto_deliver and latest_status == 'pending_ship':
-            delivered = bool(await xianyu_instance._auto_deliver_recovered_pending_order(
-                latest_order,
-                fallback_order={
-                    'order_id': order_id,
-                    'item_id': _normalize_history_optional_text(request.item_id),
-                    'buyer_id': _normalize_history_optional_text(request.buyer_id),
-                    'buyer_nick': _normalize_history_optional_text(request.buyer_nick),
-                    'sid': _normalize_history_optional_text(request.sid),
-                },
-                source='manual_order_recover',
+            delivered = bool(await _run_live_instance_on_manager_loop(
+                cookie_id,
+                lambda: xianyu_instance._auto_deliver_recovered_pending_order(
+                    latest_order,
+                    fallback_order={
+                        'order_id': order_id,
+                        'item_id': _normalize_history_optional_text(request.item_id),
+                        'buyer_id': _normalize_history_optional_text(request.buyer_id),
+                        'buyer_nick': _normalize_history_optional_text(request.buyer_nick),
+                        'sid': _normalize_history_optional_text(request.sid),
+                    },
+                    source='manual_order_recover',
+                ),
+                timeout=None,
             ))
 
         publish_order_update_event(order_id, source='manual_order_recover')
@@ -15223,10 +15235,14 @@ async def retry_order_platform_confirm(order_id: str, current_user: Dict[str, An
         if not xianyu_instance:
             return {"success": False, "confirmed": False, "message": f"账号 {cookie_id} 未运行，请先启动账号"}
 
-        result = await xianyu_instance.retry_pending_platform_confirms(
-            order_id=order_id,
-            source='manual_confirm_retry',
-            limit=50,
+        result = await _run_live_instance_on_manager_loop(
+            cookie_id,
+            lambda: xianyu_instance.retry_pending_platform_confirms(
+                order_id=order_id,
+                source='manual_confirm_retry',
+                limit=50,
+            ),
+            timeout=None,
         )
         publish_order_update_event(order_id, source='manual_confirm_retry')
 
@@ -15236,6 +15252,9 @@ async def retry_order_platform_confirm(order_id: str, current_user: Dict[str, An
             "message": result.get('message') or '补确认完成',
             "data": result,
         }
+    except HTTPException as e:
+        log_with_user('error', f"补确认发货异常: 订单 {order_id} - {e.detail}", current_user)
+        return {"success": False, "confirmed": False, "message": f"补确认失败: {e.detail}"}
     except Exception as e:
         import traceback
         log_with_user('error', f"补确认发货异常: 订单 {order_id} - {str(e)}", current_user)
@@ -15317,322 +15336,189 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
         except (TypeError, ValueError):
             expected_quantity = 1
 
-        progress_summary_before = xianyu_instance._summarize_delivery_progress(order_id, expected_quantity)
-        pending_finalize_units = list(progress_summary_before.get('pending_finalize_unit_indexes') or [])
-        finalize_completed_units = 0
-        for unit_index in pending_finalize_units:
-            pending_finalize_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
-            if not pending_finalize_meta:
-                continue
-
-            finalize_result = await xianyu_instance._finalize_delivery_after_send(
-                delivery_meta=pending_finalize_meta,
-                order_id=order_id,
-                item_id=item_id
-            )
-            if not finalize_result.get('success'):
-                finalize_error = finalize_result.get('error') or f'检测到第 {unit_index} 个发货单元已发送记录，但补完成收尾失败'
-                if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_error):
-                    xianyu_instance._mark_delivery_pending_platform_confirm(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=pending_finalize_meta,
-                        confirm_error=finalize_error,
-                        expected_quantity=expected_quantity,
-                        context="手动发货补完成收尾时平台确认失败"
-                    )
-                else:
-                    xianyu_instance._persist_delivery_finalization_state(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=pending_finalize_meta,
-                        channel='manual',
-                        status='sent',
-                        last_error=finalize_error
-                    )
-                return {"success": False, "delivered": False, "message": finalize_error}
-
-            xianyu_instance._persist_delivery_finalization_state(
-                order_id=order_id,
-                item_id=item_id,
-                buyer_id=buyer_id,
-                delivery_meta=pending_finalize_meta,
-                channel='manual',
-                status='finalized'
-            )
-            finalize_completed_units += 1
-
-        if finalize_completed_units > 0:
-            progress_after_finalize = xianyu_instance._sync_order_delivery_progress(
-                order_id=order_id,
-                cookie_id=cookie_id,
-                expected_quantity=expected_quantity,
-                context="手动发货补完成收尾成功"
-            )
-            publish_order_update_event(order_id, source='manual_delivery_finalize')
-            log_with_user('info', f"检测到订单 {order_id} 存在待完成收尾记录，已先补完成 {finalize_completed_units} 个单元，继续执行补发", current_user)
-        else:
-            progress_after_finalize = progress_summary_before
-
-        remaining_unit_indexes = list(progress_after_finalize.get('remaining_unit_indexes') or [])
-        if not remaining_unit_indexes:
-            aggregate_status = progress_after_finalize.get('aggregate_status')
-            if aggregate_status == 'shipped':
-                return {"success": True, "delivered": True, "message": "订单所有发货单元都已完成，本次仅补完成未收尾记录"}
-            return {"success": True, "delivered": True, "message": "订单当前没有可补发的未完成单元"}
-
-        unit_results = []
-        prepared_units = []
-
-        def format_delivery_reason(reason: str, order_spec_mode: str = None, rule_spec_mode: str = None, item_config_mode: str = None) -> str:
-            context_parts = []
-            if order_spec_mode:
-                context_parts.append(f"order_spec_mode={order_spec_mode}")
-            if rule_spec_mode:
-                context_parts.append(f"rule_spec_mode={rule_spec_mode}")
-            if item_config_mode:
-                context_parts.append(f"item_config_mode={item_config_mode}")
-
-            if not context_parts:
-                return reason
-
-            reason_text = (reason or '').strip() or '未提供发货日志原因'
-            if any(part.split('=')[0] + '=' in reason_text for part in context_parts):
-                return reason_text
-            return f"{reason_text} [{', '.join(context_parts)}]"
-
-        for unit_index in remaining_unit_indexes:
-            delivery_result = await xianyu_instance._auto_delivery(
-                item_id=item_id,
-                item_title=item_title,
-                order_id=order_id,
-                send_user_id=buyer_id,
-                include_meta=True,
-                delivery_unit_index=unit_index
-            )
-
-            if isinstance(delivery_result, dict):
-                delivery_content = delivery_result.get('content')
-                delivery_steps = delivery_result.get('delivery_steps') or []
-                delivery_success = bool(delivery_result.get('success') and delivery_content)
-                rule_id = delivery_result.get('rule_id')
-                rule_keyword = delivery_result.get('rule_keyword')
-                card_type = delivery_result.get('card_type')
-                card_id = delivery_result.get('card_id')
-                match_mode = delivery_result.get('match_mode')
-                order_spec_mode = delivery_result.get('order_spec_mode')
-                rule_spec_mode = delivery_result.get('rule_spec_mode')
-                item_config_mode = delivery_result.get('item_config_mode')
-                data_card_pending_consume = delivery_result.get('data_card_pending_consume')
-                data_line = delivery_result.get('data_line')
-                data_reservation_id = delivery_result.get('data_reservation_id')
-                data_reservation_status = delivery_result.get('data_reservation_status')
-                failure_reason = delivery_result.get('error')
-            else:
-                delivery_content = delivery_result
-                delivery_steps = []
-                delivery_success = bool(delivery_content)
-                rule_id = None
-                rule_keyword = None
-                card_type = None
-                card_id = None
-                match_mode = None
-                order_spec_mode = None
-                rule_spec_mode = None
-                item_config_mode = None
-                data_card_pending_consume = None
-                data_line = None
-                data_reservation_id = None
-                data_reservation_status = None
-                failure_reason = None
-
-            if delivery_success:
-                if not delivery_steps:
-                    delivery_steps = xianyu_instance._build_delivery_steps(delivery_content, '')
-                if not delivery_steps:
-                    fail_reason = f"第 {unit_index} 个发货单元发货步骤构建失败"
-                    xianyu_instance._release_data_reservation_if_needed(
-                        {'data_reservation_id': data_reservation_id},
-                        error=fail_reason
-                    )
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='manual',
-                        status='failed',
-                        reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
-                    )
-                    unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
-                    continue
-
-                prepared_units.append({
-                    'unit_index': unit_index,
-                    'delivery_steps': delivery_steps,
-                    'card_type': card_type,
-                    'rule_meta': {
-                        'success': True,
-                        'rule_id': rule_id,
-                        'rule_keyword': rule_keyword,
-                        'card_id': card_id,
-                        'card_type': card_type,
-                        'match_mode': match_mode,
-                        'order_spec_mode': order_spec_mode,
-                        'rule_spec_mode': rule_spec_mode,
-                        'item_config_mode': item_config_mode,
-                        'data_card_pending_consume': data_card_pending_consume,
-                        'data_line': data_line,
-                        'data_reservation_id': data_reservation_id,
-                        'data_reservation_status': data_reservation_status,
-                        'delivery_unit_index': unit_index,
-                    }
-                })
-            else:
-                fail_reason = failure_reason or f"第 {unit_index} 个发货单元未匹配到发货规则，请检查卡券和发货规则配置"
-                db_manager.create_delivery_log(
-                    user_id=user_id,
-                    cookie_id=cookie_id,
-                    order_id=order_id,
-                    item_id=item_id,
-                    buyer_id=buyer_id,
-                    buyer_nick=order.get('buyer_nick'),
-                    rule_id=rule_id,
-                    rule_keyword=rule_keyword,
-                    card_type=card_type,
-                    match_mode=match_mode,
-                    channel='manual',
-                    status='failed',
-                    reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
-                )
-                unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
-
-        ws = getattr(xianyu_instance, 'ws', None)
-        manual_chat_id = buyer_id
-        if ws:
-            sid = order.get('sid', '')
-            if sid:
-                manual_chat_id = sid.replace('@goofish', '')
-                log_with_user('info', f"手动发货: 使用现有WebSocket连接发送, cid={manual_chat_id}, buyer_id={buyer_id}", current_user)
-            else:
-                log_with_user('warning', f"手动发货: 订单无sid，尝试使用buyer_id作为cid, buyer_id={buyer_id}", current_user)
-        else:
-            log_with_user('warning', f"手动发货: 无现有WebSocket连接，使用send_delivery_steps_once, buyer_id={buyer_id}", current_user)
-
-        send_groups = xianyu_instance._build_delivery_send_groups(prepared_units, expected_quantity)
-        total_send_groups = len(send_groups)
-
-        for group_index, send_group in enumerate(send_groups, start=1):
-            group_units = send_group.get('units') or []
-            if not group_units:
-                continue
-
-            first_unit = group_units[0]
-            first_unit_index = first_unit.get('unit_index') or 1
-            is_batched_text_group = send_group.get('mode') == 'batched_text'
-
-            try:
-                if ws:
-                    await xianyu_instance._send_delivery_steps(
-                        ws,
-                        manual_chat_id,
-                        buyer_id,
-                        send_group.get('delivery_steps') or [],
-                        log_prefix=(
-                            f"手动发货 order_id={order_id} batch={group_index}/{total_send_groups}"
-                            if is_batched_text_group else
-                            f"手动发货 order_id={order_id} unit={first_unit_index}"
-                        )
-                    )
-                else:
-                    await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, send_group.get('delivery_steps') or [])
-            except Exception as send_error:
-                send_error_text = str(send_error)
-                for prepared_unit in group_units:
-                    unit_index = prepared_unit.get('unit_index') or 1
-                    rule_meta = prepared_unit.get('rule_meta') or {}
-                    xianyu_instance._release_data_reservation_if_needed(
-                        rule_meta,
-                        error=f"手动发货发送失败(unit={unit_index}): {send_error_text}"
-                    )
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_meta.get('rule_id'),
-                        rule_keyword=rule_meta.get('rule_keyword'),
-                        card_type=rule_meta.get('card_type'),
-                        match_mode=rule_meta.get('match_mode'),
-                        channel='manual',
-                        status='failed',
-                        reason=format_delivery_reason(f"第 {unit_index} 个发货单元消息发送失败: {send_error_text}", rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
-                    )
-                    unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': send_error_text})
-                continue
-
-            for prepared_unit in group_units:
-                unit_index = prepared_unit.get('unit_index') or 1
-                rule_meta = prepared_unit.get('rule_meta') or {}
-
-                try:
-                    if not xianyu_instance._mark_data_reservation_sent_if_needed(rule_meta):
-                        xianyu_instance._release_data_reservation_if_needed(
-                            rule_meta,
-                            error=f'手动发货发送成功后标记预占已发送失败(unit={unit_index})'
-                        )
-                        db_manager.create_delivery_log(
-                            user_id=user_id,
-                            cookie_id=cookie_id,
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                            buyer_nick=order.get('buyer_nick'),
-                            rule_id=rule_meta.get('rule_id'),
-                            rule_keyword=rule_meta.get('rule_keyword'),
-                            card_type=rule_meta.get('card_type'),
-                            match_mode=rule_meta.get('match_mode'),
-                            channel='manual',
-                            status='failed',
-                            reason=format_delivery_reason('批量数据预占标记已发送失败', rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
-                        )
-                        unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': '批量数据预占标记已发送失败'})
+        async def _execute_manual_delivery_on_manager_loop():
+            async def _run_locked_manual_delivery():
+                progress_summary_before = xianyu_instance._summarize_delivery_progress(order_id, expected_quantity)
+                pending_finalize_units = list(progress_summary_before.get('pending_finalize_unit_indexes') or [])
+                finalize_completed_units = 0
+                for unit_index in pending_finalize_units:
+                    pending_finalize_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
+                    if not pending_finalize_meta:
                         continue
 
-                    xianyu_instance._persist_delivery_finalization_state(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=rule_meta,
-                        channel='manual',
-                        status='sent'
-                    )
-
                     finalize_result = await xianyu_instance._finalize_delivery_after_send(
-                        delivery_meta=rule_meta,
+                        delivery_meta=pending_finalize_meta,
                         order_id=order_id,
                         item_id=item_id
                     )
                     if not finalize_result.get('success'):
-                        xianyu_instance._persist_delivery_finalization_state(
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                            delivery_meta=rule_meta,
-                            channel='manual',
-                            status='sent',
-                            last_error=finalize_result.get('error') or f'第 {unit_index} 个发货单元发送成功但提交发货副作用失败'
-                        )
+                        finalize_error = finalize_result.get('error') or f'检测到第 {unit_index} 个发货单元已发送记录，但补完成收尾失败'
+                        if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_error):
+                            xianyu_instance._mark_delivery_pending_platform_confirm(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=pending_finalize_meta,
+                                confirm_error=finalize_error,
+                                expected_quantity=expected_quantity,
+                                context="手动发货补完成收尾时平台确认失败"
+                            )
+                        else:
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=pending_finalize_meta,
+                                channel='manual',
+                                status='sent',
+                                last_error=finalize_error
+                            )
+                        return {"success": False, "delivered": False, "message": finalize_error}
+
+                    xianyu_instance._persist_delivery_finalization_state(
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        delivery_meta=pending_finalize_meta,
+                        channel='manual',
+                        status='finalized'
+                    )
+                    finalize_completed_units += 1
+
+                if finalize_completed_units > 0:
+                    progress_after_finalize = xianyu_instance._sync_order_delivery_progress(
+                        order_id=order_id,
+                        cookie_id=cookie_id,
+                        expected_quantity=expected_quantity,
+                        context="手动发货补完成收尾成功"
+                    )
+                    publish_order_update_event(order_id, source='manual_delivery_finalize')
+                    log_with_user('info', f"检测到订单 {order_id} 存在待完成收尾记录，已先补完成 {finalize_completed_units} 个单元，继续执行补发", current_user)
+                else:
+                    progress_after_finalize = progress_summary_before
+
+                remaining_unit_indexes = list(progress_after_finalize.get('remaining_unit_indexes') or [])
+                if not remaining_unit_indexes:
+                    aggregate_status = progress_after_finalize.get('aggregate_status')
+                    if aggregate_status == 'shipped':
+                        return {"success": True, "delivered": True, "message": "订单所有发货单元都已完成，本次仅补完成未收尾记录"}
+                    return {"success": True, "delivered": True, "message": "订单当前没有可补发的未完成单元"}
+
+                unit_results = []
+                prepared_units = []
+
+                def format_delivery_reason(reason: str, order_spec_mode: str = None, rule_spec_mode: str = None, item_config_mode: str = None) -> str:
+                    context_parts = []
+                    if order_spec_mode:
+                        context_parts.append(f"order_spec_mode={order_spec_mode}")
+                    if rule_spec_mode:
+                        context_parts.append(f"rule_spec_mode={rule_spec_mode}")
+                    if item_config_mode:
+                        context_parts.append(f"item_config_mode={item_config_mode}")
+
+                    if not context_parts:
+                        return reason
+
+                    reason_text = (reason or '').strip() or '未提供发货日志原因'
+                    if any(part.split('=')[0] + '=' in reason_text for part in context_parts):
+                        return reason_text
+                    return f"{reason_text} [{', '.join(context_parts)}]"
+
+                for unit_index in remaining_unit_indexes:
+                    delivery_result = await xianyu_instance._auto_delivery(
+                        item_id=item_id,
+                        item_title=item_title,
+                        order_id=order_id,
+                        send_user_id=buyer_id,
+                        include_meta=True,
+                        delivery_unit_index=unit_index
+                    )
+
+                    if isinstance(delivery_result, dict):
+                        delivery_content = delivery_result.get('content')
+                        delivery_steps = delivery_result.get('delivery_steps') or []
+                        delivery_success = bool(delivery_result.get('success') and delivery_content)
+                        rule_id = delivery_result.get('rule_id')
+                        rule_keyword = delivery_result.get('rule_keyword')
+                        card_type = delivery_result.get('card_type')
+                        card_id = delivery_result.get('card_id')
+                        match_mode = delivery_result.get('match_mode')
+                        order_spec_mode = delivery_result.get('order_spec_mode')
+                        rule_spec_mode = delivery_result.get('rule_spec_mode')
+                        item_config_mode = delivery_result.get('item_config_mode')
+                        data_card_pending_consume = delivery_result.get('data_card_pending_consume')
+                        data_line = delivery_result.get('data_line')
+                        data_reservation_id = delivery_result.get('data_reservation_id')
+                        data_reservation_status = delivery_result.get('data_reservation_status')
+                        failure_reason = delivery_result.get('error')
+                    else:
+                        delivery_content = delivery_result
+                        delivery_steps = []
+                        delivery_success = bool(delivery_content)
+                        rule_id = None
+                        rule_keyword = None
+                        card_type = None
+                        card_id = None
+                        match_mode = None
+                        order_spec_mode = None
+                        rule_spec_mode = None
+                        item_config_mode = None
+                        data_card_pending_consume = None
+                        data_line = None
+                        data_reservation_id = None
+                        data_reservation_status = None
+                        failure_reason = None
+
+                    if delivery_success:
+                        if not delivery_steps:
+                            delivery_steps = xianyu_instance._build_delivery_steps(delivery_content, '')
+                        if not delivery_steps:
+                            fail_reason = f"第 {unit_index} 个发货单元发货步骤构建失败"
+                            xianyu_instance._release_data_reservation_if_needed(
+                                {'data_reservation_id': data_reservation_id},
+                                error=fail_reason
+                            )
+                            db_manager.create_delivery_log(
+                                user_id=user_id,
+                                cookie_id=cookie_id,
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                buyer_nick=order.get('buyer_nick'),
+                                rule_id=rule_id,
+                                rule_keyword=rule_keyword,
+                                card_type=card_type,
+                                match_mode=match_mode,
+                                channel='manual',
+                                status='failed',
+                                reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
+                            )
+                            unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
+                            continue
+
+                        prepared_units.append({
+                            'unit_index': unit_index,
+                            'delivery_steps': delivery_steps,
+                            'card_type': card_type,
+                            'rule_meta': {
+                                'success': True,
+                                'rule_id': rule_id,
+                                'rule_keyword': rule_keyword,
+                                'card_id': card_id,
+                                'card_type': card_type,
+                                'match_mode': match_mode,
+                                'order_spec_mode': order_spec_mode,
+                                'rule_spec_mode': rule_spec_mode,
+                                'item_config_mode': item_config_mode,
+                                'data_card_pending_consume': data_card_pending_consume,
+                                'data_line': data_line,
+                                'data_reservation_id': data_reservation_id,
+                                'data_reservation_status': data_reservation_status,
+                                'delivery_unit_index': unit_index,
+                            }
+                        })
+                    else:
+                        fail_reason = failure_reason or f"第 {unit_index} 个发货单元未匹配到发货规则，请检查卡券和发货规则配置"
                         db_manager.create_delivery_log(
                             user_id=user_id,
                             cookie_id=cookie_id,
@@ -15640,113 +15526,272 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                             item_id=item_id,
                             buyer_id=buyer_id,
                             buyer_nick=order.get('buyer_nick'),
-                            rule_id=rule_meta.get('rule_id'),
-                            rule_keyword=rule_meta.get('rule_keyword'),
-                            card_type=rule_meta.get('card_type'),
-                            match_mode=rule_meta.get('match_mode'),
+                            rule_id=rule_id,
+                            rule_keyword=rule_keyword,
+                            card_type=card_type,
+                            match_mode=match_mode,
                             channel='manual',
                             status='failed',
-                            reason=format_delivery_reason(finalize_result.get('error') or f'第 {unit_index} 个发货单元发送成功但提交发货副作用失败', rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                            reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
                         )
-                        unit_results.append({'unit_index': unit_index, 'status': 'pending_finalize', 'error': finalize_result.get('error') or '发送成功但提交发货副作用失败'})
+                        unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
+
+                ws = getattr(xianyu_instance, 'ws', None)
+                if ws is not None and getattr(ws, 'closed', False):
+                    ws = None
+                manual_chat_id = buyer_id
+                if ws:
+                    sid = order.get('sid', '')
+                    if sid:
+                        manual_chat_id = sid.replace('@goofish', '')
+                        log_with_user('info', f"手动发货: 使用现有WebSocket连接发送, cid={manual_chat_id}, buyer_id={buyer_id}", current_user)
+                    else:
+                        log_with_user('warning', f"手动发货: 订单无sid，尝试使用buyer_id作为cid, buyer_id={buyer_id}", current_user)
+                else:
+                    log_with_user('warning', f"手动发货: 无现有WebSocket连接，使用send_delivery_steps_once, buyer_id={buyer_id}", current_user)
+
+                send_groups = xianyu_instance._build_delivery_send_groups(prepared_units, expected_quantity)
+                total_send_groups = len(send_groups)
+
+                for group_index, send_group in enumerate(send_groups, start=1):
+                    group_units = send_group.get('units') or []
+                    if not group_units:
                         continue
 
-                    xianyu_instance._persist_delivery_finalization_state(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=rule_meta,
-                        channel='manual',
-                        status='finalized'
-                    )
-                    success_reason = f'手动发货第 {unit_index} 个单元发送成功'
-                    if is_batched_text_group and len(group_units) > 1:
-                        success_reason += '（批量合并发送）'
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_meta.get('rule_id'),
-                        rule_keyword=rule_meta.get('rule_keyword'),
-                        card_type=rule_meta.get('card_type'),
-                        match_mode=rule_meta.get('match_mode'),
-                        channel='manual',
-                        status='success',
-                        reason=format_delivery_reason(success_reason, rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
-                    )
-                    unit_results.append({'unit_index': unit_index, 'status': 'finalized'})
+                    first_unit = group_units[0]
+                    first_unit_index = first_unit.get('unit_index') or 1
+                    is_batched_text_group = send_group.get('mode') == 'batched_text'
 
-                except Exception as unit_post_error:
-                    unit_error_text = str(unit_post_error)
-                    xianyu_instance._persist_delivery_finalization_state(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=rule_meta,
-                        channel='manual',
-                        status='sent',
-                        last_error=f'第 {unit_index} 个发货单元消息已发送，但发送后处理异常: {unit_error_text}'
-                    )
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_meta.get('rule_id'),
-                        rule_keyword=rule_meta.get('rule_keyword'),
-                        card_type=rule_meta.get('card_type'),
-                        match_mode=rule_meta.get('match_mode'),
-                        channel='manual',
-                        status='failed',
-                        reason=format_delivery_reason(f"第 {unit_index} 个发货单元消息已发送，但发送后处理异常: {unit_error_text}", rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
-                    )
-                    unit_results.append({'unit_index': unit_index, 'status': 'pending_finalize', 'error': unit_error_text})
+                    try:
+                        if ws:
+                            await xianyu_instance._send_delivery_steps(
+                                ws,
+                                manual_chat_id,
+                                buyer_id,
+                                send_group.get('delivery_steps') or [],
+                                log_prefix=(
+                                    f"手动发货 order_id={order_id} batch={group_index}/{total_send_groups}"
+                                    if is_batched_text_group else
+                                    f"手动发货 order_id={order_id} unit={first_unit_index}"
+                                )
+                            )
+                        else:
+                            await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, send_group.get('delivery_steps') or [])
+                    except Exception as send_error:
+                        send_error_text = str(send_error)
+                        for prepared_unit in group_units:
+                            unit_index = prepared_unit.get('unit_index') or 1
+                            rule_meta = prepared_unit.get('rule_meta') or {}
+                            xianyu_instance._release_data_reservation_if_needed(
+                                rule_meta,
+                                error=f"手动发货发送失败(unit={unit_index}): {send_error_text}"
+                            )
+                            db_manager.create_delivery_log(
+                                user_id=user_id,
+                                cookie_id=cookie_id,
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                buyer_nick=order.get('buyer_nick'),
+                                rule_id=rule_meta.get('rule_id'),
+                                rule_keyword=rule_meta.get('rule_keyword'),
+                                card_type=rule_meta.get('card_type'),
+                                match_mode=rule_meta.get('match_mode'),
+                                channel='manual',
+                                status='failed',
+                                reason=format_delivery_reason(f"第 {unit_index} 个发货单元消息发送失败: {send_error_text}", rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                            )
+                            unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': send_error_text})
+                        continue
 
-        progress_summary_after = xianyu_instance._sync_order_delivery_progress(
-            order_id=order_id,
-            cookie_id=cookie_id,
-            expected_quantity=expected_quantity,
-            context="手动发货发送成功"
+                    for prepared_unit in group_units:
+                        unit_index = prepared_unit.get('unit_index') or 1
+                        rule_meta = prepared_unit.get('rule_meta') or {}
+
+                        try:
+                            if not xianyu_instance._mark_data_reservation_sent_if_needed(rule_meta):
+                                xianyu_instance._release_data_reservation_if_needed(
+                                    rule_meta,
+                                    error=f'手动发货发送成功后标记预占已发送失败(unit={unit_index})'
+                                )
+                                db_manager.create_delivery_log(
+                                    user_id=user_id,
+                                    cookie_id=cookie_id,
+                                    order_id=order_id,
+                                    item_id=item_id,
+                                    buyer_id=buyer_id,
+                                    buyer_nick=order.get('buyer_nick'),
+                                    rule_id=rule_meta.get('rule_id'),
+                                    rule_keyword=rule_meta.get('rule_keyword'),
+                                    card_type=rule_meta.get('card_type'),
+                                    match_mode=rule_meta.get('match_mode'),
+                                    channel='manual',
+                                    status='failed',
+                                    reason=format_delivery_reason('批量数据预占标记已发送失败', rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                                )
+                                unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': '批量数据预占标记已发送失败'})
+                                continue
+
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=rule_meta,
+                                channel='manual',
+                                status='sent'
+                            )
+
+                            finalize_result = await xianyu_instance._finalize_delivery_after_send(
+                                delivery_meta=rule_meta,
+                                order_id=order_id,
+                                item_id=item_id
+                            )
+                            if not finalize_result.get('success'):
+                                xianyu_instance._persist_delivery_finalization_state(
+                                    order_id=order_id,
+                                    item_id=item_id,
+                                    buyer_id=buyer_id,
+                                    delivery_meta=rule_meta,
+                                    channel='manual',
+                                    status='sent',
+                                    last_error=finalize_result.get('error') or f'第 {unit_index} 个发货单元发送成功但提交发货副作用失败'
+                                )
+                                db_manager.create_delivery_log(
+                                    user_id=user_id,
+                                    cookie_id=cookie_id,
+                                    order_id=order_id,
+                                    item_id=item_id,
+                                    buyer_id=buyer_id,
+                                    buyer_nick=order.get('buyer_nick'),
+                                    rule_id=rule_meta.get('rule_id'),
+                                    rule_keyword=rule_meta.get('rule_keyword'),
+                                    card_type=rule_meta.get('card_type'),
+                                    match_mode=rule_meta.get('match_mode'),
+                                    channel='manual',
+                                    status='failed',
+                                    reason=format_delivery_reason(finalize_result.get('error') or f'第 {unit_index} 个发货单元发送成功但提交发货副作用失败', rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                                )
+                                unit_results.append({'unit_index': unit_index, 'status': 'pending_finalize', 'error': finalize_result.get('error') or '发送成功但提交发货副作用失败'})
+                                continue
+
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=rule_meta,
+                                channel='manual',
+                                status='finalized'
+                            )
+                            success_reason = f'手动发货第 {unit_index} 个单元发送成功'
+                            if is_batched_text_group and len(group_units) > 1:
+                                success_reason += '（批量合并发送）'
+                            db_manager.create_delivery_log(
+                                user_id=user_id,
+                                cookie_id=cookie_id,
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                buyer_nick=order.get('buyer_nick'),
+                                rule_id=rule_meta.get('rule_id'),
+                                rule_keyword=rule_meta.get('rule_keyword'),
+                                card_type=rule_meta.get('card_type'),
+                                match_mode=rule_meta.get('match_mode'),
+                                channel='manual',
+                                status='success',
+                                reason=format_delivery_reason(success_reason, rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                            )
+                            unit_results.append({'unit_index': unit_index, 'status': 'finalized'})
+
+                        except Exception as unit_post_error:
+                            unit_error_text = str(unit_post_error)
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=rule_meta,
+                                channel='manual',
+                                status='sent',
+                                last_error=f'第 {unit_index} 个发货单元消息已发送，但发送后处理异常: {unit_error_text}'
+                            )
+                            db_manager.create_delivery_log(
+                                user_id=user_id,
+                                cookie_id=cookie_id,
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                buyer_nick=order.get('buyer_nick'),
+                                rule_id=rule_meta.get('rule_id'),
+                                rule_keyword=rule_meta.get('rule_keyword'),
+                                card_type=rule_meta.get('card_type'),
+                                match_mode=rule_meta.get('match_mode'),
+                                channel='manual',
+                                status='failed',
+                                reason=format_delivery_reason(f"第 {unit_index} 个发货单元消息已发送，但发送后处理异常: {unit_error_text}", rule_meta.get('order_spec_mode'), rule_meta.get('rule_spec_mode'), rule_meta.get('item_config_mode'))
+                            )
+                            unit_results.append({'unit_index': unit_index, 'status': 'pending_finalize', 'error': unit_error_text})
+
+                progress_summary_after = xianyu_instance._sync_order_delivery_progress(
+                    order_id=order_id,
+                    cookie_id=cookie_id,
+                    expected_quantity=expected_quantity,
+                    context="手动发货发送成功"
+                )
+                publish_order_update_event(order_id, source='manual_delivery')
+
+                finalized_now = [r for r in unit_results if r.get('status') == 'finalized']
+                pending_finalize_now = [r for r in unit_results if r.get('status') == 'pending_finalize']
+                failed_now = [r for r in unit_results if r.get('status') == 'failed']
+
+                message_parts = []
+                if finalize_completed_units > 0:
+                    message_parts.append(f"已补完成 {finalize_completed_units} 个未收尾单元")
+                if finalized_now:
+                    message_parts.append(f"本次补发成功 {len(finalized_now)} 个单元")
+                if pending_finalize_now:
+                    message_parts.append(f"仍有 {len(pending_finalize_now)} 个单元待补确认")
+                if failed_now:
+                    message_parts.append(f"仍有 {len(failed_now)} 个单元补发失败")
+
+                aggregate_status = progress_summary_after.get('aggregate_status')
+                if aggregate_status == 'shipped':
+                    message_parts.append(f"订单已全部完成（{progress_summary_after.get('finalized_count', 0)}/{expected_quantity}）")
+                elif aggregate_status == 'partial_pending_finalize':
+                    message_parts.append(
+                        f"订单当前为待补确认（已完成 {progress_summary_after.get('finalized_count', 0)}/{expected_quantity}，待补确认 {progress_summary_after.get('pending_finalize_count', 0)}）"
+                    )
+                elif aggregate_status == 'partial_success':
+                    message_parts.append(
+                        f"订单当前为部分发货（已完成 {progress_summary_after.get('finalized_count', 0)}/{expected_quantity}，待补发 {progress_summary_after.get('remaining_count', 0)}）"
+                    )
+
+                delivered = bool(finalized_now or finalize_completed_units > 0)
+                if not message_parts:
+                    message_parts.append("订单当前没有可推进的发货单元")
+
+                return {"success": True, "delivered": delivered, "message": '，'.join(message_parts)}
+
+            try:
+                if hasattr(xianyu_instance, '_acquire_order_lock'):
+                    async with xianyu_instance._acquire_order_lock(order_id, timeout=45.0):
+                        return await _run_locked_manual_delivery()
+                return await _run_locked_manual_delivery()
+            except asyncio.TimeoutError:
+                log_with_user('warning', f"手动发货获取订单锁超时: 订单 {order_id}", current_user)
+                return {
+                    "success": False,
+                    "delivered": False,
+                    "message": "订单正在发货处理中，请稍后核对订单与卡券状态后再试",
+                }
+
+        return await _run_live_instance_on_manager_loop(
+            cookie_id,
+            _execute_manual_delivery_on_manager_loop,
+            timeout=None,
         )
-        publish_order_update_event(order_id, source='manual_delivery')
 
-        finalized_now = [r for r in unit_results if r.get('status') == 'finalized']
-        pending_finalize_now = [r for r in unit_results if r.get('status') == 'pending_finalize']
-        failed_now = [r for r in unit_results if r.get('status') == 'failed']
-
-        message_parts = []
-        if finalize_completed_units > 0:
-            message_parts.append(f"已补完成 {finalize_completed_units} 个未收尾单元")
-        if finalized_now:
-            message_parts.append(f"本次补发成功 {len(finalized_now)} 个单元")
-        if pending_finalize_now:
-            message_parts.append(f"仍有 {len(pending_finalize_now)} 个单元待补确认")
-        if failed_now:
-            message_parts.append(f"仍有 {len(failed_now)} 个单元补发失败")
-
-        aggregate_status = progress_summary_after.get('aggregate_status')
-        if aggregate_status == 'shipped':
-            message_parts.append(f"订单已全部完成（{progress_summary_after.get('finalized_count', 0)}/{expected_quantity}）")
-        elif aggregate_status == 'partial_pending_finalize':
-            message_parts.append(
-                f"订单当前为待补确认（已完成 {progress_summary_after.get('finalized_count', 0)}/{expected_quantity}，待补确认 {progress_summary_after.get('pending_finalize_count', 0)}）"
-            )
-        elif aggregate_status == 'partial_success':
-            message_parts.append(
-                f"订单当前为部分发货（已完成 {progress_summary_after.get('finalized_count', 0)}/{expected_quantity}，待补发 {progress_summary_after.get('remaining_count', 0)}）"
-            )
-
-        delivered = bool(finalized_now or finalize_completed_units > 0)
-        if not message_parts:
-            message_parts.append("订单当前没有可推进的发货单元")
-
-        return {"success": True, "delivered": delivered, "message": '，'.join(message_parts)}
-
+    except HTTPException as e:
+        log_with_user('error', f"手动发货异常: 订单 {order_id} - {e.detail}", current_user)
+        return {"success": False, "delivered": False, "message": f"发货失败: {e.detail}"}
     except Exception as e:
         log_with_user('error', f"手动发货异常: 订单 {order_id} - {str(e)}", current_user)
         import traceback
@@ -15790,12 +15835,16 @@ async def refresh_order_status(order_id: str, current_user: Dict[str, Any] = Dep
         buyer_id = order.get('buyer_id')
         sid = order.get('sid')
 
-        result = await xianyu_instance.fetch_order_detail_info(
-            order_id=order_id,
-            item_id=item_id,
-            buyer_id=buyer_id,
-            sid=sid,
-            force_refresh=True  # 强制刷新，跳过缓存
+        result = await _run_live_instance_on_manager_loop(
+            cookie_id,
+            lambda: xianyu_instance.fetch_order_detail_info(
+                order_id=order_id,
+                item_id=item_id,
+                buyer_id=buyer_id,
+                sid=sid,
+                force_refresh=True  # 强制刷新，跳过缓存
+            ),
+            timeout=90,
         )
 
         if result:
@@ -15814,6 +15863,9 @@ async def refresh_order_status(order_id: str, current_user: Dict[str, Any] = Dep
             log_with_user('warning', f"刷新订单状态失败: 订单 {order_id}", current_user)
             return {"success": False, "updated": False, "message": "获取订单详情失败，请稍后重试"}
 
+    except HTTPException as e:
+        log_with_user('error', f"刷新订单状态异常: 订单 {order_id} - {e.detail}", current_user)
+        return {"success": False, "updated": False, "message": f"刷新失败: {e.detail}"}
     except Exception as e:
         log_with_user('error', f"刷新订单状态异常: 订单 {order_id} - {str(e)}", current_user)
         import traceback

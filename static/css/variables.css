@@ -1,550 +1,390 @@
 /* ================================
-   全局变量和基础样式
+   全局变量与基础主题样式（极简风格）
    ================================ */
 :root {
-    --primary-color: #4f46e5;
-    --primary-hover: #4338ca;
-    --primary-light: #6366f1;
-    --secondary-color: #6b7280;
-    --success-color: #10b981;
-    --danger-color: #ef4444;
-    --warning-color: #f59e0b;
-    --light-color: #f9fafb;
-    --dark-color: #1f2937;
-    --border-color: #e5e7eb;
-    --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.05);
-    --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
-    --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
-
-    /* 暗色模式变量 */
-    --bg-color: #f8fafc;
-    --bg-secondary: #ffffff;
-    --text-color: #1f2937;
-    --text-secondary: #6b7280;
-    --card-bg: #ffffff;
-    --input-bg: #ffffff;
-    --input-border: #d1d5db;
-    --table-stripe: rgba(0, 0, 0, 0.02);
-    --modal-bg: #ffffff;
-  }
-
-  /* 暗色模式 */
-  [data-theme="dark"] {
-    --bg-color: #0f172a;
-    --bg-secondary: #1e293b;
-    --text-color: #f1f5f9;
-    --text-secondary: #94a3b8;
-    --card-bg: #1e293b;
-    --input-bg: #334155;
-    --input-border: #475569;
-    --border-color: #334155;
-    --light-color: #1e293b;
-    --dark-color: #f1f5f9;
-    --table-stripe: rgba(255, 255, 255, 0.02);
-    --modal-bg: #1e293b;
-    --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
-    --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4), 0 2px 4px -1px rgba(0, 0, 0, 0.3);
-    --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.4), 0 4px 6px -2px rgba(0, 0, 0, 0.3);
-  }
-
-  body {
-    font-family: 'Inter', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-    background: var(--bg-color);
-    color: var(--text-color);
-    min-height: 100vh;
-    padding: 0;
-    margin: 0;
-    transition: background-color 0.3s ease, color 0.3s ease;
-  }
-
-  /* 暗色模式下的通用样式覆盖 */
-  [data-theme="dark"] .card {
-    background: var(--card-bg);
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .form-control,
-  [data-theme="dark"] .form-select {
-    background-color: var(--input-bg);
-    border-color: var(--input-border);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .form-control:focus,
-  [data-theme="dark"] .form-select:focus {
-    background-color: var(--input-bg);
-    border-color: var(--primary-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .form-control::placeholder {
-    color: var(--text-secondary);
-  }
-
-  [data-theme="dark"] .table {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .table > :not(caption) > * > * {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .table-striped > tbody > tr:nth-of-type(odd) > * {
-    background-color: var(--table-stripe);
-  }
-
-  [data-theme="dark"] .modal-content {
-    background-color: var(--modal-bg);
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .modal-header {
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-account-panel,
-  [data-theme="dark"] #aiReplyConfigModal .ai-enable-panel,
-  [data-theme="dark"] #aiReplyConfigModal .ai-config-block,
-  [data-theme="dark"] #aiReplyConfigModal .ai-config-grid,
-  [data-theme="dark"] #aiReplyConfigModal .ai-metric-card,
-  [data-theme="dark"] #aiReplyConfigModal .ai-prompt-card {
-    background: rgba(30, 41, 59, 0.78);
-    border-color: rgba(99, 102, 241, 0.32);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-modal-intro {
-    background: linear-gradient(120deg, rgba(99, 102, 241, 0.22), rgba(6, 182, 212, 0.22));
-    border-color: rgba(99, 102, 241, 0.38);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-intro-icon {
-    background: rgba(99, 102, 241, 0.3);
-    color: #c7d2fe;
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-intro-title {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-intro-text,
-  [data-theme="dark"] #aiReplyConfigModal .ai-footer-note {
-    color: var(--text-secondary);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-section-tag {
-    border-color: rgba(255, 255, 255, 0.35);
-    color: rgba(255, 255, 255, 0.9);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-basic-card .card-body {
-    background:
-      radial-gradient(circle at right top, rgba(99, 102, 241, 0.2), transparent 45%),
-      radial-gradient(circle at left bottom, rgba(6, 182, 212, 0.2), transparent 42%);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-account-field i {
-    box-shadow: 0 6px 18px rgba(79, 70, 229, 0.35);
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-endpoint-preview {
-    border-color: rgba(16, 185, 129, 0.42);
-    background: rgba(16, 185, 129, 0.15);
-    color: #6ee7b7;
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-prompt-tip {
-    border-color: rgba(14, 165, 233, 0.4);
-    background: rgba(14, 165, 233, 0.14);
-    color: #7dd3fc;
-  }
-
-  [data-theme="dark"] #aiReplyConfigModal .ai-test-result .alert {
-    border-color: rgba(59, 130, 246, 0.4);
-    background-color: rgba(30, 58, 138, 0.25);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .modal-footer {
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .btn-close {
-    filter: invert(1) grayscale(100%) brightness(200%);
-  }
-
-  [data-theme="dark"] .dropdown-menu {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .dropdown-item {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .dropdown-item:hover {
-    background-color: var(--input-bg);
-  }
-
-  [data-theme="dark"] .list-group-item {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .badge.bg-light {
-    background-color: var(--input-bg) !important;
-    color: var(--text-color) !important;
-  }
-
-  [data-theme="dark"] .text-muted {
-    color: var(--text-secondary) !important;
-  }
-
-  [data-theme="dark"] .border {
-    border-color: var(--border-color) !important;
-  }
-
-  [data-theme="dark"] hr {
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .bg-white {
-    background-color: var(--card-bg) !important;
-  }
-
-  [data-theme="dark"] .bg-light {
-    background-color: var(--bg-secondary) !important;
-  }
-
-  /* 暗色模式下的主内容区域 */
-  [data-theme="dark"] .main-content {
-    background: var(--bg-color);
-  }
-
-  [data-theme="dark"] .content-header {
-    background: var(--card-bg);
-    border-color: var(--border-color);
-  }
-
-  /* 暗色模式下的统计卡片 */
-  [data-theme="dark"] .stat-card {
-    background: var(--card-bg);
-  }
-
-  /* 暗色模式下的输入框组 */
-  [data-theme="dark"] .input-group-text {
-    background-color: var(--input-bg);
-    border-color: var(--input-border);
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的表单标签 */
-  [data-theme="dark"] .form-label,
-  [data-theme="dark"] .form-check-label,
-  [data-theme="dark"] .col-form-label {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的卡片标题和文字 */
-  [data-theme="dark"] .card-title,
-  [data-theme="dark"] .card-text,
-  [data-theme="dark"] .card-header,
-  [data-theme="dark"] .card-body {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的纯文本表单控件 */
-  [data-theme="dark"] .form-control-plaintext {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的表格表头 */
-  [data-theme="dark"] .table th {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的 Bootstrap 文字颜色类 */
-  [data-theme="dark"] .text-dark {
-    color: var(--text-color) !important;
-  }
-
-  [data-theme="dark"] .text-body {
-    color: var(--text-color) !important;
-  }
-
-  /* 暗色模式下的 alert 组件 */
-  [data-theme="dark"] .alert {
-    color: var(--text-color);
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .alert-info {
-    background-color: rgba(59, 130, 246, 0.2);
-    border-color: rgba(59, 130, 246, 0.3);
-    color: #93c5fd;
-  }
-
-  [data-theme="dark"] .alert-warning {
-    background-color: rgba(245, 158, 11, 0.2);
-    border-color: rgba(245, 158, 11, 0.3);
-    color: #fcd34d;
-  }
-
-  [data-theme="dark"] .alert-danger {
-    background-color: rgba(239, 68, 68, 0.2);
-    border-color: rgba(239, 68, 68, 0.3);
-    color: #fca5a5;
-  }
-
-  [data-theme="dark"] .alert-success {
-    background-color: rgba(16, 185, 129, 0.2);
-    border-color: rgba(16, 185, 129, 0.3);
-    color: #6ee7b7;
-  }
-
-  /* 暗色模式下的状态徽章 */
-  [data-theme="dark"] .status-badge.enabled {
-    background-color: rgba(16, 185, 129, 0.2);
-    color: #6ee7b7;
-  }
-
-  [data-theme="dark"] .status-badge.disabled {
-    background-color: rgba(239, 68, 68, 0.2);
-    color: #fca5a5;
-  }
-
-  /* 暗色模式下的空状态图标 */
-  [data-theme="dark"] .empty-state i,
-  [data-theme="dark"] .text-center i[style*="color: #ccc"] {
-    color: var(--text-secondary) !important;
-  }
-
-  /* 暗色模式下的标题和段落 */
-  [data-theme="dark"] h1, [data-theme="dark"] h2, [data-theme="dark"] h3,
-  [data-theme="dark"] h4, [data-theme="dark"] h5, [data-theme="dark"] h6 {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] p {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的小字和次要文字 */
-  [data-theme="dark"] small,
-  [data-theme="dark"] .small,
-  [data-theme="dark"] .text-secondary {
-    color: var(--text-secondary) !important;
-  }
-
-  /* 暗色模式下的账号禁用状态 */
-  [data-theme="dark"] .account-row.disabled {
-    background-color: rgba(0, 0, 0, 0.2);
-  }
-
-  /* 暗色模式下的 Cookie 值显示 */
-  [data-theme="dark"] .cookie-value {
-    background-color: var(--input-bg);
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的选择器标题 */
-  [data-theme="dark"] .selector-title,
-  [data-theme="dark"] .selector-subtitle {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的关键词管理 */
-  [data-theme="dark"] .keyword-container,
-  [data-theme="dark"] .keyword-input-area {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .keyword-group-title,
-  [data-theme="dark"] .section-title,
-  [data-theme="dark"] .reply-text,
-  [data-theme="dark"] .reply-text-content {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .empty-state,
-  [data-theme="dark"] .empty-state h3 {
-    color: var(--text-secondary);
-  }
-
-  [data-theme="dark"] .edit-btn {
-    background-color: var(--input-bg);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .input-field label {
-    color: var(--text-secondary);
-  }
-
-  /* 内容区域的 nav-tabs 样式修复（覆盖侧边栏样式） */
-  .content-body .nav-tabs .nav-link {
-    color: #495057;
-    background-color: transparent;
-    border: 1px solid transparent;
-    border-top-left-radius: 0.375rem;
-    border-top-right-radius: 0.375rem;
-    padding: 0.5rem 1rem;
-  }
-
-  .content-body .nav-tabs .nav-link:hover {
-    color: #0d6efd;
-    border-color: #e9ecef #e9ecef #dee2e6;
-    background-color: transparent;
-  }
-
-  .content-body .nav-tabs .nav-link.active {
-    color: #495057;
-    background-color: #fff;
-    border-color: #dee2e6 #dee2e6 #fff;
-  }
-
-  /* 暗色模式下的 nav-tabs */
-  [data-theme="dark"] .nav-tabs {
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .nav-tabs .nav-link,
-  [data-theme="dark"] .content-body .nav-tabs .nav-link {
-    color: var(--text-secondary);
-    background-color: transparent;
-  }
-
-  [data-theme="dark"] .nav-tabs .nav-link.active,
-  [data-theme="dark"] .content-body .nav-tabs .nav-link.active {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .nav-tabs .nav-link:hover,
-  [data-theme="dark"] .content-body .nav-tabs .nav-link:hover {
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的 tab-content */
-  [data-theme="dark"] .tab-content {
-    border-color: var(--border-color) !important;
-    background-color: var(--card-bg);
-  }
-
-  /* 暗色模式下的模板预览区域 */
-  [data-theme="dark"] .bg-light {
-    background-color: var(--bg-color) !important;
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的 accordion */
-  [data-theme="dark"] .accordion-item {
-    background-color: var(--card-bg);
-    border-color: var(--border-color);
-  }
-
-  [data-theme="dark"] .accordion-button {
-    background-color: var(--card-bg);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .accordion-button:not(.collapsed) {
-    background-color: var(--input-bg);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .accordion-body {
-    background-color: var(--card-bg);
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的账号选择器 */
-  [data-theme="dark"] .account-selector {
-    background-color: var(--card-bg);
-    box-shadow: 0 2px 4px rgba(0, 0, 0, 0.3);
-  }
-
-  [data-theme="dark"] .account-select {
-    background-color: var(--input-bg);
-    border-color: var(--input-border);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .account-select:focus {
-    border-color: var(--primary-color);
-    box-shadow: 0 0 0 3px rgba(102, 126, 234, 0.2);
-  }
-
-  [data-theme="dark"] .selector-title {
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .selector-subtitle {
-    color: var(--text-secondary);
-  }
-
-  [data-theme="dark"] .account-select-wrapper select option {
-    background-color: var(--card-bg);
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的表单帮助文字 */
-  [data-theme="dark"] .form-text {
-    color: var(--text-secondary);
-  }
-
-  /* 暗色模式下的菜单管理列表 */
-  [data-theme="dark"] .menu-sort-item {
-    background-color: var(--input-bg);
-    border-color: var(--border-color);
-    color: var(--text-color);
-  }
-
-  [data-theme="dark"] .menu-sort-item:hover {
-    background-color: var(--card-bg);
-  }
-
-  [data-theme="dark"] .menu-sort-item.dragging {
-    background-color: var(--bg-secondary);
-  }
-
-  [data-theme="dark"] .menu-sort-item .drag-handle {
-    color: var(--text-secondary);
-  }
-
-  [data-theme="dark"] .menu-sort-item .menu-name {
-    color: var(--text-color);
-  }
-
-  /* 暗色模式下的全局滚动条 */
-  [data-theme="dark"] {
-    scrollbar-color: #475569 #1e293b;
-  }
-
-  [data-theme="dark"] ::-webkit-scrollbar {
-    width: 8px;
-    height: 8px;
-  }
-
-  [data-theme="dark"] ::-webkit-scrollbar-track {
-    background: #1e293b;
-    border-radius: 4px;
-  }
-
-  [data-theme="dark"] ::-webkit-scrollbar-thumb {
-    background: #475569;
-    border-radius: 4px;
-  }
-
-  [data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
-    background: #64748b;
-  }
-
-  [data-theme="dark"] ::-webkit-scrollbar-corner {
-    background: #1e293b;
-  }
+  --primary-color: #4f46e5;
+  --primary-hover: #4338ca;
+  --primary-light: #6366f1;
+  --primary-soft: rgba(79, 70, 229, 0.08);
+  --primary-soft: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  --primary-ring: rgba(79, 70, 229, 0.16);
+  --primary-ring: color-mix(in srgb, var(--primary-color) 18%, transparent);
+
+  --secondary-color: #6b7280;
+  --success-color: #10b981;
+  --success-soft: rgba(16, 185, 129, 0.1);
+  --danger-color: #ef4444;
+  --danger-soft: rgba(239, 68, 68, 0.1);
+  --warning-color: #f59e0b;
+  --warning-soft: rgba(245, 158, 11, 0.12);
+  --info-color: #0284c7;
+  --info-soft: rgba(2, 132, 199, 0.1);
+
+  --light-color: #f9fafb;
+  --dark-color: #111827;
+
+  /* 表面与边框 */
+  --bg-color: #f7f8fa;
+  --bg-secondary: #ffffff;
+  --card-bg: #ffffff;
+  --surface-subtle: #f3f4f6;
+  --surface-hover: #f1f5f9;
+  --border-color: #e5e7eb;
+  --border-subtle: #eef0f3;
+  --text-color: #111827;
+  --text-secondary: #6b7280;
+  --text-muted: #9ca3af;
+  --input-bg: #ffffff;
+  --input-border: #d1d5db;
+  --table-stripe: rgba(15, 23, 42, 0.018);
+  --modal-bg: #ffffff;
+
+  /* 圆角与微阴影 */
+  --radius-sm: 6px;
+  --radius-md: 8px;
+  --radius-lg: 12px;
+  --shadow-sm: 0 1px 2px rgba(15, 23, 42, 0.04);
+  --shadow-md: 0 4px 12px rgba(15, 23, 42, 0.06);
+  --shadow-lg: 0 10px 24px rgba(15, 23, 42, 0.08);
+
+  --font-sans: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Hiragino Sans GB', 'Microsoft YaHei', sans-serif;
+  --font-mono: ui-monospace, 'SFMono-Regular', 'JetBrains Mono', Menlo, Monaco, Consolas, monospace;
+}
+
+/* 暗色模式变量 */
+[data-theme="dark"] {
+  --secondary-color: #9ca3af;
+  --success-soft: rgba(16, 185, 129, 0.16);
+  --danger-soft: rgba(239, 68, 68, 0.16);
+  --warning-soft: rgba(245, 158, 11, 0.16);
+  --info-soft: rgba(56, 189, 248, 0.16);
+
+  --light-color: #1c2432;
+  --dark-color: #f3f4f6;
+
+  --bg-color: #0b0f17;
+  --bg-secondary: #111827;
+  --card-bg: #141a24;
+  --surface-subtle: #1c2432;
+  --surface-hover: #222c3c;
+  --border-color: #263042;
+  --border-subtle: #1e2736;
+  --text-color: #f3f4f6;
+  --text-secondary: #9ca3af;
+  --text-muted: #6b7280;
+  --input-bg: #18202c;
+  --input-border: #334155;
+  --table-stripe: rgba(255, 255, 255, 0.02);
+  --modal-bg: #141a24;
+
+  --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.25);
+  --shadow-md: 0 4px 12px rgba(0, 0, 0, 0.35);
+  --shadow-lg: 0 10px 24px rgba(0, 0, 0, 0.45);
+}
+
+body {
+  font-family: var(--font-sans);
+  background: var(--bg-color);
+  color: var(--text-color);
+  min-height: 100vh;
+  padding: 0;
+  margin: 0;
+  font-size: 0.9375rem;
+  line-height: 1.5;
+  -webkit-font-smoothing: antialiased;
+  transition: background-color 0.2s ease, color 0.2s ease;
+}
+
+/* ================================
+   暗色模式与通用 Bootstrap 语义适配
+   ================================ */
+[data-theme="dark"] .card {
+  background: var(--card-bg);
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .form-control,
+[data-theme="dark"] .form-select {
+  background-color: var(--input-bg);
+  border-color: var(--input-border);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .form-control:focus,
+[data-theme="dark"] .form-select:focus {
+  background-color: var(--input-bg);
+  border-color: var(--primary-color);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .form-control::placeholder {
+  color: var(--text-muted);
+}
+
+[data-theme="dark"] .form-control:disabled,
+[data-theme="dark"] .form-control[readonly],
+[data-theme="dark"] .form-select:disabled {
+  background-color: var(--surface-subtle);
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .table {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .table > :not(caption) > * > * {
+  background-color: transparent;
+  border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .table-striped > tbody > tr:nth-of-type(odd) > * {
+  background-color: var(--table-stripe);
+}
+
+[data-theme="dark"] .modal-content {
+  background-color: var(--modal-bg);
+  border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .modal-header,
+[data-theme="dark"] .modal-footer {
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .btn-close {
+  filter: invert(1) grayscale(100%) brightness(200%);
+}
+
+[data-theme="dark"] .dropdown-menu {
+  background-color: var(--card-bg);
+  border-color: var(--border-color);
+  box-shadow: var(--shadow-md);
+}
+
+[data-theme="dark"] .dropdown-item {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .dropdown-item:hover,
+[data-theme="dark"] .dropdown-item:focus {
+  background-color: var(--surface-hover);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .list-group-item {
+  background-color: var(--card-bg);
+  border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .badge.bg-light {
+  background-color: var(--surface-subtle) !important;
+  color: var(--text-color) !important;
+}
+
+[data-theme="dark"] .text-muted {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="dark"] .text-dark,
+[data-theme="dark"] .text-body {
+  color: var(--text-color) !important;
+}
+
+[data-theme="dark"] .border {
+  border-color: var(--border-color) !important;
+}
+
+[data-theme="dark"] hr {
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .bg-white {
+  background-color: var(--card-bg) !important;
+}
+
+[data-theme="dark"] .bg-light {
+  background-color: var(--surface-subtle) !important;
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .main-content {
+  background: var(--bg-color);
+}
+
+[data-theme="dark"] .content-header {
+  background: var(--card-bg);
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .input-group-text {
+  background-color: var(--surface-subtle);
+  border-color: var(--input-border);
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .form-label,
+[data-theme="dark"] .form-check-label,
+[data-theme="dark"] .col-form-label,
+[data-theme="dark"] .form-control-plaintext,
+[data-theme="dark"] .card-title,
+[data-theme="dark"] .card-text,
+[data-theme="dark"] .card-header,
+[data-theme="dark"] .card-body,
+[data-theme="dark"] .table th,
+[data-theme="dark"] h1, [data-theme="dark"] h2, [data-theme="dark"] h3,
+[data-theme="dark"] h4, [data-theme="dark"] h5, [data-theme="dark"] h6,
+[data-theme="dark"] p {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] small,
+[data-theme="dark"] .small,
+[data-theme="dark"] .text-secondary,
+[data-theme="dark"] .form-text {
+  color: var(--text-secondary) !important;
+}
+
+[data-theme="dark"] .alert {
+  color: var(--text-color);
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .alert-info {
+  background-color: var(--info-soft);
+  border-color: rgba(56, 189, 248, 0.28);
+  color: #7dd3fc;
+}
+
+[data-theme="dark"] .alert-warning {
+  background-color: var(--warning-soft);
+  border-color: rgba(245, 158, 11, 0.28);
+  color: #fcd34d;
+}
+
+[data-theme="dark"] .alert-danger {
+  background-color: var(--danger-soft);
+  border-color: rgba(239, 68, 68, 0.28);
+  color: #fca5a5;
+}
+
+[data-theme="dark"] .alert-success {
+  background-color: var(--success-soft);
+  border-color: rgba(16, 185, 129, 0.28);
+  color: #6ee7b7;
+}
+
+[data-theme="dark"] .empty-state i,
+[data-theme="dark"] .text-center i[style*="color: #ccc"] {
+  color: var(--text-muted) !important;
+}
+
+[data-theme="dark"] .account-row.disabled {
+  background-color: rgba(0, 0, 0, 0.22);
+}
+
+/* 内容区域的 nav-tabs 样式 */
+.content-body .nav-tabs {
+  border-bottom: 1px solid var(--border-color);
+}
+
+.content-body .nav-tabs .nav-link {
+  color: var(--text-secondary);
+  background-color: transparent;
+  border: 1px solid transparent;
+  border-top-left-radius: var(--radius-md);
+  border-top-right-radius: var(--radius-md);
+  padding: 0.5rem 1rem;
+  font-weight: 500;
+}
+
+.content-body .nav-tabs .nav-link:hover {
+  color: var(--text-color);
+  border-color: var(--border-subtle) var(--border-subtle) var(--border-color);
+  background-color: transparent;
+}
+
+.content-body .nav-tabs .nav-link.active {
+  color: var(--primary-color);
+  background-color: var(--card-bg);
+  border-color: var(--border-color) var(--border-color) var(--card-bg);
+  font-weight: 600;
+}
+
+[data-theme="dark"] .nav-tabs {
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .nav-tabs .nav-link,
+[data-theme="dark"] .content-body .nav-tabs .nav-link {
+  color: var(--text-secondary);
+  background-color: transparent;
+}
+
+[data-theme="dark"] .nav-tabs .nav-link:hover,
+[data-theme="dark"] .content-body .nav-tabs .nav-link:hover {
+  border-color: var(--border-color);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .nav-tabs .nav-link.active,
+[data-theme="dark"] .content-body .nav-tabs .nav-link.active {
+  background-color: var(--card-bg);
+  border-color: var(--border-color) var(--border-color) var(--card-bg);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .tab-content {
+  border-color: var(--border-color) !important;
+  background-color: var(--card-bg);
+}
+
+/* Accordion */
+[data-theme="dark"] .accordion-item {
+  background-color: var(--card-bg);
+  border-color: var(--border-color);
+}
+
+[data-theme="dark"] .accordion-button {
+  background-color: var(--card-bg);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .accordion-button:not(.collapsed) {
+  background-color: var(--surface-subtle);
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .accordion-body {
+  background-color: var(--card-bg);
+  color: var(--text-color);
+}
+
+/* 暗色模式滚动条 */
+[data-theme="dark"] {
+  scrollbar-color: #334155 #0f172a;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar {
+  width: 7px;
+  height: 7px;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-track {
+  background: #0f172a;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb {
+  background: #334155;
+  border-radius: 4px;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-thumb:hover {
+  background: #475569;
+}
+
+[data-theme="dark"] ::-webkit-scrollbar-corner {
+  background: #0f172a;
+}

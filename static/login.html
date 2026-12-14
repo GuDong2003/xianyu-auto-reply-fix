@@ -7,111 +7,203 @@
   <link rel="icon" type="image/png" href="/static/favicon.png">
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
+  <script>
+    (function() {
+      var c = localStorage.getItem('themeColor');
+      if (/^#[0-9A-Fa-f]{6}$/.test(c)) {
+        document.documentElement.style.setProperty('--primary-color', c);
+      }
+      if (localStorage.getItem('darkMode') === 'dark') {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
   <style>
     :root {
-      --primary-color: #0d6efd;
-      --secondary-color: #6c757d;
-      --success-color: #198754;
-      --danger-color: #dc3545;
+      --primary-color: #4f46e5;
+      --primary-hover: #4338ca;
+      --secondary-color: #6b7280;
+      --success-color: #10b981;
+      --danger-color: #ef4444;
+      --bg-color: #f7f8fa;
+      --card-bg: #ffffff;
+      --surface-subtle: #f3f4f6;
+      --border-color: #e5e7eb;
+      --input-bg: #ffffff;
+      --input-border: #d1d5db;
+      --text-color: #111827;
+      --text-secondary: #6b7280;
     }
-    
+
+    [data-theme="dark"] {
+      --bg-color: #0b0f17;
+      --card-bg: #141a24;
+      --surface-subtle: #1c2432;
+      --border-color: #263042;
+      --input-bg: #18202c;
+      --input-border: #334155;
+      --text-color: #f3f4f6;
+      --text-secondary: #9ca3af;
+    }
+
     body {
-      font-family: 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+      background: var(--bg-color);
+      color: var(--text-color);
       min-height: 100vh;
       display: flex;
       align-items: center;
       justify-content: center;
+      padding: 16px;
+      margin: 0;
+      -webkit-font-smoothing: antialiased;
     }
-    
+
     .login-container {
-      background: white;
-      border-radius: 20px;
-      box-shadow: 0 20px 40px rgba(0,0,0,0.1);
+      background: var(--card-bg);
+      border: 1px solid var(--border-color);
+      border-radius: 12px;
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
       overflow: hidden;
       width: 100%;
       max-width: 400px;
     }
-    
+
     .login-header {
-      background: var(--primary-color);
-      color: white;
-      padding: 30px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      padding: 28px 28px 16px;
       text-align: center;
+      border-bottom: 1px solid var(--border-color);
     }
-    
+
+    .login-header img {
+      height: 44px;
+      margin-bottom: 12px !important;
+    }
+
     .login-header h2 {
       margin: 0;
+      font-size: 1.25rem;
       font-weight: 600;
+      letter-spacing: -0.01em;
     }
-    
+
     .login-header p {
-      margin: 10px 0 0 0;
-      opacity: 0.9;
+      margin: 4px 0 0;
+      font-size: 0.85rem;
+      color: var(--text-secondary);
     }
-    
+
     .login-body {
-      padding: 40px 30px;
+      padding: 24px 28px 28px;
     }
-    
-    .form-control {
-      border-radius: 10px;
-      border: 2px solid #e9ecef;
-      padding: 12px 15px;
-      font-size: 16px;
-      transition: all 0.3s ease;
+
+    .login-tabs .btn-outline-primary {
+      border-color: var(--border-color);
+      color: var(--text-secondary);
+      font-size: 0.82rem;
+      font-weight: 500;
+      padding: 7px 8px;
     }
-    
-    .form-control:focus {
+
+    .login-tabs .btn-check:checked + .btn-outline-primary {
+      background-color: var(--primary-color);
       border-color: var(--primary-color);
-      box-shadow: 0 0 0 0.25rem rgba(13, 110, 253, 0.25);
+      color: #ffffff;
     }
-    
+
+    .form-control {
+      border-radius: 8px;
+      border: 1px solid var(--input-border);
+      background-color: var(--input-bg);
+      color: var(--text-color);
+      padding: 10px 12px;
+      font-size: 0.9rem;
+      transition: border-color 0.15s ease, box-shadow 0.15s ease;
+    }
+
+    .form-control:focus {
+      background-color: var(--input-bg);
+      color: var(--text-color);
+      border-color: var(--primary-color);
+      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15);
+    }
+
+    .form-control::placeholder {
+      color: var(--text-secondary);
+      opacity: 0.75;
+    }
+
     .btn-login {
-      background: var(--primary-color);
-      border: none;
-      border-radius: 10px;
-      padding: 12px;
-      font-size: 16px;
+      background-color: var(--primary-color);
+      border-color: var(--primary-color);
+      border-radius: 8px;
+      padding: 10px 14px;
+      font-size: 0.95rem;
       font-weight: 600;
       width: 100%;
-      transition: all 0.3s ease;
+      transition: background-color 0.15s ease;
     }
-    
-    .btn-login:hover {
-      background: #0b5ed7;
-      transform: translateY(-2px);
+
+    .btn-login:hover,
+    .btn-login:focus {
+      background-color: var(--primary-hover);
+      border-color: var(--primary-hover);
     }
-    
+
     .input-group {
       position: relative;
-      margin-bottom: 20px;
+      margin-bottom: 14px;
     }
-    
-    .input-group i {
+
+    .input-group > i {
       position: absolute;
-      left: 15px;
+      left: 13px;
       top: 50%;
       transform: translateY(-50%);
-      color: var(--secondary-color);
+      color: var(--text-secondary);
       z-index: 10;
+      pointer-events: none;
     }
-    
-    .input-group .form-control {
-      padding-left: 45px;
+
+    .input-group > i + .form-control {
+      padding-left: 38px;
+      border-radius: 8px !important;
     }
-    
+
+    .form-label {
+      font-size: 0.84rem;
+      font-weight: 500;
+      color: var(--text-color);
+    }
+
+    .form-text,
+    .text-muted {
+      color: var(--text-secondary) !important;
+    }
+
     .alert {
-      border-radius: 10px;
-      border: none;
+      border-radius: 8px;
+      font-size: 0.85rem;
     }
-    
+
     .loading {
       display: none;
     }
-    
+
     .loading.show {
       display: inline-block;
+    }
+
+    [data-theme="dark"] #defaultLoginInfo {
+      background-color: var(--surface-subtle) !important;
+      border: 1px solid var(--border-color);
+    }
+
+    [data-theme="dark"] #defaultLoginInfo code {
+      background-color: var(--card-bg) !important;
+      color: var(--text-color);
     }
   </style>
 </head>

@@ -849,6 +849,7 @@
                     <div class="col-md-6">
                       <label for="publishDeliveryChoice" class="form-label">运费方式</label>
                       <select class="form-select" id="publishDeliveryChoice" onchange="handlePublishDeliveryChoiceChange()" required>
+                        <option value="无需邮寄" selected>无需邮寄</option>
                         <option value="包邮">包邮</option>
                         <option value="按距离计费">按距离计费</option>
                         <option value="一口价">一口价</option>
@@ -900,6 +901,13 @@
                       <div class="form-check form-switch">
                         <input class="form-check-input" type="checkbox" id="publishCanSelfPickup">
                         <label class="form-check-label" for="publishCanSelfPickup">支持买家自提</label>
+                      </div>
+                    </div>
+
+                    <div class="col-12">
+                      <div class="form-check form-switch">
+                        <input class="form-check-input" type="checkbox" id="publishAutoRelist" checked>
+                        <label class="form-check-label" for="publishAutoRelist">发布后启用自动续售</label>
                       </div>
                     </div>
 

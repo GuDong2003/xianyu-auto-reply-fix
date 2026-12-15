@@ -12166,9 +12166,10 @@ function getItemPublishFormValues() {
         description: document.getElementById('publishDescription')?.value.trim() || '',
         currentPrice: document.getElementById('publishCurrentPrice')?.value.trim() || '',
         originalPrice: document.getElementById('publishOriginalPrice')?.value.trim() || '',
-        deliveryChoice: document.getElementById('publishDeliveryChoice')?.value || '包邮',
+        deliveryChoice: document.getElementById('publishDeliveryChoice')?.value || '无需邮寄',
         postPrice: document.getElementById('publishPostPrice')?.value.trim() || '',
         canSelfPickup: document.getElementById('publishCanSelfPickup')?.checked || false,
+        autoRelist: document.getElementById('publishAutoRelist')?.checked || false,
         skuConfig: null,
         files: Array.from(document.getElementById('publishImages')?.files || [])
     };
@@ -12568,6 +12569,7 @@ async function submitItemPublishForm() {
             formData.append('delivery_choice', values.deliveryChoice);
             formData.append('post_price', values.postPrice);
             formData.append('can_self_pickup', values.canSelfPickup ? 'true' : 'false');
+            formData.append('auto_relist', values.autoRelist ? 'true' : 'false');
             formData.append('sku_config', values.skuConfig ? JSON.stringify(values.skuConfig) : '');
             values.files.forEach(file => formData.append('images', file));
 

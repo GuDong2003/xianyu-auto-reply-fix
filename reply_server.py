@@ -10617,6 +10617,7 @@ async def _publish_product_to_account(
     delivery_choice: str,
     post_price: Optional[float],
     can_self_pickup: bool,
+    auto_relist: bool = False,
     category_hint: Optional[str] = None,
     sku_config: Optional[Dict[str, Any]] = None,
     material_id: Optional[int] = None,
@@ -10751,6 +10752,46 @@ async def _publish_product_to_account(
             )
 
         sync_success = bool(sync_result.get('success'))
+        if auto_relist:
+            try:
+                from db_manager import db_manager
+                from utils.relist_store import RelistStore
+                # 获取该用户的启用卡密
+                user_id = current_user['user_id']
+                user_cards = db_manager.get_all_cards(user_id, enabled=True)
+                if user_cards:
+                    card_id = int(user_cards[0]['id'])
+                else:
+                    # 无启用卡密，降级为手动创建
+                    card_id = None
+                # 获取素材信息：从 publish_log 中取 material_id
+                created_log_id_for_material = created_log_id
+                material_id_for_relist = None
+                if created_log_id_for_material:
+                    log_rows = db_manager.conn.execute(
+                        'SELECT material_id FROM publish_logs WHERE id=?', (created_log_id_for_material,)
+                    ).fetchone()
+                    if log_rows:
+                        material_id_for_relist = log_rows[0]
+                if card_id is not None and material_id_for_relist:
+                    try:
+                        RelistStore(db_manager).create(
+                            user_id=user_id,
+                            cookie_id=cleaned_account_id,
+                            item_id=published_item_id or '',
+                            material_id=int(material_id_for_relist),
+                            card_id=card_id,
+                            enabled=True,
+                        )
+                        logger.info(f"{user_prefix} 自动续售规则已创建: rule=item_{published_item_id}, material={material_id_for_relist}")
+                    except Exception as relist_exc:
+                        logger.warning(
+                            f"{user_prefix} 自动续售规则创建失败: {mask_sensitive_text(relist_exc)}"
+                        )
+            except Exception as relist_exc:
+                logger.warning(
+                    f"{user_prefix} 自动续售规则创建异常: {mask_sensitive_text(relist_exc)}"
+                )
         success_message = "商品发布成功"
         if sync_success:
             success_message = "商品发布成功，已同步到商品管理"
@@ -11290,6 +11331,7 @@ async def publish_item(
     delivery_choice: str = Form(...),
     post_price: str = Form(default=""),
     can_self_pickup: str = Form(default="false"),
+    auto_relist: str = Form(default="false"),
     sku_config: str = Form(default=""),
     images: List[UploadFile] = File(...),
     current_user: Dict[str, Any] = Depends(get_current_user),
@@ -11320,6 +11362,7 @@ async def publish_item(
         delivery_choice=delivery_choice,
         post_price=post_price,
         can_self_pickup=_parse_form_bool(can_self_pickup),
+        auto_relist=_parse_form_bool(auto_relist),
         category_hint=category,
         sku_config=sku_config,
     )

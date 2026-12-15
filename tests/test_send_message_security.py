@@ -287,6 +287,73 @@ class SendMessageSecurityTests(unittest.TestCase):
                 self.assertEqual(response.status_code, 403)
             generate.assert_not_called()
 
+    def test_ai_test_uses_selected_item_context_and_supports_custom_mode(self):
+        import json
+        self.db.save_cookie('other-account', 'synthetic-other-cookie', self.other_id)
+        self.db.conn.execute('''INSERT OR REPLACE INTO item_info
+            (cookie_id, item_id, item_title, item_description, item_price, item_detail, ai_prompt, is_multi_spec)
+            VALUES ('owned-account', 'real-item-1', '苹果耳机', '国行正品99新，带原装盒', '599', ?, '不议价，顺丰包邮', 1)''',
+            (json.dumps({
+                'content': '国行正品99新，带原装盒',
+                'itemSkuList': [{
+                    'propertyList': [{'propertyText': '成色', 'valueText': '99新'}],
+                    'priceInCent': '59900',
+                    'quantity': 1,
+                }],
+            }, ensure_ascii=False),))
+        self.db.conn.execute('''INSERT OR REPLACE INTO item_info
+            (cookie_id, item_id, item_title) VALUES ('other-account', 'foreign-item-1', '他人商品')''')
+        self.db.conn.commit()
+
+        fake_manager = SimpleNamespace(cookies={'owned-account': 'synthetic-cookie'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager), \
+             mock.patch.object(self.server.ai_reply_engine, 'is_ai_enabled', return_value=True), \
+             mock.patch.object(self.server.ai_reply_engine, 'generate_reply', return_value='支持顺丰包邮，不议价哦') as generate:
+            # 1. 真实商品模式
+            response = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
+                'message': '能便宜点吗？成色怎么样',
+                'item_id': 'real-item-1',
+            })
+            self.assertEqual(response.status_code, 200)
+            body = response.json()
+            self.assertEqual(body['reply'], '支持顺丰包邮，不议价哦')
+            self.assertEqual(body['item_id'], 'real-item-1')
+            self.assertIn('苹果耳机', body['item_context'])
+            self.assertIn('国行正品99新，带原装盒', body['item_context'])
+            self.assertIn('不议价，顺丰包邮', body['item_context'])
+            kwargs = generate.call_args.kwargs
+            self.assertEqual(kwargs['item_id'], 'real-item-1')
+            self.assertEqual(kwargs['item_info']['title'], '苹果耳机')
+            self.assertEqual(kwargs['item_info']['desc'], '国行正品99新，带原装盒')
+            self.assertEqual(kwargs['item_info']['ai_prompt'], '不议价，顺丰包邮')
+            self.assertEqual(len(kwargs['item_info']['sku_rows']), 1)
+
+            # 2. 不存在或跨账号商品必须返回 404 且不调用 AI
+            generate.reset_mock()
+            for invalid_id in ('missing-item', 'foreign-item-1'):
+                bad_res = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
+                    'message': '你好',
+                    'item_id': invalid_id,
+                })
+                self.assertEqual(bad_res.status_code, 404)
+            generate.assert_not_called()
+
+            # 3. 自定义测试商品模式向后兼容
+            custom_res = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
+                'message': '包邮吗',
+                'item_title': '自定义相机',
+                'item_price': 0,
+                'item_desc': '仅面交',
+                'ai_prompt': '不接急单',
+            })
+            self.assertEqual(custom_res.status_code, 200)
+            custom_kwargs = generate.call_args.kwargs
+            self.assertEqual(custom_kwargs['item_id'], 'test_item')
+            self.assertEqual(custom_kwargs['item_info']['title'], '自定义相机')
+            self.assertEqual(custom_kwargs['item_info']['price'], 0)
+            self.assertEqual(custom_kwargs['item_info']['desc'], '仅面交')
+            self.assertEqual(custom_kwargs['item_info']['ai_prompt'], '不接急单')
+
     def test_channel_templates_validate_and_remain_user_scoped(self):
         import json
         payload = {'name': 'Synthetic channel', 'type': 'webhook', 'config': json.dumps({

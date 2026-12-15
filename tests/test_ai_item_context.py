@@ -1,7 +1,13 @@
 import json
 import unittest
 
-from utils.ai_item_context import build_ai_item_info, extract_sku_rows, format_ai_item_context, readable_description
+from utils.ai_item_context import (
+    build_ai_item_info,
+    extract_item_fields_from_pc_detail,
+    extract_sku_rows,
+    format_ai_item_context,
+    readable_description,
+)
 
 
 class AIItemContextTests(unittest.TestCase):
@@ -64,6 +70,43 @@ class AIItemContextTests(unittest.TestCase):
 
     def test_zero_reference_price_is_preserved(self):
         self.assertEqual(build_ai_item_info({'item_price': 0})['price'], 0)
+
+    def test_readable_description_supports_detail_and_nested_item_do(self):
+        self.assertEqual(readable_description({'detail': 'Detail text'}), 'Detail text')
+        self.assertEqual(
+            readable_description({'data': {'itemDO': {'desc': 'Nested itemDO description'}}}),
+            'Nested itemDO description',
+        )
+
+    def test_extract_item_fields_from_pc_detail_extracts_title_desc_and_skus(self):
+        payload = {
+            'data': {
+                'itemDO': {
+                    'title': '测试商品标题',
+                    'desc': '成色99新，顺丰包邮',
+                    'soldPrice': '199.00',
+                    'categoryId': 50023914,
+                    'itemSkuList': [{
+                        'propertyList': [{'propertyText': '版本', 'valueText': '标准版'}],
+                        'priceInCent': '19900',
+                        'quantity': '2',
+                    }],
+                }
+            }
+        }
+        fields = extract_item_fields_from_pc_detail(payload)
+        self.assertIsNotNone(fields)
+        self.assertEqual(fields['item_title'], '测试商品标题')
+        self.assertEqual(fields['item_description'], '成色99新，顺丰包邮')
+        self.assertEqual(fields['item_price'], '199.00')
+        self.assertEqual(fields['item_category'], '50023914')
+        self.assertTrue(fields['is_multi_spec'])
+        built = build_ai_item_info(fields)
+        self.assertEqual(built['desc'], '成色99新，顺丰包邮')
+        self.assertEqual(built['sku_rows'], [{'spec': '版本: 标准版', 'price': '199.00', 'quantity': 2}])
+
+        self.assertIsNone(extract_item_fields_from_pc_detail({'data': {'itemDO': {}}}))
+        self.assertIsNone(extract_item_fields_from_pc_detail(None))
 
 
 if __name__ == '__main__':

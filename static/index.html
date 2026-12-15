@@ -5413,20 +5413,50 @@
               </div>
               <div class="card-body">
                 <div class="ai-test-grid">
-                  <div class="ai-test-input">
+                  <div class="ai-test-input ai-test-input-wide">
+                    <label for="testItemSelect" class="form-label">测试商品</label>
+                    <select class="form-select" id="testItemSelect" onchange="onTestItemSelectChange()">
+                      <option value="__custom__">自定义测试商品（手动填写）</option>
+                    </select>
+                    <small class="form-text text-muted">选择当前账号已同步的真实商品，使用与实际聊天一致的商品背景测试 AI 回复</small>
+                  </div>
+
+                  <div id="testItemContextPreview" class="ai-test-input ai-test-input-wide ai-test-context-preview" style="display: none;"></div>
+
+                  <div id="testCustomItemFields" class="ai-test-input ai-test-input-wide ai-test-custom-grid">
+                    <div class="ai-test-input">
+                      <label for="testItemTitle" class="form-label">商品标题</label>
+                      <input type="text" class="form-control" id="testItemTitle"
+                             value="测试商品" placeholder="输入测试商品标题">
+                    </div>
+
+                    <div class="ai-test-input">
+                      <label for="testItemPrice" class="form-label">商品价格</label>
+                      <input type="number" class="form-control" id="testItemPrice"
+                             value="100" placeholder="商品价格">
+                    </div>
+
+                    <div class="ai-test-input ai-test-input-wide">
+                      <label for="testItemDesc" class="form-label">商品描述 / 背景信息</label>
+                      <textarea class="form-control" id="testItemDesc" rows="2"
+                                placeholder="输入商品介绍、成色、发货方式、注意事项等背景信息">这是一个用于测试AI回复功能的商品</textarea>
+                    </div>
+
+                    <div class="ai-test-input ai-test-input-wide">
+                      <label for="testItemAiPrompt" class="form-label">AI专属说明（选填）</label>
+                      <textarea class="form-control" id="testItemAiPrompt" rows="2"
+                                placeholder="例如：不同规格价格、是否包邮、售后政策等"></textarea>
+                    </div>
+                  </div>
+
+                  <div class="ai-test-input ai-test-input-wide">
                     <label for="testMessage" class="form-label">测试消息</label>
                     <input type="text" class="form-control" id="testMessage"
                            value="你好，这个商品能便宜点吗？" placeholder="输入测试消息">
                   </div>
-
-                  <div class="ai-test-input">
-                    <label for="testItemPrice" class="form-label">商品价格</label>
-                    <input type="number" class="form-control" id="testItemPrice"
-                           value="100" placeholder="商品价格">
-                  </div>
                 </div>
 
-                <div class="ai-test-actions">
+                <div class="ai-test-actions mt-3">
                   <button type="button" class="btn btn-outline-primary ai-test-btn" onclick="testAIReply()">
                     <i class="bi bi-play me-1"></i>测试AI回复
                   </button>
@@ -5437,6 +5467,10 @@
                   <div class="alert alert-info mb-0">
                     <div class="fw-semibold mb-2"><i class="bi bi-chat-left-quote me-1"></i>AI回复结果</div>
                     <div id="testReplyContent"></div>
+                    <details id="testContextDetails" class="ai-test-context-details mt-2" style="display: none;">
+                      <summary>查看本次发送给AI的商品背景</summary>
+                      <pre id="testItemContextResult" class="mb-0 mt-2"></pre>
+                    </details>
                   </div>
                 </div>
               </div>

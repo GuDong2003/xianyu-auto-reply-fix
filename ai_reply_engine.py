@@ -451,16 +451,30 @@ class AIReplyEngine:
 
                 # 5. 构建商品信息
                 item_desc = format_ai_item_context(item_info)
+                logger.info(
+                    f"【{cookie_id}】构建AI商品上下文: title={str((item_info or {}).get('title') or '')[:30]}, "
+                    f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
+                    f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
+                    f"sku_count={len((item_info or {}).get('sku_rows') or [])}"
+                )
 
-                # 6. 构建对话历史字符串
+                # 6. 构建对话历史字符串（去除已保存的当前用户消息，避免与当前消息重复）
+                history_messages = list(context) if context else []
+                if (
+                    history_messages
+                    and history_messages[-1].get('role') == 'user'
+                    and history_messages[-1].get('content') == message
+                ):
+                    history_messages = history_messages[:-1]
+
                 context_str = ""
-                if context:
+                if history_messages:
                     context_str = "\n".join([
-                        f"{'客户' if msg['role'] == 'user' else '客服'}: {msg['content']}" 
-                        for msg in context[-10:]
+                        f"{'客户' if msg['role'] == 'user' else '客服'}: {msg['content']}"
+                        for msg in history_messages[-10:]
                     ])
 
-                # 7. 构建用户消息（包含所有上下文）
+                # 7. 构建用户消息（包含所有上下文；conversation_rounds 已计入当前用户消息）
                 user_prompt = f"""## 商品信息
 {item_desc}
 
@@ -468,7 +482,7 @@ class AIReplyEngine:
 {context_str if context_str else '(新对话，暂无历史)'}
 
 ## 对话状态
-- 当前对话轮数：第{conversation_rounds + 1}轮
+- 当前对话轮数：第{max(conversation_rounds, 1)}轮
 - 议价限制：最多{max_bargain_rounds}轮议价后需坚持底价
 - 最大可优惠：{max_discount_percent}%或{max_discount_amount}元
 

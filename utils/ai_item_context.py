@@ -16,14 +16,32 @@ def _mapping(value):
     return {}
 
 
+def _extract_item_do(data):
+    if not isinstance(data, dict):
+        return {}
+    item_do = _mapping(data.get('itemDO'))
+    if item_do:
+        return item_do
+    nested_data = _mapping(data.get('data'))
+    if nested_data:
+        return _mapping(nested_data.get('itemDO'))
+    return {}
+
+
 def readable_description(value, fallback=''):
     if isinstance(fallback, str) and fallback.strip():
         return fallback.strip()[:2000]
     data = _mapping(value)
-    for key in ('description', 'desc', 'item_description', 'itemDesc', 'content'):
+    for key in ('description', 'desc', 'item_description', 'itemDesc', 'content', 'detail'):
         text = data.get(key)
         if isinstance(text, str) and text.strip() and not text.lstrip().startswith(('{', '[')):
             return text.strip()[:2000]
+    item_do = _extract_item_do(data)
+    if item_do:
+        for key in ('desc', 'description', 'itemDesc', 'content'):
+            text = item_do.get(key)
+            if isinstance(text, str) and text.strip() and not text.lstrip().startswith(('{', '[')):
+                return text.strip()[:2000]
     if isinstance(value, str) and value.strip() and not value.lstrip().startswith(('{', '[')):
         return value.strip()[:2000]
     return '暂无商品描述'
@@ -71,6 +89,9 @@ def extract_sku_rows(value):
                     'price': _price(item.get('price')), 'quantity': _quantity(item.get('quantity')),
                 })
     platform_items = data.get('itemSkuList')
+    if not isinstance(platform_items, list):
+        item_do = _extract_item_do(data)
+        platform_items = item_do.get('itemSkuList') if item_do else None
     if not rows and isinstance(platform_items, list):
         for item in platform_items[:50]:
             if not isinstance(item, dict) or not isinstance(item.get('propertyList'), list):
@@ -84,6 +105,55 @@ def extract_sku_rows(value):
                 'quantity': _quantity(item.get('quantity')),
             })
     return rows
+
+
+def extract_item_fields_from_pc_detail(api_response):
+    """从 mtop.taobao.idle.pc.detail 响应或 itemDO 中提取标准化商品字段。"""
+    payload = _mapping(api_response)
+    if not payload:
+        return None
+    item_do = _extract_item_do(payload)
+    if not item_do and any(k in payload for k in ('title', 'desc', 'description', 'soldPrice', 'price', 'itemSkuList')):
+        item_do = payload
+    if not item_do:
+        return None
+
+    raw_desc = item_do.get('desc') if isinstance(item_do.get('desc'), str) else item_do.get('description')
+    item_description = raw_desc.strip()[:2000] if isinstance(raw_desc, str) else ''
+
+    raw_title = item_do.get('title')
+    item_title = raw_title.strip()[:200] if isinstance(raw_title, str) else ''
+    if not item_title and item_description:
+        first_line = item_description.splitlines()[0].strip()
+        item_title = first_line[:60]
+
+    if not item_title and not item_description:
+        return None
+
+    sold_price = item_do.get('soldPrice')
+    raw_price = sold_price if sold_price not in (None, '') else item_do.get('price')
+    item_price = str(raw_price).strip() if raw_price not in (None, '') else ''
+
+    raw_cat = item_do.get('categoryId')
+    item_category = str(raw_cat).strip() if raw_cat not in (None, '') else ''
+
+    raw_sku_list = item_do.get('itemSkuList')
+    sku_list = raw_sku_list if isinstance(raw_sku_list, list) and len(raw_sku_list) > 0 else []
+
+    if sku_list:
+        item_detail = json.dumps({'content': item_description, 'itemSkuList': sku_list}, ensure_ascii=False)
+    else:
+        item_detail = item_description
+
+    return {
+        'item_title': item_title,
+        'item_description': item_description,
+        'item_price': item_price,
+        'item_category': item_category,
+        'sku_list': sku_list,
+        'item_detail': item_detail,
+        'is_multi_spec': bool(sku_list),
+    }
 
 
 def build_ai_item_info(raw):

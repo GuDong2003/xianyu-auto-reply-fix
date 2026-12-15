@@ -6801,6 +6801,133 @@ Cookie数量: {cookie_count}
             logger.error(f"获取商品信息失败: {e}")
             return None
 
+    def get_latest_chat_item_id(self, cookie_id: str, chat_id: str) -> Optional[str]:
+        """按会话ID回查最近一次记录的有效商品ID（过滤auto_占位ID）。"""
+        normalized_chat_id = str(chat_id or '').strip().split('@')[0]
+        if not cookie_id or not normalized_chat_id:
+            return None
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT item_id FROM chat_messages
+                WHERE cookie_id = ? AND chat_id = ?
+                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
+                  AND item_id NOT LIKE 'auto_%' AND item_id != '未知商品'
+                ORDER BY id DESC LIMIT 1
+                ''', (cookie_id, normalized_chat_id))
+                row = cursor.fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+
+                cursor.execute('''
+                SELECT item_id FROM ai_conversations
+                WHERE cookie_id = ? AND chat_id = ?
+                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
+                  AND item_id NOT LIKE 'auto_%' AND item_id NOT IN ('未知商品', 'test_item')
+                ORDER BY id DESC LIMIT 1
+                ''', (cookie_id, normalized_chat_id))
+                row = cursor.fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+                return None
+        except Exception as e:
+            logger.debug(f"回查会话商品ID失败: cookie_id={cookie_id}, chat_id={normalized_chat_id}, error={e}")
+            return None
+
+    def upsert_item_context_from_api(self, cookie_id: str, item_id: str, fields: dict) -> bool:
+        """从商品详情API提取的字段安全写入或补全 item_info，不覆盖已有有效内容与 ai_prompt。"""
+        normalized_item_id = str(item_id or '').strip()
+        if not cookie_id or not normalized_item_id or normalized_item_id.startswith('auto_'):
+            return False
+        if not isinstance(fields, dict):
+            return False
+
+        new_title = str(fields.get('item_title') or '').strip()
+        new_desc = str(fields.get('item_description') or '').strip()
+        new_price = str(fields.get('item_price') or '').strip()
+        new_category = str(fields.get('item_category') or '').strip()
+        new_detail = str(fields.get('item_detail') or '').strip()
+        new_is_multi_spec = bool(fields.get('is_multi_spec'))
+
+        if not new_title and not new_desc:
+            return False
+
+        try:
+            from utils.ai_item_context import readable_description
+
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT item_title, item_description, item_category, item_price, item_detail, is_multi_spec
+                FROM item_info
+                WHERE cookie_id = ? AND item_id = ?
+                ''', (cookie_id, normalized_item_id))
+                existing = cursor.fetchone()
+
+                if not existing:
+                    cursor.execute('''
+                    INSERT INTO item_info (
+                        cookie_id, item_id, item_title, item_description,
+                        item_category, item_price, item_detail, is_multi_spec,
+                        created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ''', (
+                        cookie_id,
+                        normalized_item_id,
+                        new_title,
+                        new_desc,
+                        new_category,
+                        new_price,
+                        new_detail,
+                        1 if new_is_multi_spec else 0,
+                    ))
+                    self.conn.commit()
+                    logger.info(f"API补充新增商品信息: {normalized_item_id} - {new_title}")
+                    return True
+
+                old_title, old_desc, old_cat, old_price, old_detail, old_multi_spec = existing
+                update_parts = []
+                params = []
+
+                if new_title and not str(old_title or '').strip():
+                    update_parts.append("item_title = ?")
+                    params.append(new_title)
+                if new_desc and not str(old_desc or '').strip():
+                    update_parts.append("item_description = ?")
+                    params.append(new_desc)
+                if new_category and not str(old_cat or '').strip():
+                    update_parts.append("item_category = ?")
+                    params.append(new_category)
+                if new_price and not str(old_price or '').strip():
+                    update_parts.append("item_price = ?")
+                    params.append(new_price)
+
+                old_detail_str = str(old_detail or '').strip()
+                if new_detail and (not old_detail_str or readable_description(old_detail_str) == '暂无商品描述'):
+                    update_parts.append("item_detail = ?")
+                    params.append(new_detail)
+
+                if new_is_multi_spec and not bool(old_multi_spec):
+                    update_parts.append("is_multi_spec = 1")
+
+                if update_parts:
+                    update_parts.append("updated_at = CURRENT_TIMESTAMP")
+                    params.extend([cookie_id, normalized_item_id])
+                    sql = f"UPDATE item_info SET {', '.join(update_parts)} WHERE cookie_id = ? AND item_id = ?"
+                    self._execute_sql(cursor, sql, params)
+                    self.conn.commit()
+                    logger.info(f"API补全商品上下文: {normalized_item_id}")
+                return True
+        except Exception as e:
+            logger.error(f"API写入商品上下文失败: {e}")
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            return False
+
     def update_item_multi_spec_status(self, cookie_id: str, item_id: str, is_multi_spec: bool) -> bool:
         """更新商品的多规格状态"""
         try:

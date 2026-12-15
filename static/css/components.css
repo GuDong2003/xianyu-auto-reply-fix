@@ -580,6 +580,74 @@
   gap: 12px;
 }
 
+#aiReplyConfigModal .ai-test-input {
+  min-width: 0;
+}
+
+#aiReplyConfigModal .ai-test-input-wide {
+  grid-column: 1 / -1;
+}
+
+#aiReplyConfigModal .ai-test-custom-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px dashed var(--border-color);
+  background: var(--bg-secondary, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-test-context-preview {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary, var(--card-bg));
+  font-size: 0.84rem;
+  line-height: 1.5;
+}
+
+#aiReplyConfigModal .ai-test-context-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+
+#aiReplyConfigModal .ai-test-context-preview-body {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+#aiReplyConfigModal #testReplyContent {
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+#aiReplyConfigModal .ai-test-context-details summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-test-context-details pre {
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
 #aiReplyConfigModal .ai-test-actions {
   display: flex;
   align-items: center;
@@ -629,6 +697,7 @@
   #aiReplyConfigModal .ai-bargain-grid,
   #aiReplyConfigModal .ai-prompt-grid,
   #aiReplyConfigModal .ai-test-grid,
+  #aiReplyConfigModal .ai-test-custom-grid,
   #aiReplyConfigModal .ai-basic-overview,
   #aiReplyConfigModal .ai-config-grid {
     grid-template-columns: 1fr;

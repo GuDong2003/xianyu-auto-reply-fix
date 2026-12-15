@@ -34,6 +34,7 @@ from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine
+from utils.ai_item_context import build_ai_item_info, format_ai_item_context
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -11654,27 +11655,47 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if not ai_reply_engine.is_ai_enabled(cookie_id):
             raise HTTPException(status_code=400, detail='该账号未启用AI回复')
 
-        # 构造测试数据
-        test_message = test_data.get('message', '你好')
-        test_item_info = {
-            'title': test_data.get('item_title', '测试商品'),
-            'price': test_data.get('item_price', 100),
-            'desc': test_data.get('item_desc', '这是一个测试商品')
-        }
+        # 构造测试数据：优先使用指定真实商品上下文，否则使用自定义测试商品
+        test_message = str(test_data.get('message') or '你好').strip() or '你好'
+        selected_item_id = str(test_data.get('item_id') or '').strip()
+
+        if selected_item_id:
+            item_info_raw = db_manager.get_item_info(cookie_id, selected_item_id)
+            if not item_info_raw:
+                raise HTTPException(status_code=404, detail='所选商品不存在或不属于当前账号')
+            test_item_info = build_ai_item_info(item_info_raw)
+            effective_item_id = selected_item_id
+        else:
+            raw_price = test_data.get('item_price')
+            item_price = 100 if raw_price in (None, '') else raw_price
+            test_item_info = {
+                'title': str(test_data.get('item_title') or '测试商品')[:200],
+                'price': item_price,
+                'desc': str(test_data.get('item_desc') or '这是一个测试商品')[:2000],
+                'ai_prompt': str(test_data.get('ai_prompt') or '').strip()[:4000],
+            }
+            effective_item_id = "test_item"
+
+        item_context = format_ai_item_context(test_item_info)
 
         # 生成测试回复（跳过去抖等待）
         reply = ai_reply_engine.generate_reply(
             message=test_message,
             item_info=test_item_info,
-            chat_id=f"test_{int(time.time())}",
+            chat_id=f"test_{int(time.time() * 1000)}",
             cookie_id=cookie_id,
             user_id="test_user",
-            item_id="test_item",
+            item_id=effective_item_id,
             skip_wait=True
         )
 
         if reply:
-            return {"message": "测试成功", "reply": reply}
+            return {
+                "message": "测试成功",
+                "reply": reply,
+                "item_context": item_context,
+                "item_id": effective_item_id,
+            }
         else:
             raise HTTPException(status_code=400, detail="AI回复生成失败")
 

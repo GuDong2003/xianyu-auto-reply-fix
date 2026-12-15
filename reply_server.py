@@ -34,7 +34,7 @@ from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine
-from utils.ai_item_context import build_ai_item_info, format_ai_item_context
+from utils.ai_item_context import build_ai_item_info, format_ai_item_context, resolve_item_bargain_policy
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -11357,6 +11357,20 @@ def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_
             raise HTTPException(status_code=403, detail="无权限访问该Cookie")
 
         items = db_manager.get_items_by_cookie(cookie_id, listed_only=not include_unlisted)
+        reply_map = {}
+        try:
+            for row in db_manager.get_itemReplays_by_cookie(cookie_id):
+                rid = str(row.get('item_id') or '').strip()
+                content = str(row.get('reply_content') or '').strip()
+                if rid and content:
+                    reply_map[rid] = content
+        except Exception:
+            pass
+        for item in items:
+            rid = str(item.get('item_id') or '').strip()
+            preview = reply_map.get(rid, '')
+            item['has_item_reply'] = bool(preview)
+            item['item_reply_preview'] = preview[:300]
         return {"items": items}
     except HTTPException:
         raise
@@ -11461,6 +11475,8 @@ class AIReplySettings(BaseModel):
     max_discount_amount: int = 100
     max_bargain_rounds: int = 3
     custom_prompts: str = ""
+    bargain_config: Any = ""
+    use_auto_reply_as_prompt: bool = False
 
 
 class AIConfigPreset(BaseModel):
@@ -11536,6 +11552,12 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
 
         # 保存设置
         settings_dict = settings.dict()
+        raw_bargain = settings_dict.get('bargain_config', '')
+        if isinstance(raw_bargain, dict):
+            settings_dict['bargain_config'] = json.dumps(raw_bargain, ensure_ascii=False)
+        else:
+            settings_dict['bargain_config'] = str(raw_bargain or '')
+        settings_dict['use_auto_reply_as_prompt'] = bool(settings_dict.get('use_auto_reply_as_prompt', False))
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
 
         if success:
@@ -11641,19 +11663,42 @@ def delete_ai_config_preset(
 
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """测试AI回复功能"""
+    """测试AI回复功能（支持未保存草稿直测，不依赖线上AI开关或账号运行状态）"""
+    effective_settings = {}
     try:
         cookie_id = _ensure_cookie_access(cookie_id, current_user)
-        # 检查账号是否存在
-        if cookie_manager.manager is None:
-            raise HTTPException(status_code=500, detail='CookieManager 未就绪')
 
-        if cookie_id not in cookie_manager.manager.cookies:
-            raise HTTPException(status_code=404, detail='账号不存在')
+        # 合并已保存配置与前端草稿配置，支持未开启/未保存前直接联调测试
+        saved_settings = db_manager.get_ai_reply_settings(cookie_id) or {}
+        effective_settings = dict(saved_settings)
+        draft_settings = test_data.get('draft_settings')
+        if isinstance(draft_settings, dict):
+            for key in (
+                'model_name',
+                'api_key',
+                'base_url',
+                'api_type',
+                'max_discount_percent',
+                'max_discount_amount',
+                'max_bargain_rounds',
+                'custom_prompts',
+                'bargain_config',
+                'use_auto_reply_as_prompt',
+            ):
+                if key in draft_settings and draft_settings[key] is not None:
+                    effective_settings[key] = draft_settings[key]
 
-        # 检查是否启用AI回复
-        if not ai_reply_engine.is_ai_enabled(cookie_id):
-            raise HTTPException(status_code=400, detail='该账号未启用AI回复')
+        if isinstance(effective_settings.get('custom_prompts'), dict):
+            effective_settings['custom_prompts'] = json.dumps(effective_settings['custom_prompts'], ensure_ascii=False)
+        if isinstance(effective_settings.get('bargain_config'), dict):
+            effective_settings['bargain_config'] = json.dumps(effective_settings['bargain_config'], ensure_ascii=False)
+        effective_settings['use_auto_reply_as_prompt'] = bool(effective_settings.get('use_auto_reply_as_prompt', False))
+
+        resolved_api_type = ai_reply_engine._resolve_api_type(effective_settings)
+        if not str(effective_settings.get('model_name') or '').strip():
+            raise HTTPException(status_code=400, detail='请先选择或填写 AI 模型后再测试')
+        if resolved_api_type != 'ollama' and not str(effective_settings.get('api_key') or '').strip():
+            raise HTTPException(status_code=400, detail='请先填写 API 密钥后再测试')
 
         # 构造测试数据：优先使用指定真实商品上下文，否则使用自定义测试商品
         test_message = str(test_data.get('message') or '你好').strip() or '你好'
@@ -11663,7 +11708,11 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             item_info_raw = db_manager.get_item_info(cookie_id, selected_item_id)
             if not item_info_raw:
                 raise HTTPException(status_code=404, detail='所选商品不存在或不属于当前账号')
-            test_item_info = build_ai_item_info(item_info_raw)
+            auto_reply_context = (
+                db_manager.get_item_auto_reply_context(cookie_id, selected_item_id)
+                if effective_settings.get('use_auto_reply_as_prompt') else ''
+            )
+            test_item_info = build_ai_item_info(item_info_raw, auto_reply_context=auto_reply_context)
             effective_item_id = selected_item_id
         else:
             raw_price = test_data.get('item_price')
@@ -11673,12 +11722,18 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 'price': item_price,
                 'desc': str(test_data.get('item_desc') or '这是一个测试商品')[:2000],
                 'ai_prompt': str(test_data.get('ai_prompt') or '').strip()[:4000],
+                'auto_reply_context': str(test_data.get('auto_reply_context') or '').strip()[:2500],
             }
             effective_item_id = "test_item"
 
-        item_context = format_ai_item_context(test_item_info)
+        bargain_policy = resolve_item_bargain_policy(
+            effective_settings,
+            item_id=effective_item_id,
+            item_price=test_item_info.get('price'),
+        )
+        item_context = f"{format_ai_item_context(test_item_info)}\n议价策略: {bargain_policy['summary']}"
 
-        # 生成测试回复（跳过去抖等待）
+        # 无状态直测回复（不写对话记录、不要求已开启线上AI开关）
         reply = ai_reply_engine.generate_reply(
             message=test_message,
             item_info=test_item_info,
@@ -11686,7 +11741,9 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             cookie_id=cookie_id,
             user_id="test_user",
             item_id=effective_item_id,
-            skip_wait=True
+            skip_wait=True,
+            settings_override=effective_settings,
+            is_test=True,
         )
 
         if reply:
@@ -11695,15 +11752,20 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 "reply": reply,
                 "item_context": item_context,
                 "item_id": effective_item_id,
+                "bargain_policy": bargain_policy,
             }
         else:
-            raise HTTPException(status_code=400, detail="AI回复生成失败")
+            raise HTTPException(status_code=400, detail="AI回复生成失败，请检查模型、API地址与密钥配置")
 
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"测试AI回复异常: {e}")
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+        err_msg = str(e)
+        secret_key = str(effective_settings.get('api_key') or '').strip()
+        if secret_key:
+            err_msg = err_msg.replace(secret_key, '***')
+        logger.error(f"测试AI回复异常: {err_msg}")
+        raise HTTPException(status_code=400, detail=f"AI回复测试失败: {err_msg[:300]}")
 
 
 # ==================== 日志管理API ====================

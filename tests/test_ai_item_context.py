@@ -6,7 +6,9 @@ from utils.ai_item_context import (
     extract_item_fields_from_pc_detail,
     extract_sku_rows,
     format_ai_item_context,
+    format_item_auto_reply_context,
     readable_description,
+    resolve_item_bargain_policy,
 )
 
 
@@ -107,6 +109,70 @@ class AIItemContextTests(unittest.TestCase):
 
         self.assertIsNone(extract_item_fields_from_pc_detail({'data': {'itemDO': {}}}))
         self.assertIsNone(extract_item_fields_from_pc_detail(None))
+
+    def test_resolve_item_bargain_policy_modes_and_custom_ranges(self):
+        base_settings = {
+            'max_discount_percent': 10,
+            'max_discount_amount': 50,
+            'max_bargain_rounds': 3,
+            'bargain_config': json.dumps({
+                'mode': 'selected_only',
+                'items': {
+                    'item-a': {
+                        'allow_bargain': True,
+                        'min_price': 180,
+                        'max_discount_percent': 15,
+                        'max_discount_amount': 30,
+                        'max_bargain_rounds': 2,
+                    },
+                    'item-b': {'allow_bargain': False},
+                },
+            }),
+        }
+        pol_a = resolve_item_bargain_policy(base_settings, 'item-a', item_price='200')
+        self.assertTrue(pol_a['allow_bargain'])
+        self.assertEqual(pol_a['min_price'], 180.0)
+        self.assertEqual(pol_a['max_discount_percent'], 15)
+        self.assertEqual(pol_a['max_discount_amount'], 30.0)
+        self.assertEqual(pol_a['max_bargain_rounds'], 2)
+        self.assertIn('180 ~ 200', pol_a['summary'])
+
+        pol_b = resolve_item_bargain_policy(base_settings, 'item-b', item_price='200')
+        self.assertFalse(pol_b['allow_bargain'])
+        self.assertIn('不支持议价', pol_b['summary'])
+
+        pol_c = resolve_item_bargain_policy(base_settings, 'item-c', item_price='200')
+        self.assertFalse(pol_c['allow_bargain'])
+
+        all_except_settings = {
+            **base_settings,
+            'bargain_config': json.dumps({
+                'mode': 'all_except_disabled',
+                'items': {'item-b': {'allow_bargain': False}},
+            }),
+        }
+        self.assertTrue(resolve_item_bargain_policy(all_except_settings, 'item-c')['allow_bargain'])
+        self.assertFalse(resolve_item_bargain_policy(all_except_settings, 'item-b')['allow_bargain'])
+
+        none_settings = {**base_settings, 'bargain_config': json.dumps({'mode': 'none', 'items': {'item-a': {'allow_bargain': True}}})}
+        self.assertFalse(resolve_item_bargain_policy(none_settings, 'item-a')['allow_bargain'])
+
+    def test_format_item_auto_reply_context_and_prompt_injection(self):
+        ctx = format_item_auto_reply_context(
+            '拍下后自动发卡密，请查收',
+            [
+                {'keyword': '怎么发货', 'reply': '24小时自动发货', 'type': 'text'},
+                {'keyword': '实拍图', 'reply': 'https://example.invalid/a.png', 'type': 'image'},
+            ],
+        )
+        self.assertIn('指定商品自动回复内容', ctx)
+        self.assertIn('拍下后自动发卡密', ctx)
+        self.assertIn('怎么发货', ctx)
+        self.assertNotIn('实拍图', ctx)
+        info = build_ai_item_info({'item_title': '测试卡密', 'item_detail': '秒发'}, auto_reply_context=ctx)
+        prompt = format_ai_item_context(info)
+        self.assertIn('商品自动回复参考内容', prompt)
+        self.assertIn('24小时自动发货', prompt)
 
 
 if __name__ == '__main__':

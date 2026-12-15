@@ -436,6 +436,8 @@ class DBManager:
                 max_discount_amount INTEGER DEFAULT 100,
                 max_bargain_rounds INTEGER DEFAULT 3,
                 custom_prompts TEXT,
+                bargain_config TEXT DEFAULT '',
+                use_auto_reply_as_prompt BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -1128,13 +1130,21 @@ Cookie数量: {cookie_count}
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
 
-            # 检查ai_reply_settings表是否存在api_type列
+            # 检查ai_reply_settings表是否存在新增列
             cursor.execute("PRAGMA table_info(ai_reply_settings)")
             ai_columns = [column[1] for column in cursor.fetchall()]
             if 'api_type' not in ai_columns:
                 logger.info("添加ai_reply_settings表的api_type列...")
                 cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN api_type TEXT DEFAULT ''")
                 logger.info("数据库迁移完成：添加api_type列")
+            if 'bargain_config' not in ai_columns:
+                logger.info("添加ai_reply_settings表的bargain_config列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN bargain_config TEXT DEFAULT ''")
+                logger.info("数据库迁移完成：添加bargain_config列")
+            if 'use_auto_reply_as_prompt' not in ai_columns:
+                logger.info("添加ai_reply_settings表的use_auto_reply_as_prompt列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN use_auto_reply_as_prompt BOOLEAN DEFAULT FALSE")
+                logger.info("数据库迁移完成：添加use_auto_reply_as_prompt列")
 
             # 检查ai_config_presets表是否存在api_type列
             cursor.execute("PRAGMA table_info(ai_config_presets)")
@@ -3315,13 +3325,20 @@ Cookie数量: {cookie_count}
         """保存AI回复设置"""
         with self.lock:
             try:
+                raw_bargain = settings.get('bargain_config', '')
+                if isinstance(raw_bargain, dict):
+                    bargain_config_str = json.dumps(raw_bargain, ensure_ascii=False)
+                else:
+                    bargain_config_str = str(raw_bargain or '')
+                use_auto_reply_as_prompt = bool(settings.get('use_auto_reply_as_prompt', False))
+
                 cursor = self.conn.cursor()
                 cursor.execute('''
                 INSERT OR REPLACE INTO ai_reply_settings
                 (cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                  max_discount_percent, max_discount_amount, max_bargain_rounds,
-                 custom_prompts, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 custom_prompts, bargain_config, use_auto_reply_as_prompt, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (
                     cookie_id,
                     settings.get('ai_enabled', False),
@@ -3332,7 +3349,9 @@ Cookie数量: {cookie_count}
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
                     settings.get('max_bargain_rounds', 3),
-                    settings.get('custom_prompts', '')
+                    settings.get('custom_prompts', ''),
+                    bargain_config_str,
+                    use_auto_reply_as_prompt,
                 ))
                 self.conn.commit()
                 logger.debug(f"AI回复设置保存成功: {cookie_id}")
@@ -3350,7 +3369,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, bargain_config, use_auto_reply_as_prompt
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -3365,7 +3384,9 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': result[5],
                         'max_discount_amount': result[6],
                         'max_bargain_rounds': result[7],
-                        'custom_prompts': result[8]
+                        'custom_prompts': result[8],
+                        'bargain_config': result[9] or '',
+                        'use_auto_reply_as_prompt': bool(result[10]),
                     }
                 else:
                     # 返回默认设置
@@ -3378,7 +3399,9 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
-                        'custom_prompts': ''
+                        'custom_prompts': '',
+                        'bargain_config': '',
+                        'use_auto_reply_as_prompt': False,
                     }
             except Exception as e:
                 logger.error(f"获取AI回复设置失败: {e}")
@@ -3391,7 +3414,9 @@ Cookie数量: {cookie_count}
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
-                    'custom_prompts': ''
+                    'custom_prompts': '',
+                    'bargain_config': '',
+                    'use_auto_reply_as_prompt': False,
                 }
 
     def get_all_ai_reply_settings(self) -> Dict[str, dict]:
@@ -3402,7 +3427,7 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, bargain_config, use_auto_reply_as_prompt
                 FROM ai_reply_settings
                 ''')
 
@@ -3418,7 +3443,9 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': row[6],
                         'max_discount_amount': row[7],
                         'max_bargain_rounds': row[8],
-                        'custom_prompts': row[9]
+                        'custom_prompts': row[9],
+                        'bargain_config': row[10] or '',
+                        'use_auto_reply_as_prompt': bool(row[11]),
                     }
 
                 return result
@@ -9229,6 +9256,27 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"获取指定商品回复失败: {e}")
             return None
+
+    def get_item_auto_reply_context(self, cookie_id: str, item_id: str) -> str:
+        """获取指定商品的自动回复内容与商品专用关键词，整理为 AI 提示词参考文本。"""
+        normalized_item_id = str(item_id or '').strip()
+        if (
+            not cookie_id
+            or not normalized_item_id
+            or normalized_item_id.startswith('auto_')
+            or normalized_item_id in ('未知商品', 'test_item')
+        ):
+            return ''
+        try:
+            from utils.ai_item_context import format_item_auto_reply_context
+
+            item_reply = self.get_item_reply(cookie_id, normalized_item_id)
+            reply_content = item_reply.get('reply_content', '') if item_reply else ''
+            item_keywords = self.get_keywords_by_item_id(cookie_id, normalized_item_id)
+            return format_item_auto_reply_context(reply_content, item_keywords)
+        except Exception as e:
+            logger.debug(f"获取商品自动回复上下文失败: cookie_id={cookie_id}, item_id={normalized_item_id}, error={e}")
+            return ''
 
     def update_item_reply(self, cookie_id: str, item_id: str, reply_content: str) -> bool:
         """

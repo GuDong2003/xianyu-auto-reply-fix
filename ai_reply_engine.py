@@ -15,7 +15,7 @@ import threading
 from typing import List, Dict, Optional
 from loguru import logger
 from db_manager import db_manager
-from utils.ai_item_context import format_ai_item_context
+from utils.ai_item_context import format_ai_item_context, resolve_item_bargain_policy
 from utils.ai_pause import AIPauseStore
 
 
@@ -71,7 +71,7 @@ class AIReplyEngine:
         model_name = settings.get('model_name', '').lower()
         return 'gemini' in model_name
     
-    def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict) -> str:
+    def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict, bargain_policy: Optional[dict] = None) -> str:
         """
         构建统一的系统提示词
         将意图判断和回复生成整合到一个提示词中
@@ -80,26 +80,36 @@ class AIReplyEngine:
         price_guide = custom_prompts.get('price', self.default_prompts['price'])
         tech_guide = custom_prompts.get('tech', self.default_prompts['tech'])
         default_guide = custom_prompts.get('default', self.default_prompts['default'])
-        
-        # 获取议价设置
-        max_bargain_rounds = settings.get('max_bargain_rounds', 3)
-        max_discount_percent = settings.get('max_discount_percent', 10)
-        max_discount_amount = settings.get('max_discount_amount', 100)
-        
+
+        if bargain_policy is None:
+            bargain_policy = resolve_item_bargain_policy(settings)
+
+        if bargain_policy.get('allow_bargain', True):
+            min_price = bargain_policy.get('min_price')
+            min_price_rule = (
+                f"\n- 底价红线：当前商品最低底价为 {min_price:g} 元，严禁报出低于底价的价格"
+                if min_price is not None else ""
+            )
+            bargain_section = f"""### 当用户明确要求降价/优惠/砍价时
+{price_guide}
+- 议价边界：{bargain_policy.get('summary', '')}{min_price_rule}"""
+        else:
+            bargain_section = """### 当用户明确要求降价/优惠/砍价时
+- **当前商品不支持议价（一口价）**：买家要求降价、优惠、抹零或打折时，必须礼貌婉拒并坚持当前标价。
+- 严禁给出任何优惠、折扣、返现或降价承诺。"""
+
         unified_prompt = f"""你是一位专业的电商客服AI助手。请根据用户消息和上下文，直接生成合适的回复。
 
 ## 核心原则
 1. **准确理解意图**：只根据用户实际说的内容判断，不要过度解读
-2. **不要主动提及敏感话题**：用户没提到的（如退款、砍价）不要主动提
-3. **基于商品信息回答**：只回答商品信息中有的内容
+2. **严格围绕当前商品回复**：必须以本次「商品信息」中买家实际询问的商品标题、价格、描述、规格及专属说明为准，不编造、不串台其他商品信息
+3. **不要主动提及敏感话题**：用户没提到的（如退款、砍价）不要主动提
 4. **避免重复**：结合对话历史，不要重复之前说过的话
-5. **语言简洁友好**：回复要自然、简短，尽量别超过20个字
+5. **语言自然简洁**：语气友好、重点清晰，准确传达当前商品关键信息（一般控制在1-3句话内）
 
 ## 场景处理指南
 
-### 当用户明确要求降价/优惠/砍价时
-{price_guide}
-- 议价限制：最多{max_bargain_rounds}轮，最大优惠{max_discount_percent}%或{max_discount_amount}元
+{bargain_section}
 
 ### 当用户询问产品技术/功能/使用问题时
 {tech_guide}
@@ -113,7 +123,7 @@ class AIReplyEngine:
 - 如果用户的问题超过你的回答范围，比如发图片，可以说"等等，这个问题我需要看看"，不要自己回答
 
 请直接输出回复内容，不要输出分析过程。"""
-        
+
         return unified_prompt
 
     def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
@@ -392,13 +402,141 @@ class AIReplyEngine:
                 self._chat_locks[chat_id] = threading.Lock()
             return self._chat_locks[chat_id]
     
+    @staticmethod
+    def _is_valid_scope_item_id(item_id: Optional[str]) -> bool:
+        normalized = str(item_id or '').strip()
+        return bool(
+            normalized
+            and not normalized.startswith('auto_')
+            and normalized not in ('未知商品', 'test_item')
+        )
+
+    @staticmethod
+    def _parse_custom_prompts(raw_prompts) -> dict:
+        if isinstance(raw_prompts, dict):
+            return raw_prompts
+        if isinstance(raw_prompts, str) and raw_prompts.strip():
+            try:
+                parsed = json.loads(raw_prompts)
+                return parsed if isinstance(parsed, dict) else {}
+            except (TypeError, ValueError):
+                return {}
+        return {}
+
+    def _invoke_llm_api(self, settings: dict, messages: list, max_tokens: int = 300, temperature: float = 0.7) -> str:
+        api_type = self._resolve_api_type(settings)
+        logger.info(f"使用 {api_type} API生成回复")
+
+        if api_type == 'dashscope':
+            if self._is_dashscope_app_api(settings):
+                return self._call_dashscope_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+            logger.info("DashScope检测为兼容模式（非/apps/），改走OpenAI兼容Chat API")
+            return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'gemini':
+            return self._call_gemini_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'openai_responses':
+            return self._call_openai_responses_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'anthropic':
+            return self._call_anthropic_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'azure_openai':
+            return self._call_azure_openai_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+
+    def _build_messages(
+        self,
+        message: str,
+        item_info: dict,
+        settings: dict,
+        item_id: str,
+        context: list,
+        conversation_rounds: int,
+        cookie_id: str,
+    ) -> list:
+        custom_prompts = self._parse_custom_prompts(settings.get('custom_prompts'))
+        bargain_policy = resolve_item_bargain_policy(
+            settings,
+            item_id=item_id,
+            item_price=(item_info or {}).get('price'),
+        )
+        system_prompt = self._build_unified_system_prompt(
+            custom_prompts,
+            settings,
+            bargain_policy=bargain_policy,
+        )
+
+        item_desc = format_ai_item_context(item_info or {})
+        logger.info(
+            f"【{cookie_id}】构建AI商品上下文: item_id={item_id}, "
+            f"title={str((item_info or {}).get('title') or '')[:30]}, "
+            f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
+            f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
+            f"has_auto_reply={bool((item_info or {}).get('auto_reply_context'))}, "
+            f"allow_bargain={bargain_policy.get('allow_bargain')}, "
+            f"sku_count={len((item_info or {}).get('sku_rows') or [])}"
+        )
+
+        history_messages = list(context) if context else []
+        if (
+            history_messages
+            and history_messages[-1].get('role') == 'user'
+            and history_messages[-1].get('content') == message
+        ):
+            history_messages = history_messages[:-1]
+
+        context_str = ""
+        if history_messages:
+            context_str = "\n".join([
+                f"{'客户' if msg['role'] == 'user' else '客服'}: {msg['content']}"
+                for msg in history_messages[-10:]
+            ])
+
+        user_prompt = f"""## 当前买家咨询的商品信息
+{item_desc}
+
+## 对话历史
+{context_str if context_str else '(新对话，暂无历史)'}
+
+## 对话状态
+- 当前对话轮数：第{max(conversation_rounds, 1)}轮
+- 商品议价策略：{bargain_policy['summary']}
+
+## 当前用户消息
+{message}
+
+请严格围绕上述当前商品信息直接回复用户："""
+
+        return [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_prompt}
+        ]
+
     def generate_reply(self, message: str, item_info: dict, chat_id: str,
                       cookie_id: str, user_id: str, item_id: str,
-                      skip_wait: bool = False) -> Optional[str]:
+                      skip_wait: bool = False,
+                      settings_override: Optional[dict] = None,
+                      is_test: bool = False) -> Optional[str]:
         """
         生成AI回复 - 统一意图识别与回复生成
         AI会自动判断用户意图并生成合适的回复，避免关键词误判
         """
+        if is_test:
+            base_settings = db_manager.get_ai_reply_settings(cookie_id)
+            settings = dict(base_settings or {})
+            if isinstance(settings_override, dict):
+                for key, val in settings_override.items():
+                    if val is not None:
+                        settings[key] = val
+            messages = self._build_messages(
+                message=message,
+                item_info=item_info,
+                settings=settings,
+                item_id=item_id,
+                context=[],
+                conversation_rounds=1,
+                cookie_id=cookie_id,
+            )
+            return self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
+
         if not self.is_ai_enabled(cookie_id):
             return None
         if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
@@ -435,98 +573,32 @@ class AIReplyEngine:
                 
                 # 1. 获取AI设置
                 settings = db_manager.get_ai_reply_settings(cookie_id)
-                custom_prompts = json.loads(settings['custom_prompts']) if settings['custom_prompts'] else {}
+                if isinstance(settings_override, dict):
+                    settings = dict(settings or {})
+                    for key, val in settings_override.items():
+                        if val is not None:
+                            settings[key] = val
 
-                # 2. 获取对话历史
-                context = self.get_conversation_context(chat_id, cookie_id)
+                # 2. 按当前商品获取对话历史与轮数，避免同一买家跨商品串台
+                context = self.get_conversation_context(chat_id, cookie_id, item_id=item_id)
+                conversation_rounds = self.get_conversation_rounds(chat_id, cookie_id, item_id=item_id)
 
-                # 3. 获取对话轮数和议价设置（供AI参考）
-                conversation_rounds = self.get_conversation_rounds(chat_id, cookie_id)
-                max_bargain_rounds = settings.get('max_bargain_rounds', 3)
-                max_discount_percent = settings.get('max_discount_percent', 10)
-                max_discount_amount = settings.get('max_discount_amount', 100)
-
-                # 4. 构建统一的系统提示词（整合意图判断和回复生成）
-                system_prompt = self._build_unified_system_prompt(custom_prompts, settings)
-
-                # 5. 构建商品信息
-                item_desc = format_ai_item_context(item_info)
-                logger.info(
-                    f"【{cookie_id}】构建AI商品上下文: title={str((item_info or {}).get('title') or '')[:30]}, "
-                    f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
-                    f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
-                    f"sku_count={len((item_info or {}).get('sku_rows') or [])}"
+                # 3. 构建消息列表并调用模型
+                messages = self._build_messages(
+                    message=message,
+                    item_info=item_info,
+                    settings=settings,
+                    item_id=item_id,
+                    context=context,
+                    conversation_rounds=conversation_rounds,
+                    cookie_id=cookie_id,
                 )
-
-                # 6. 构建对话历史字符串（去除已保存的当前用户消息，避免与当前消息重复）
-                history_messages = list(context) if context else []
-                if (
-                    history_messages
-                    and history_messages[-1].get('role') == 'user'
-                    and history_messages[-1].get('content') == message
-                ):
-                    history_messages = history_messages[:-1]
-
-                context_str = ""
-                if history_messages:
-                    context_str = "\n".join([
-                        f"{'客户' if msg['role'] == 'user' else '客服'}: {msg['content']}"
-                        for msg in history_messages[-10:]
-                    ])
-
-                # 7. 构建用户消息（包含所有上下文；conversation_rounds 已计入当前用户消息）
-                user_prompt = f"""## 商品信息
-{item_desc}
-
-## 对话历史
-{context_str if context_str else '(新对话，暂无历史)'}
-
-## 对话状态
-- 当前对话轮数：第{max(conversation_rounds, 1)}轮
-- 议价限制：最多{max_bargain_rounds}轮议价后需坚持底价
-- 最大可优惠：{max_discount_percent}%或{max_discount_amount}元
-
-## 当前用户消息
-{message}
-
-请根据以上信息，直接回复用户："""
-
-                # 8. 构建消息列表
-                messages = [
-                    {"role": "system", "content": system_prompt},
-                    {"role": "user", "content": user_prompt}
-                ]
-
-                # 9. 根据API类型调用对应的AI接口
-                reply = None
-                api_type = self._resolve_api_type(settings)
-                logger.info(f"使用 {api_type} API生成回复")
-
-                if api_type == 'dashscope':
-                    # DashScope有两种模式：
-                    # 1) /apps/{app_id} 应用模式 -> 走百炼应用API
-                    # 2) compatible-mode/v1 兼容模式 -> 走OpenAI Chat Completions
-                    if self._is_dashscope_app_api(settings):
-                        reply = self._call_dashscope_api(settings, messages, max_tokens=150, temperature=0.7)
-                    else:
-                        logger.info("DashScope检测为兼容模式（非/apps/），改走OpenAI兼容Chat API")
-                        reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=0.7)
-                elif api_type == 'gemini':
-                    reply = self._call_gemini_api(settings, messages, max_tokens=150, temperature=0.7)
-                elif api_type == 'openai_responses':
-                    reply = self._call_openai_responses_api(settings, messages, max_tokens=150, temperature=0.7)
-                elif api_type == 'anthropic':
-                    reply = self._call_anthropic_api(settings, messages, max_tokens=150, temperature=0.7)
-                elif api_type == 'azure_openai':
-                    reply = self._call_azure_openai_api(settings, messages, max_tokens=150, temperature=0.7)
-                else:
-                    # openai / ollama / 空值 均走 chat/completions
-                    reply = self._call_openai_chat_api(settings, messages, max_tokens=150, temperature=0.7)
+                reply = self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
 
                 if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
                     return None
 
-                # 10. 保存AI回复到对话记录
+                # 保存AI回复到对话记录
                 self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=None)
                 
                 logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")
@@ -554,16 +626,23 @@ class AIReplyEngine:
             logger.error(f"异步生成回复失败: {e}")
             return None
     
-    def get_conversation_context(self, chat_id: str, cookie_id: str, limit: int = 20) -> List[Dict]:
-        """获取对话上下文"""
+    def get_conversation_context(self, chat_id: str, cookie_id: str, limit: int = 20, item_id: str = None) -> List[Dict]:
+        """获取对话上下文（提供有效 item_id 时按商品隔离）"""
         try:
             with db_manager.lock:
                 cursor = db_manager.conn.cursor()
-                cursor.execute('''
-                SELECT role, content FROM ai_conversations 
-                WHERE chat_id = ? AND cookie_id = ? 
-                ORDER BY created_at DESC LIMIT ?
-                ''', (chat_id, cookie_id, limit))
+                if self._is_valid_scope_item_id(item_id):
+                    cursor.execute('''
+                    SELECT role, content FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? AND item_id = ?
+                    ORDER BY created_at DESC LIMIT ?
+                    ''', (chat_id, cookie_id, str(item_id).strip(), limit))
+                else:
+                    cursor.execute('''
+                    SELECT role, content FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? 
+                    ORDER BY created_at DESC LIMIT ?
+                    ''', (chat_id, cookie_id, limit))
                 
                 results = cursor.fetchall()
                 context = [{"role": row[0], "content": row[1]} for row in reversed(results)]
@@ -595,15 +674,21 @@ class AIReplyEngine:
         except Exception as e:
             logger.error(f"保存对话记录失败: {e}")
             return None
-    def get_conversation_rounds(self, chat_id: str, cookie_id: str) -> int:
-        """获取对话轮数（用户消息数量）"""
+    def get_conversation_rounds(self, chat_id: str, cookie_id: str, item_id: str = None) -> int:
+        """获取对话轮数（提供有效 item_id 时按商品隔离）"""
         try:
             with db_manager.lock:
                 cursor = db_manager.conn.cursor()
-                cursor.execute('''
-                SELECT COUNT(*) FROM ai_conversations 
-                WHERE chat_id = ? AND cookie_id = ? AND role = 'user'
-                ''', (chat_id, cookie_id))
+                if self._is_valid_scope_item_id(item_id):
+                    cursor.execute('''
+                    SELECT COUNT(*) FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? AND item_id = ? AND role = 'user'
+                    ''', (chat_id, cookie_id, str(item_id).strip()))
+                else:
+                    cursor.execute('''
+                    SELECT COUNT(*) FROM ai_conversations 
+                    WHERE chat_id = ? AND cookie_id = ? AND role = 'user'
+                    ''', (chat_id, cookie_id))
                 
                 result = cursor.fetchone()
                 return result[0] if result else 0

@@ -303,29 +303,49 @@ class SendMessageSecurityTests(unittest.TestCase):
             }, ensure_ascii=False),))
         self.db.conn.execute('''INSERT OR REPLACE INTO item_info
             (cookie_id, item_id, item_title) VALUES ('other-account', 'foreign-item-1', '他人商品')''')
+        self.db.conn.execute('''INSERT OR REPLACE INTO item_replay
+            (item_id, cookie_id, reply_content) VALUES ('real-item-1', 'owned-account', '正品带包装，下单当天发顺丰')''')
+        self.db.conn.execute('''INSERT INTO keywords
+            (cookie_id, keyword, reply, item_id, type) VALUES ('owned-account', '包邮', '默认顺丰包邮', 'real-item-1', 'text')''')
         self.db.conn.commit()
 
-        fake_manager = SimpleNamespace(cookies={'owned-account': 'synthetic-cookie'})
-        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager), \
-             mock.patch.object(self.server.ai_reply_engine, 'is_ai_enabled', return_value=True), \
+        # 即使账号未启用 AI、cookie_manager.manager 未启动，也应支持带草稿配置直接测试
+        draft = {
+            'model_name': 'gpt-4o-mini',
+            'api_key': 'sk-draft-test',
+            'base_url': 'https://api.openai.com/v1',
+            'api_type': 'openai',
+            'use_auto_reply_as_prompt': True,
+            'bargain_config': {
+                'mode': 'all_except_disabled',
+                'items': {'real-item-1': {'allow_bargain': False}},
+            },
+        }
+        with mock.patch.object(self.server.cookie_manager, 'manager', None), \
              mock.patch.object(self.server.ai_reply_engine, 'generate_reply', return_value='支持顺丰包邮，不议价哦') as generate:
-            # 1. 真实商品模式
+            # 1. 真实商品模式（带上自动回复作为提示词 + 商品级禁议价）
             response = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
                 'message': '能便宜点吗？成色怎么样',
                 'item_id': 'real-item-1',
+                'draft_settings': draft,
             })
             self.assertEqual(response.status_code, 200)
             body = response.json()
             self.assertEqual(body['reply'], '支持顺丰包邮，不议价哦')
             self.assertEqual(body['item_id'], 'real-item-1')
+            self.assertFalse(body['bargain_policy']['allow_bargain'])
             self.assertIn('苹果耳机', body['item_context'])
             self.assertIn('国行正品99新，带原装盒', body['item_context'])
             self.assertIn('不议价，顺丰包邮', body['item_context'])
+            self.assertIn('正品带包装，下单当天发顺丰', body['item_context'])
+            self.assertIn('不支持议价', body['item_context'])
             kwargs = generate.call_args.kwargs
+            self.assertTrue(kwargs['is_test'])
             self.assertEqual(kwargs['item_id'], 'real-item-1')
             self.assertEqual(kwargs['item_info']['title'], '苹果耳机')
             self.assertEqual(kwargs['item_info']['desc'], '国行正品99新，带原装盒')
             self.assertEqual(kwargs['item_info']['ai_prompt'], '不议价，顺丰包邮')
+            self.assertIn('正品带包装，下单当天发顺丰', kwargs['item_info']['auto_reply_context'])
             self.assertEqual(len(kwargs['item_info']['sku_rows']), 1)
 
             # 2. 不存在或跨账号商品必须返回 404 且不调用 AI
@@ -334,6 +354,7 @@ class SendMessageSecurityTests(unittest.TestCase):
                 bad_res = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
                     'message': '你好',
                     'item_id': invalid_id,
+                    'draft_settings': draft,
                 })
                 self.assertEqual(bad_res.status_code, 404)
             generate.assert_not_called()
@@ -345,6 +366,7 @@ class SendMessageSecurityTests(unittest.TestCase):
                 'item_price': 0,
                 'item_desc': '仅面交',
                 'ai_prompt': '不接急单',
+                'draft_settings': draft,
             })
             self.assertEqual(custom_res.status_code, 200)
             custom_kwargs = generate.call_args.kwargs
@@ -353,6 +375,34 @@ class SendMessageSecurityTests(unittest.TestCase):
             self.assertEqual(custom_kwargs['item_info']['price'], 0)
             self.assertEqual(custom_kwargs['item_info']['desc'], '仅面交')
             self.assertEqual(custom_kwargs['item_info']['ai_prompt'], '不接急单')
+
+    def test_ai_reply_settings_persist_bargain_config_and_auto_reply_flag(self):
+        import json
+        bargain_cfg = {
+            'mode': 'selected_only',
+            'items': {'item-1': {'allow_bargain': True, 'min_price': 80}},
+        }
+        payload = {
+            'ai_enabled': False,
+            'model_name': 'gpt-4o-mini',
+            'api_key': 'sk-saved-test',
+            'base_url': 'https://api.openai.com/v1',
+            'api_type': 'openai',
+            'max_discount_percent': 12,
+            'max_discount_amount': 30,
+            'max_bargain_rounds': 2,
+            'custom_prompts': '',
+            'bargain_config': json.dumps(bargain_cfg, ensure_ascii=False),
+            'use_auto_reply_as_prompt': True,
+        }
+        with mock.patch.object(self.server.cookie_manager, 'manager', SimpleNamespace(cookies={'owned-account': 'c'})):
+            put_res = self.client.put('/ai-reply-settings/owned-account', headers=self.headers(), json=payload)
+            self.assertEqual(put_res.status_code, 200)
+        get_res = self.client.get('/ai-reply-settings/owned-account', headers=self.headers())
+        self.assertEqual(get_res.status_code, 200)
+        data = get_res.json()
+        self.assertTrue(data['use_auto_reply_as_prompt'])
+        self.assertEqual(json.loads(data['bargain_config']), bargain_cfg)
 
     def test_channel_templates_validate_and_remain_user_scoped(self):
         import json

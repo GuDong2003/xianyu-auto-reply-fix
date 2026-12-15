@@ -7051,6 +7051,235 @@ async function clearDefaultReplyRecords(accountId) {
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
 let aiTestItemsMap = new Map();
+let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+
+function parseBargainConfigState(raw) {
+    const fallback = { mode: 'all_except_disabled', items: {} };
+    if (!raw) return fallback;
+    let parsed = raw;
+    if (typeof raw === 'string') {
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    }
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const mode = ['selected_only', 'all_except_disabled', 'none'].includes(parsed.mode)
+        ? parsed.mode
+        : 'all_except_disabled';
+    const items = parsed.items && typeof parsed.items === 'object' ? { ...parsed.items } : {};
+    return { mode, items };
+}
+
+function isItemBargainAllowed(itemId, state = aiBargainConfigState) {
+    const mode = (state && state.mode) || 'all_except_disabled';
+    if (mode === 'none') return false;
+    const cfg = (state && state.items && state.items[itemId]) || {};
+    if (mode === 'selected_only') {
+        return cfg.allow_bargain === true;
+    }
+    return cfg.allow_bargain === undefined ? true : Boolean(cfg.allow_bargain);
+}
+
+function buildEffectiveBargainPolicySummary(itemId, itemPrice) {
+    const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+    if (!allowed) {
+        return '不支持议价（一口价）';
+    }
+    const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+    const defaultPct = parseInt(document.getElementById('maxDiscountPercent')?.value, 10);
+    const defaultAmt = parseFloat(document.getElementById('maxDiscountAmount')?.value);
+    const defaultRounds = parseInt(document.getElementById('maxBargainRounds')?.value, 10);
+    const pct = Number.isFinite(cfg.max_discount_percent) ? cfg.max_discount_percent : (Number.isFinite(defaultPct) ? defaultPct : 10);
+    const amt = Number.isFinite(cfg.max_discount_amount) ? cfg.max_discount_amount : (Number.isFinite(defaultAmt) ? defaultAmt : 100);
+    const rounds = Number.isFinite(cfg.max_bargain_rounds) ? cfg.max_bargain_rounds : (Number.isFinite(defaultRounds) ? defaultRounds : 3);
+    const parts = [];
+    if (Number.isFinite(cfg.min_price)) {
+        const numericPrice = itemPrice !== undefined && itemPrice !== null ? parseFloat(String(itemPrice).replace(/[^\d.]/g, '')) : NaN;
+        if (Number.isFinite(numericPrice) && numericPrice >= cfg.min_price) {
+            parts.push(`议价区间 ${cfg.min_price} ~ ${numericPrice} 元`);
+        } else {
+            parts.push(`最低底价 ${cfg.min_price} 元`);
+        }
+    }
+    parts.push(`最多 ${rounds} 轮`);
+    parts.push(`最大优惠 ${pct}% 或 ${amt} 元`);
+    return `允许议价（${parts.join('，')}）`;
+}
+
+function onBargainModeChange() {
+    const modeSelect = document.getElementById('aiBargainMode');
+    const mode = modeSelect ? modeSelect.value : 'all_except_disabled';
+    aiBargainConfigState.mode = ['selected_only', 'all_except_disabled', 'none'].includes(mode)
+        ? mode
+        : 'all_except_disabled';
+
+    const defaultGrid = document.getElementById('aiDefaultBargainGrid');
+    const itemsSection = document.getElementById('aiBargainItemsSection');
+    if (defaultGrid) defaultGrid.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'grid';
+    if (itemsSection) itemsSection.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'block';
+
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function setAllItemsBargain(allow) {
+    if (!aiBargainConfigState.items || typeof aiBargainConfigState.items !== 'object') {
+        aiBargainConfigState.items = {};
+    }
+    aiTestItemsMap.forEach((_, itemId) => {
+        const existing = aiBargainConfigState.items[itemId] || {};
+        aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: Boolean(allow) };
+    });
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function renderAIBargainItems() {
+    const listEl = document.getElementById('aiBargainItemList');
+    const summaryEl = document.getElementById('aiBargainSummary');
+    const searchEl = document.getElementById('aiBargainItemSearch');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    const allItems = Array.from(aiTestItemsMap.values());
+    const allowedCount = allItems.filter(it => isItemBargainAllowed(String(it.item_id), aiBargainConfigState)).length;
+    if (summaryEl) {
+        summaryEl.textContent = allItems.length > 0
+            ? `可议价 ${allowedCount} / ${allItems.length} 件`
+            : '暂无已同步商品';
+    }
+
+    if (allItems.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '当前账号暂无已同步商品，请先在「商品管理」同步商品，或直接使用上方默认议价参数。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    const keyword = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const filtered = allItems.filter(it => {
+        if (!keyword) return true;
+        const title = String(it.item_title || '').toLowerCase();
+        const id = String(it.item_id || '').toLowerCase();
+        return title.includes(keyword) || id.includes(keyword);
+    });
+
+    if (filtered.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '未匹配到符合条件的商品。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    filtered.forEach(item => {
+        const itemId = String(item.item_id);
+        const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+        const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+
+        const card = document.createElement('div');
+        card.className = 'ai-bargain-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = item.item_title || '未命名商品';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        const priceLabel = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+            ? `标价 ${String(item.item_price).trim()}`
+            : '标价未知';
+        metaEl.textContent = `ID: ${itemId} · ${priceLabel}`;
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const switchWrap = document.createElement('div');
+        switchWrap.className = 'form-check form-switch mb-0 text-nowrap';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'form-check-input';
+        checkbox.checked = allowed;
+        const switchId = `bargainSwitch_${itemId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        checkbox.id = switchId;
+
+        const switchLabel = document.createElement('label');
+        switchLabel.className = 'form-check-label small';
+        switchLabel.htmlFor = switchId;
+        switchLabel.textContent = allowed ? '允许议价' : '不议价';
+
+        checkbox.addEventListener('change', () => {
+            const existing = aiBargainConfigState.items[itemId] || {};
+            aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: checkbox.checked };
+            renderAIBargainItems();
+            onTestItemSelectChange();
+        });
+
+        switchWrap.appendChild(checkbox);
+        switchWrap.appendChild(switchLabel);
+        header.appendChild(info);
+        header.appendChild(switchWrap);
+        card.appendChild(header);
+
+        if (allowed) {
+            const rangeGrid = document.createElement('div');
+            rangeGrid.className = 'ai-bargain-item-range-grid';
+
+            const fields = [
+                { key: 'min_price', label: '最低底价(元)', placeholder: '不设限', step: '0.01', min: '0' },
+                { key: 'max_discount_percent', label: '最大优惠(%)', placeholder: '沿用默认', step: '1', min: '0', max: '100' },
+                { key: 'max_discount_amount', label: '最大优惠(元)', placeholder: '沿用默认', step: '0.01', min: '0' },
+                { key: 'max_bargain_rounds', label: '最大轮数', placeholder: '沿用默认', step: '1', min: '1', max: '20' },
+            ];
+
+            fields.forEach(def => {
+                const fieldWrap = document.createElement('div');
+                fieldWrap.className = 'ai-bargain-range-field';
+                const lbl = document.createElement('label');
+                lbl.textContent = def.label;
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.className = 'form-control form-control-sm';
+                inp.placeholder = def.placeholder;
+                inp.step = def.step;
+                inp.min = def.min;
+                if (def.max) inp.max = def.max;
+                if (cfg[def.key] !== undefined && cfg[def.key] !== null) {
+                    inp.value = String(cfg[def.key]);
+                }
+                inp.addEventListener('input', () => {
+                    const existing = aiBargainConfigState.items[itemId] || { allow_bargain: true };
+                    const valStr = inp.value.trim();
+                    if (valStr === '') {
+                        delete existing[def.key];
+                    } else {
+                        const num = Number(valStr);
+                        if (Number.isFinite(num) && num >= Number(def.min)) {
+                            existing[def.key] = def.step === '1' ? parseInt(valStr, 10) : num;
+                        }
+                    }
+                    aiBargainConfigState.items[itemId] = existing;
+                    onTestItemSelectChange();
+                });
+                fieldWrap.appendChild(lbl);
+                fieldWrap.appendChild(inp);
+                rangeGrid.appendChild(fieldWrap);
+            });
+            card.appendChild(rangeGrid);
+        }
+
+        listEl.appendChild(card);
+    });
+}
 
 function extractReadableItemDescForPreview(item) {
     if (!item || typeof item !== 'object') return '';
@@ -7117,12 +7346,18 @@ function onTestItemSelectChange() {
     const desc = extractReadableItemDescForPreview(item);
     const aiPrompt = typeof item.ai_prompt === 'string' ? item.ai_prompt.trim() : '';
     const isMultiSpec = Boolean(item.is_multi_spec);
+    const bargainSummary = buildEffectiveBargainPolicySummary(selectedId, item.item_price);
+    const useAutoReplyAsPrompt = Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked);
+    const itemReplyPreview = typeof item.item_reply_preview === 'string' ? item.item_reply_preview.trim() : '';
 
     let html = `<div class="ai-test-context-preview-meta">`;
     html += `<span>商品：${escapeHtml(title)}</span>`;
     html += `<span>参考价：${escapeHtml(price)}</span>`;
     if (isMultiSpec) {
         html += `<span class="badge bg-secondary">多规格</span>`;
+    }
+    if (item.has_item_reply) {
+        html += `<span class="badge bg-info text-dark">已设商品自动回复</span>`;
     }
     html += `</div>`;
 
@@ -7136,6 +7371,12 @@ function onTestItemSelectChange() {
     if (aiPrompt) {
         const shortPrompt = aiPrompt.length > 250 ? `${aiPrompt.slice(0, 250)}...` : aiPrompt;
         html += `<div class="ai-test-context-preview-body mt-1">AI专属说明：${escapeHtml(shortPrompt)}</div>`;
+    }
+
+    html += `<div class="ai-test-context-preview-body mt-1">议价策略：${escapeHtml(bargainSummary)}</div>`;
+    if (useAutoReplyAsPrompt && itemReplyPreview) {
+        const shortReply = itemReplyPreview.length > 200 ? `${itemReplyPreview.slice(0, 200)}...` : itemReplyPreview;
+        html += `<div class="ai-test-context-preview-body mt-1">自动回复提示词参考：${escapeHtml(shortReply)}</div>`;
     }
 
     previewEl.innerHTML = html;
@@ -7180,7 +7421,45 @@ async function loadAITestItems(accountId, loadVersion) {
     select.appendChild(customOption);
 
     select.value = items.length > 0 && items[0] && items[0].item_id ? String(items[0].item_id) : '__custom__';
+    renderAIBargainItems();
     onTestItemSelectChange();
+}
+
+function collectAIReplyFormSettings() {
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
+    let modelName = document.getElementById('aiModelName')?.value || '';
+    if (modelName === 'custom') {
+        modelName = (document.getElementById('customModelName')?.value || '').trim();
+    }
+    const promptsObj = {};
+    const priceVal = (document.getElementById('promptPrice')?.value || '').trim();
+    const techVal = (document.getElementById('promptTech')?.value || '').trim();
+    const defaultVal = (document.getElementById('promptDefault')?.value || '').trim();
+    if (priceVal) promptsObj.price = priceVal;
+    if (techVal) promptsObj.tech = techVal;
+    if (defaultVal) promptsObj.default = defaultVal;
+    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
+
+    const parsedPct = parseInt(document.getElementById('maxDiscountPercent')?.value, 10);
+    const parsedAmt = parseInt(document.getElementById('maxDiscountAmount')?.value, 10);
+    const parsedRounds = parseInt(document.getElementById('maxBargainRounds')?.value, 10);
+
+    return {
+        ai_enabled: enabled,
+        model_name: modelName,
+        api_key: document.getElementById('aiApiKey')?.value || '',
+        base_url: document.getElementById('aiBaseUrl')?.value || '',
+        api_type: document.getElementById('aiApiType')?.value || '',
+        max_discount_percent: Number.isFinite(parsedPct) ? parsedPct : 10,
+        max_discount_amount: Number.isFinite(parsedAmt) ? parsedAmt : 100,
+        max_bargain_rounds: Number.isFinite(parsedRounds) ? parsedRounds : 3,
+        custom_prompts: customPromptsJson,
+        bargain_config: JSON.stringify({
+            mode: aiBargainConfigState.mode || 'all_except_disabled',
+            items: aiBargainConfigState.items || {},
+        }),
+        use_auto_reply_as_prompt: Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked),
+    };
 }
 
 // 配置AI回复
@@ -7223,6 +7502,16 @@ async function configAIReply(accountId) {
     document.getElementById('maxDiscountPercent').value = settings.max_discount_percent;
     document.getElementById('maxDiscountAmount').value = settings.max_discount_amount;
     document.getElementById('maxBargainRounds').value = settings.max_bargain_rounds;
+
+    // 还原议价范围配置与自动回复提示词联动开关
+    aiBargainConfigState = parseBargainConfigState(settings.bargain_config);
+    const bargainModeSelect = document.getElementById('aiBargainMode');
+    if (bargainModeSelect) bargainModeSelect.value = aiBargainConfigState.mode;
+    const bargainSearchInput = document.getElementById('aiBargainItemSearch');
+    if (bargainSearchInput) bargainSearchInput.value = '';
+    const autoReplyPromptCheck = document.getElementById('aiUseAutoReplyAsPrompt');
+    if (autoReplyPromptCheck) autoReplyPromptCheck.checked = Boolean(settings.use_auto_reply_as_prompt);
+
     // 解析自定义提示词 JSON，填入三个独立文本框
     let prompts = {};
     if (settings.custom_prompts) {
@@ -7242,9 +7531,10 @@ async function configAIReply(accountId) {
     if (testContextDetails) testContextDetails.style.display = 'none';
     if (testItemContextResult) testItemContextResult.textContent = '';
 
-    // 切换设置显示状态
+    // 更新状态提示、端点预览、议价区显隐并加载预设与商品
     toggleAIReplySettings();
     updateApiUrlPreview();
+    onBargainModeChange();
     await Promise.all([
         loadAIPresets(),
         loadAITestItems(accountId, loadVersion)
@@ -7300,24 +7590,23 @@ function updateApiUrlPreview() {
     }
 }
 
-// 切换AI回复设置显示
+// 更新AI开关状态提示（配置区与测试区始终保持可见，支持未启用前先配置并测试）
 function toggleAIReplySettings() {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const settingsDiv = document.getElementById('aiReplySettings');
     const bargainSettings = document.getElementById('bargainSettings');
     const promptSettings = document.getElementById('promptSettings');
     const testArea = document.getElementById('testArea');
+    const modeHint = document.getElementById('aiEnableModeHint');
 
-    if (enabled) {
-    settingsDiv.style.display = 'block';
-    bargainSettings.style.display = 'block';
-    promptSettings.style.display = 'block';
-    testArea.style.display = 'block';
-    } else {
-    settingsDiv.style.display = 'none';
-    bargainSettings.style.display = 'none';
-    promptSettings.style.display = 'none';
-    testArea.style.display = 'none';
+    if (settingsDiv) settingsDiv.style.display = 'flex';
+    if (bargainSettings) bargainSettings.style.display = 'block';
+    if (promptSettings) promptSettings.style.display = 'block';
+    if (testArea) testArea.style.display = 'block';
+    if (modeHint) {
+        modeHint.textContent = enabled
+            ? '已勾选启用：保存配置后，线上聊天将按当前规则接入 AI 自动回复。'
+            : '当前未开启线上自动回复，您可先配置参数并在底部直接测试，确认满意后再开启并保存。';
     }
 }
 
@@ -7325,51 +7614,19 @@ function toggleAIReplySettings() {
 async function saveAIReplyConfig() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const settings = collectAIReplyFormSettings();
 
-    // 如果启用AI回复，验证必填字段
-    if (enabled) {
-        const apiKey = document.getElementById('aiApiKey').value.trim();
-        if (!apiKey) {
+    if (!settings.model_name) {
+        showToast('请选择或输入自定义模型名称', 'warning');
+        return;
+    }
+    if (settings.ai_enabled && settings.api_type !== 'ollama' && !settings.api_key.trim()) {
         showToast('请输入API密钥', 'warning');
         return;
-        }
     }
-// 获取模型名称
-    let modelName = document.getElementById('aiModelName').value;
-    if (modelName === 'custom') {
-        const customModelName = document.getElementById('customModelName').value.trim();
-        if (!customModelName) {
-        showToast('请输入自定义模型名称', 'warning');
-        return;
-        }
-        modelName = customModelName;
-    }
-    // 从三个文本框组装自定义提示词 JSON
-    const promptsObj = {};
-    const priceVal = document.getElementById('promptPrice').value.trim();
-    const techVal = document.getElementById('promptTech').value.trim();
-    const defaultVal = document.getElementById('promptDefault').value.trim();
-    if (priceVal) promptsObj.price = priceVal;
-    if (techVal) promptsObj.tech = techVal;
-    if (defaultVal) promptsObj.default = defaultVal;
-    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
-
-    // 构建设置对象
-    const settings = {
-        ai_enabled: enabled,
-        model_name: modelName,
-        api_key: document.getElementById('aiApiKey').value,
-        base_url: document.getElementById('aiBaseUrl').value,
-        api_type: document.getElementById('aiApiType').value,
-        max_discount_percent: parseInt(document.getElementById('maxDiscountPercent').value),
-        max_discount_amount: parseInt(document.getElementById('maxDiscountAmount').value),
-        max_bargain_rounds: parseInt(document.getElementById('maxBargainRounds').value),
-        custom_prompts: customPromptsJson
-    };
 
     // 保存设置
-    const response = await fetch(`${apiBase}/ai-reply-settings/${accountId}`, {
+    const response = await fetch(`${apiBase}/ai-reply-settings/${encodeURIComponent(accountId)}`, {
         method: 'PUT',
         headers: {
         'Content-Type': 'application/json',
@@ -7401,7 +7658,7 @@ async function saveAIReplyConfig() {
     }
 }
 
-// 测试AI回复
+// 测试AI回复（直接使用当前弹窗配置，无需先启用或先保存）
 async function testAIReply() {
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
@@ -7411,18 +7668,28 @@ async function testAIReply() {
     const accountId = document.getElementById('aiConfigAccountId').value;
     const testMessage = document.getElementById('testMessage').value.trim();
     const selectedItemId = document.getElementById('testItemSelect')?.value || '__custom__';
+    const draftSettings = collectAIReplyFormSettings();
 
     if (!testMessage) {
         showToast('请输入测试消息', 'warning');
         return;
     }
+    if (!draftSettings.model_name) {
+        showToast('请先选择或输入 AI 模型名称', 'warning');
+        return;
+    }
+    if (draftSettings.api_type !== 'ollama' && !draftSettings.api_key.trim()) {
+        showToast('请先填写 API 密钥再测试', 'warning');
+        return;
+    }
 
-    // 构建测试数据
+    // 构建测试数据（同时附带当前弹窗草稿配置）
     let testData;
     if (selectedItemId && selectedItemId !== '__custom__') {
         testData = {
             message: testMessage,
-            item_id: selectedItemId
+            item_id: selectedItemId,
+            draft_settings: draftSettings,
         };
     } else {
         const testItemTitle = (document.getElementById('testItemTitle')?.value || '').trim() || '测试商品';
@@ -7435,7 +7702,8 @@ async function testAIReply() {
             item_title: testItemTitle,
             item_price: Number.isFinite(parsedPrice) ? parsedPrice : 100,
             item_desc: testItemDesc,
-            ai_prompt: testItemAiPrompt
+            ai_prompt: testItemAiPrompt,
+            draft_settings: draftSettings,
         };
     }
 
@@ -7468,9 +7736,13 @@ async function testAIReply() {
         }
         showToast('AI回复测试成功', 'success');
     } else {
-        const error = await response.text();
-        testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(error)}</span>`;
-        showToast(`测试失败: ${error}`, 'danger');
+        let errorMsg = await response.text();
+        try {
+            const errJson = JSON.parse(errorMsg);
+            if (errJson && errJson.detail) errorMsg = errJson.detail;
+        } catch (e) {}
+        testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(errorMsg)}</span>`;
+        showToast(`测试失败: ${errorMsg}`, 'danger');
     }
 
     } catch (error) {

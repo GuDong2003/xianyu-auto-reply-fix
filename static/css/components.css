@@ -648,6 +648,111 @@
   overflow-y: auto;
 }
 
+#aiReplyConfigModal .ai-enable-hint {
+  font-size: 0.8rem;
+  line-height: 1.4;
+  padding: 6px 10px;
+  border-radius: var(--radius-sm);
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary, var(--card-bg));
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-autoreply-prompt-box {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-bargain-items-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-left input {
+  max-width: 240px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--bg-secondary, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-bargain-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-info {
+  min-width: 0;
+  flex: 1;
+}
+
+#aiReplyConfigModal .ai-bargain-item-title {
+  font-weight: 500;
+  font-size: 0.88rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#aiReplyConfigModal .ai-bargain-item-meta {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-bargain-item-range-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+#aiReplyConfigModal .ai-bargain-range-field label {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin-bottom: 3px;
+}
+
 #aiReplyConfigModal .ai-test-actions {
   display: flex;
   align-items: center;
@@ -698,6 +803,7 @@
   #aiReplyConfigModal .ai-prompt-grid,
   #aiReplyConfigModal .ai-test-grid,
   #aiReplyConfigModal .ai-test-custom-grid,
+  #aiReplyConfigModal .ai-bargain-item-range-grid,
   #aiReplyConfigModal .ai-basic-overview,
   #aiReplyConfigModal .ai-config-grid {
     grid-template-columns: 1fr;

@@ -10294,11 +10294,15 @@ class XianyuLive:
                     # 跳过chat_id格式的字符串（如 "56226853668@goofish"）
                     if '@goofish' in obj or '@xianyu' in obj:
                         return None
-                    # 只从URL中提取itemId参数，不从普通字符串中提取数字（避免误提取）
-                    if 'itemId=' in obj:
-                        id_match = re.search(r'itemId=(\d{10,})', obj)
+                    # 从URL或内嵌JSON片段中提取itemId参数
+                    for pattern in (
+                        r'itemId=(\d{10,})',
+                        r'(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=(\d{10,})',
+                        r'["\']itemId["\']\s*:\s*["\']?(\d{10,})["\']?',
+                    ):
+                        id_match = re.search(pattern, obj)
                         if id_match:
-                            logger.info(f"从{path}的URL参数中提取商品ID: {id_match.group(1)}")
+                            logger.info(f"从{path}的字符串载荷中提取商品ID: {id_match.group(1)}")
                             return id_match.group(1)
 
                 return None
@@ -10629,16 +10633,33 @@ class XianyuLive:
                 and not normalized_item_id.startswith('auto_')
                 and normalized_item_id != '未知商品'
             )
-            item_info_raw = db_manager.get_item_info(self.cookie_id, normalized_item_id) if has_valid_item_id else None
+            if not has_valid_item_id and isinstance(send_message, str) and send_message:
+                link_match = re.search(
+                    r'(?:itemId=|(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=)(\d{10,})',
+                    send_message,
+                )
+                if link_match:
+                    normalized_item_id = link_match.group(1)
+                    has_valid_item_id = True
+                    logger.info(f"【{self.cookie_id}】从消息文本链接中提取商品ID: {normalized_item_id}")
+            if not has_valid_item_id and chat_id:
+                recovered_item_id = db_manager.get_latest_chat_item_id(self.cookie_id, chat_id)
+                if recovered_item_id:
+                    normalized_item_id = recovered_item_id
+                    has_valid_item_id = True
+                    logger.info(f"【{self.cookie_id}】AI回复通过会话历史找回商品ID: {normalized_item_id}")
+
+            effective_item_id = normalized_item_id if has_valid_item_id else item_id
+            item_info_raw = db_manager.get_item_info(self.cookie_id, effective_item_id) if has_valid_item_id else None
             item_info = build_ai_item_info(item_info_raw) if item_info_raw else None
 
             if has_valid_item_id and (item_info is None or item_info.get('desc') == '暂无商品描述'):
                 try:
-                    detail = await self.get_item_info(normalized_item_id)
+                    detail = await self.get_item_info(effective_item_id)
                     fields = extract_item_fields_from_pc_detail(detail)
                     if fields:
-                        db_manager.upsert_item_context_from_api(self.cookie_id, normalized_item_id, fields)
-                        refreshed_raw = db_manager.get_item_info(self.cookie_id, normalized_item_id)
+                        db_manager.upsert_item_context_from_api(self.cookie_id, effective_item_id, fields)
+                        refreshed_raw = db_manager.get_item_info(self.cookie_id, effective_item_id)
                         if refreshed_raw:
                             item_info = build_ai_item_info(refreshed_raw)
                         else:
@@ -10648,10 +10669,10 @@ class XianyuLive:
                                     merged_raw[key] = fields[key]
                             item_info = build_ai_item_info(merged_raw)
                 except Exception as fetch_err:
-                    logger.warning(f"【{self.cookie_id}】实时补拉商品 {normalized_item_id} 详情失败: {self._safe_str(fetch_err)}")
+                    logger.warning(f"【{self.cookie_id}】实时补拉商品 {effective_item_id} 详情失败: {self._safe_str(fetch_err)}")
 
             if not item_info:
-                logger.warning(f"数据库中无商品信息且未能实时获取: {item_id}")
+                logger.warning(f"数据库中无商品信息且未能实时获取: {effective_item_id}")
                 # 使用默认商品信息
                 item_info = {
                     'title': '商品信息获取失败',
@@ -10659,11 +10680,23 @@ class XianyuLive:
                     'desc': '暂无商品描述'
                 }
 
+            if has_valid_item_id:
+                try:
+                    ai_settings = db_manager.get_ai_reply_settings(self.cookie_id)
+                    if ai_settings.get('use_auto_reply_as_prompt'):
+                        auto_reply_context = db_manager.get_item_auto_reply_context(self.cookie_id, effective_item_id)
+                        if auto_reply_context:
+                            item_info = dict(item_info)
+                            item_info['auto_reply_context'] = auto_reply_context
+                except Exception as auto_ctx_err:
+                    logger.debug(f"【{self.cookie_id}】加载商品自动回复提示词失败: {self._safe_str(auto_ctx_err)}")
+
             logger.info(
-                f"【{self.cookie_id}】AI上下文摘要: item_id={normalized_item_id or item_id}, "
+                f"【{self.cookie_id}】AI上下文摘要: item_id={effective_item_id}, "
                 f"title={str(item_info.get('title') or '')[:30]}, price={item_info.get('price', '未知')}, "
                 f"desc_len={len(str(item_info.get('desc') or ''))}, "
                 f"ai_prompt_len={len(str(item_info.get('ai_prompt') or ''))}, "
+                f"auto_reply_len={len(str(item_info.get('auto_reply_context') or ''))}, "
                 f"sku_count={len(item_info.get('sku_rows') or [])}"
             )
 
@@ -10675,7 +10708,7 @@ class XianyuLive:
                 chat_id=chat_id,
                 cookie_id=self.cookie_id,
                 user_id=send_user_id,
-                item_id=item_id,
+                item_id=effective_item_id,
                 skip_wait=True  # 跳过内部等待，因为外部已实现防抖
             )
 
@@ -16643,10 +16676,24 @@ class XianyuLive:
             reply = None
             reply_source = None
 
+            try:
+                ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+            except Exception:
+                ai_settings = {}
+            ai_paused_for_buyer = bool(AIPauseStore(db_manager).remaining(self.cookie_id, send_user_id, item_id))
+            ai_can_use_item_reply = bool(
+                ai_settings.get('ai_enabled')
+                and ai_settings.get('use_auto_reply_as_prompt')
+                and not skip_ai_reply
+                and not ai_paused_for_buyer
+            )
+
             # 按 README 定义的优先级处理：
             # 指定商品回复 > 商品专用关键词 > 通用关键词 > 默认回复 > AI回复
-            reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
-            if reply:
+            # 若开启了「将商品自动回复作为 AI 提示词」，则指定商品回复作为 AI 提示词上下文（AI失败时仍回退该回复）
+            item_specific_reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
+            if item_specific_reply and not ai_can_use_item_reply:
+                reply = item_specific_reply
                 reply_source = '指定商品'
             else:
                 # 1. 尝试关键词匹配（内部已区分商品专用关键词和通用关键词）
@@ -16658,21 +16705,23 @@ class XianyuLive:
                 elif reply:
                     reply_source = '关键词'  # 标记为关键词回复
                 else:
-                    # 2. 关键词匹配失败后，使用默认回复兜底
-                    reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
-                    if reply == "EMPTY_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
-                        return
-                    elif reply == "SKIP_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
-                        return
-                    elif reply:
-                        reply_source = '默认'
-                    else:
+                    # 2. 关键词匹配失败后，若非 AI接管指定商品回复场景，使用默认回复兜底
+                    if not (item_specific_reply and ai_can_use_item_reply):
+                        reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
+                        if reply == "EMPTY_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
+                            return
+                        elif reply == "SKIP_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
+                            return
+                        elif reply:
+                            reply_source = '默认'
+
+                    if not reply:
                         # 3. 最后尝试AI回复
                         if skip_ai_reply:
                             logger.info(f"[{msg_time}] 【{self.cookie_id}】命中消息过滤规则，跳过AI回复")
-                        elif AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
+                        elif ai_paused_for_buyer:
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
                             reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id)
@@ -16710,6 +16759,10 @@ class XianyuLive:
                                             f"[{msg_time}] 【{self.cookie_id}】AI回复发送前命中{matched_names}，"
                                             "已执行规则动作，AI回复继续发送"
                                         )
+                            elif item_specific_reply and ai_can_use_item_reply:
+                                logger.info(f"[{msg_time}] 【{self.cookie_id}】AI回复未生成，回退发送指定商品回复")
+                                reply = item_specific_reply
+                                reply_source = '指定商品'
 
             # 注意：这里只有商品ID，没有标题和详情，根据新的规则不保存到数据库
             # 商品信息会在其他有完整信息的地方保存（如发货规则匹配时）

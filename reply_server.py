@@ -70,6 +70,17 @@ from utils.notification_dispatcher import (
 )
 from chat_event_hub import chat_event_hub, publish_chat_message
 from order_event_hub import order_event_hub, publish_order_update_event
+from utils.security_helpers import (
+    INTERNAL_REPLY_TOKEN_HEADER,
+    is_docker_hot_update_blocked,
+    is_registration_enabled,
+    is_registration_forced_disabled,
+    is_show_login_info_enabled,
+    is_show_login_info_forced_disabled,
+    restore_masked_api_config_secrets,
+    sanitize_card_for_response,
+    verify_internal_reply_token,
+)
 
 from loguru import logger
 
@@ -1651,10 +1662,10 @@ async def login_page():
 # 注册页面路由
 @app.get('/register.html', response_class=HTMLResponse)
 async def register_page():
-    # 检查注册是否开启
+    # 检查注册是否开启（同时受环境变量与数据库设置约束）
     from db_manager import db_manager
     registration_enabled = db_manager.get_system_setting('registration_enabled')
-    if registration_enabled != 'true':
+    if not is_registration_enabled(registration_enabled):
         return HTMLResponse('''
         <!DOCTYPE html>
         <html>
@@ -2479,6 +2490,11 @@ async def send_verification_code(request: SendCodeRequest):
 
         # 根据验证码类型进行不同的检查
         if request.type == 'register':
+            if not is_registration_enabled(db_manager.get_system_setting('registration_enabled')):
+                return SendCodeResponse(
+                    success=False,
+                    message="注册功能已关闭，请联系管理员"
+                )
             # 注册验证码：检查邮箱是否已注册
             existing_user = db_manager.get_user_by_email(request.email)
             if existing_user:
@@ -2530,9 +2546,9 @@ async def send_verification_code(request: SendCodeRequest):
 async def register(request: RegisterRequest):
     from db_manager import db_manager
 
-    # 检查注册是否开启
+    # 检查注册是否开启（同时受环境变量与数据库设置约束）
     registration_enabled = db_manager.get_system_setting('registration_enabled')
-    if registration_enabled != 'true':
+    if not is_registration_enabled(registration_enabled):
         logger.warning(f"【{request.username}】注册失败: 注册功能已关闭")
         return RegisterResponse(
             success=False,
@@ -2757,7 +2773,17 @@ async def send_message_api(
 
 
 @app.post("/xianyu/reply", response_model=ResponseModel)
-async def xianyu_reply(req: RequestModel):
+async def xianyu_reply(
+    req: RequestModel,
+    http_request: Request,
+    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
+):
+    internal_token = http_request.headers.get(INTERNAL_REPLY_TOKEN_HEADER)
+    if not verify_internal_reply_token(internal_token):
+        if not current_user:
+            raise HTTPException(status_code=401, detail="未授权访问")
+        _ensure_cookie_access(req.cookie_id, current_user)
+
     blacklist_hit = _get_blacklist_block_by_cookie(req.cookie_id, req.send_user_id, req.item_id)
     if blacklist_hit:
         logger.warning(
@@ -8558,6 +8584,8 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)
     try:
         settings = db_manager.get_all_system_settings()
         settings.pop('admin_password_hash', None)
+        settings['registration_enabled'] = 'true' if is_registration_enabled(settings.get('registration_enabled')) else 'false'
+        settings['show_default_login_info'] = 'true' if is_show_login_info_enabled(settings.get('show_default_login_info')) else 'false'
 
         is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
         if not is_admin:
@@ -8592,6 +8620,16 @@ def update_system_setting(
             raise HTTPException(status_code=400, detail='不允许修改该系统设置')
 
         value = _validate_system_setting_value(key, setting_data.value)
+        if key == 'registration_enabled' and value == 'true' and is_registration_forced_disabled():
+            raise HTTPException(
+                status_code=400,
+                detail='注册功能已由环境变量禁用，请先调整 USER_REGISTRATION_ENABLED / FORCE_DISABLE_REGISTRATION 后重启',
+            )
+        if key == 'show_default_login_info' and value == 'true' and is_show_login_info_forced_disabled():
+            raise HTTPException(
+                status_code=400,
+                detail='默认登录信息展示已由环境变量 SHOW_DEFAULT_LOGIN_INFO 禁用',
+            )
 
         success = db_manager.set_system_setting(key, value, setting_data.description)
         if success:
@@ -8614,13 +8652,8 @@ def get_registration_status():
         enabled_str = db_manager.get_system_setting('registration_enabled')
         logger.info(f"从数据库获取的注册设置值: '{enabled_str}'")  # 调试信息
 
-        # 如果设置不存在，默认为开启
-        if enabled_str is None:
-            enabled_bool = True
-            message = '注册功能已开启'
-        else:
-            enabled_bool = enabled_str == 'true'
-            message = '注册功能已开启' if enabled_bool else '注册功能已关闭'
+        enabled_bool = is_registration_enabled(enabled_str)
+        message = '注册功能已开启' if enabled_bool else '注册功能已关闭'
 
         logger.info(f"解析后的注册状态: enabled={enabled_bool}, message='{message}'")  # 调试信息
 
@@ -8630,7 +8663,11 @@ def get_registration_status():
         }
     except Exception as e:
         logger.error(f"获取注册状态失败: {e}")
-        return {'enabled': True, 'message': '注册功能已开启'}  # 出错时默认开启
+        fallback_enabled = not is_registration_forced_disabled()
+        return {
+            'enabled': fallback_enabled,
+            'message': '注册功能已开启' if fallback_enabled else '注册功能已关闭',
+        }
 
 
 @app.get('/login-info-status')
@@ -8641,17 +8678,12 @@ def get_login_info_status():
         enabled_str = db_manager.get_system_setting('show_default_login_info')
         logger.debug(f"从数据库获取的登录信息显示设置值: '{enabled_str}'")
 
-        # 如果设置不存在，默认为开启
-        if enabled_str is None:
-            enabled_bool = True
-        else:
-            enabled_bool = enabled_str == 'true'
+        enabled_bool = is_show_login_info_enabled(enabled_str)
 
         return {"enabled": enabled_bool}
     except Exception as e:
         logger.error(f"获取登录信息显示状态失败: {e}")
-        # 出错时默认为开启
-        return {"enabled": True}
+        return {"enabled": not is_show_login_info_forced_disabled()}
 
 
 class RegistrationSettingUpdate(BaseModel):
@@ -8668,6 +8700,11 @@ def update_registration_settings(setting_data: RegistrationSettingUpdate, admin_
     from db_manager import db_manager
     try:
         enabled = setting_data.enabled
+        if enabled and is_registration_forced_disabled():
+            raise HTTPException(
+                status_code=400,
+                detail='注册功能已由环境变量禁用，请先调整 USER_REGISTRATION_ENABLED / FORCE_DISABLE_REGISTRATION 后重启',
+            )
         success = db_manager.set_system_setting(
             'registration_enabled',
             'true' if enabled else 'false',
@@ -8694,6 +8731,11 @@ def update_login_info_settings(setting_data: LoginInfoSettingUpdate, admin_user:
     from db_manager import db_manager
     try:
         enabled = setting_data.enabled
+        if enabled and is_show_login_info_forced_disabled():
+            raise HTTPException(
+                status_code=400,
+                detail='默认登录信息展示已由环境变量 SHOW_DEFAULT_LOGIN_INFO 禁用',
+            )
         success = db_manager.set_system_setting(
             'show_default_login_info',
             'true' if enabled else 'false',
@@ -9987,12 +10029,12 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 # 卡券管理API
 @app.get("/cards")
 def get_cards(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的卡券列表"""
+    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         cards = db_manager.get_all_cards(user_id)
-        return cards
+        return [sanitize_card_for_response(card) for card in cards]
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -10065,15 +10107,17 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
 
 @app.get("/cards/{card_id}")
 def get_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取单个卡券详情"""
+    """获取单个卡券详情（敏感请求头与商户密钥脱敏后返回）"""
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         card = db_manager.get_card_by_id(card_id, user_id)
         if card:
-            return card
+            return sanitize_card_for_response(card)
         else:
             raise HTTPException(status_code=404, detail="卡券不存在")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -10098,11 +10142,20 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
             if not card_data.get('spec_name') or not card_data.get('spec_value'):
                 raise HTTPException(status_code=400, detail="多规格卡券必须提供规格名称和规格值")
 
+        incoming_api_config = card_data.get('api_config')
+        if incoming_api_config is not None:
+            existing_card = db_manager.get_card_by_id(card_id, user_id)
+            if existing_card:
+                incoming_api_config = restore_masked_api_config_secrets(
+                    incoming_api_config,
+                    existing_card.get('api_config'),
+                )
+
         success = db_manager.update_card(
             card_id=card_id,
             name=card_data.get('name'),
             card_type=card_data.get('type'),
-            api_config=card_data.get('api_config'),
+            api_config=incoming_api_config,
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
             image_url=card_data.get('image_url'),
@@ -17277,27 +17330,29 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
 
 
 @app.post('/api/update/apply')
-async def apply_updates(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def apply_updates(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
     应用更新
     
-    下载并安装所有可用更新
+    下载并安装所有可用更新（仅管理员；Docker 环境下默认禁用）
     """
     try:
-        # 只允许管理员执行更新，兼容历史 admin 用户名判断
-        if not current_user.get('is_admin') and current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以执行更新")
+        if is_docker_hot_update_blocked():
+            raise HTTPException(
+                status_code=403,
+                detail="Docker 容器环境默认禁用在线热更新，请拉取最新镜像升级（如需放开请显式设置 ALLOW_DOCKER_HOT_UPDATE=true）",
+            )
         
         updater = get_updater()
         
-        log_with_user('info', "开始执行自动更新", current_user)
+        log_with_user('info', "开始执行自动更新", admin_user)
         
         result = await updater.perform_update()
         
         if result["success"]:
-            log_with_user('info', f"更新完成: {result['message']}", current_user)
+            log_with_user('info', f"更新完成: {result['message']}", admin_user)
         else:
-            log_with_user('error', f"更新失败: {result['message']}", current_user)
+            log_with_user('error', f"更新失败: {result['message']}", admin_user)
         
         return {
             "success": result["success"],
@@ -17315,9 +17370,9 @@ async def apply_updates(current_user: Dict[str, Any] = Depends(get_current_user)
 
 
 @app.get('/api/update/progress')
-async def get_update_progress(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_update_progress(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    获取更新进度
+    获取更新进度（仅管理员）
     
     返回当前更新状态和进度信息
     """
@@ -17348,17 +17403,13 @@ async def get_update_progress(current_user: Dict[str, Any] = Depends(get_current
 
 
 @app.get('/api/update/local-hashes')
-async def get_local_file_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_local_file_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    获取本地文件哈希值
+    获取本地文件哈希值（仅管理员）
     
     用于服务端比对哪些文件需要更新
     """
     try:
-        # 只允许管理员查看（检查username是否为admin）
-        if current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以查看文件哈希")
-        
         updater = get_updater()
         hashes = updater.get_local_file_hashes()
         
@@ -17382,22 +17433,18 @@ async def get_local_file_hashes(current_user: Dict[str, Any] = Depends(get_curre
 
 
 @app.post('/api/update/cleanup-backups')
-async def cleanup_old_backups(days: int = 7, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def cleanup_old_backups(days: int = 7, admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    清理旧的备份文件
+    清理旧的备份文件（仅管理员）
     
     Args:
         days: 保留天数，默认7天
     """
     try:
-        # 只允许管理员执行（检查username是否为admin）
-        if current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以清理备份")
-        
         updater = get_updater()
         updater.cleanup_old_backups(keep_days=days)
         
-        log_with_user('info', f"清理了 {days} 天前的备份文件", current_user)
+        log_with_user('info', f"清理了 {days} 天前的备份文件", admin_user)
         
         return {
             "success": True,
@@ -17415,17 +17462,13 @@ async def cleanup_old_backups(days: int = 7, current_user: Dict[str, Any] = Depe
 
 
 @app.get('/api/update/file-changes')
-async def get_file_changes(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_file_changes(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    比较当前文件与上次更新后的哈希清单
+    比较当前文件与上次更新后的哈希清单（仅管理员）
     
     用于检测哪些文件在更新后被本地修改过
     """
     try:
-        # 只允许管理员查看
-        if current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以查看文件变化")
-        
         updater = get_updater()
         result = updater.compare_file_hashes()
         
@@ -17445,21 +17488,17 @@ async def get_file_changes(current_user: Dict[str, Any] = Depends(get_current_us
 
 
 @app.post('/api/update/save-hashes')
-async def save_current_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def save_current_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    手动保存当前文件的哈希清单
+    手动保存当前文件的哈希清单（仅管理员）
     
     用于记录当前状态，以便以后比较
     """
     try:
-        # 只允许管理员执行
-        if current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以保存哈希清单")
-        
         updater = get_updater()
         updater.save_file_hashes(updater.current_version)
         
-        log_with_user('info', "手动保存文件哈希清单", current_user)
+        log_with_user('info', "手动保存文件哈希清单", admin_user)
         
         return {
             "success": True,
@@ -17477,15 +17516,11 @@ async def save_current_hashes(current_user: Dict[str, Any] = Depends(get_current
 
 
 @app.get('/api/update/saved-hashes')
-async def get_saved_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_saved_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    获取上次保存的文件哈希清单
+    获取上次保存的文件哈希清单（仅管理员）
     """
     try:
-        # 只允许管理员查看
-        if current_user.get('username') != 'admin':
-            raise HTTPException(status_code=403, detail="只有管理员可以查看哈希清单")
-        
         updater = get_updater()
         saved_hashes = updater.load_file_hashes()
         
@@ -17518,18 +17553,20 @@ async def get_saved_hashes(current_user: Dict[str, Any] = Depends(get_current_us
 
 
 @app.post('/api/update/restart')
-async def restart_application(current_user: Dict[str, Any] = Depends(get_current_user)):
+async def restart_application(admin_user: Dict[str, Any] = Depends(require_admin)):
     """
-    重启应用（用于更新后重启）
+    重启应用（用于更新后重启；仅管理员，Docker 环境下默认禁用）
     
     注意：此操作会重启整个应用
     """
     try:
-        # 只允许管理员执行
-        if not current_user.get('is_admin'):
-            raise HTTPException(status_code=403, detail="只有管理员可以重启应用")
+        if is_docker_hot_update_blocked():
+            raise HTTPException(
+                status_code=403,
+                detail="Docker 容器环境默认禁用应用内自重启，请通过容器编排重启（如需放开请显式设置 ALLOW_DOCKER_HOT_UPDATE=true）",
+            )
         
-        log_with_user('info', "用户请求重启应用", current_user)
+        log_with_user('info', "用户请求重启应用", admin_user)
         
         import subprocess
         import sys

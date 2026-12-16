@@ -19,6 +19,13 @@ from urllib.parse import parse_qs, urlparse
 from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
 
+from utils.security_helpers import (
+    get_default_registration_enabled_str,
+    get_default_show_login_info_str,
+    is_registration_forced_disabled,
+    is_show_login_info_forced_disabled,
+)
+
 class DBManager:
     """SQLite数据库管理，持久化存储Cookie和关键字"""
     
@@ -1063,12 +1070,15 @@ Cookie数量: {cookie_count}
 {action_hint}')
             ''')
 
+            default_registration_enabled = get_default_registration_enabled_str()
+            default_show_login_info = get_default_show_login_info_str()
+
             # 插入默认系统设置（不包括管理员密码，由reply_server.py初始化）
             cursor.execute('''
             INSERT OR IGNORE INTO system_settings (key, value, description) VALUES
             ('theme_color', 'blue', '主题颜色'),
-            ('registration_enabled', 'true', '是否开启用户注册'),
-            ('show_default_login_info', 'true', '是否显示默认登录信息'),
+            ('registration_enabled', ?, '是否开启用户注册'),
+            ('show_default_login_info', ?, '是否显示默认登录信息'),
             ('login_captcha_enabled', 'true', '是否开启登录验证码'),
             ('risk_control_night_mode_enabled', 'false', '是否启用夜间风控降频'),
             ('risk_control_night_start_hour', '1', '夜间风控降频开始小时'),
@@ -1085,7 +1095,21 @@ Cookie数量: {cookie_count}
             ('auto_comment_api_url', '', '自动好评辅助 API 地址（留空则禁用此功能，避免 Cookie 外发）'),
             ('auto_red_flower_interval_seconds', '300', '自动求小红花后台任务检查间隔秒数'),
             ('qq_reply_secret_key', '', 'QQ回复消息API秘钥（留空禁用，调用时还需账号所属用户的登录凭证）')
-            ''')
+            ''', (default_registration_enabled, default_show_login_info))
+
+            # 若部署显式通过环境变量禁用注册或默认登录信息，启动时同步写入数据库避免状态不一致
+            if is_registration_forced_disabled():
+                cursor.execute('''
+                    UPDATE system_settings
+                    SET value = 'false', updated_at = CURRENT_TIMESTAMP
+                    WHERE key = 'registration_enabled' AND value != 'false'
+                ''')
+            if is_show_login_info_forced_disabled():
+                cursor.execute('''
+                    UPDATE system_settings
+                    SET value = 'false', updated_at = CURRENT_TIMESTAMP
+                    WHERE key = 'show_default_login_info' AND value != 'false'
+                ''')
 
             # 升级旧安装时撤销公开秘钥，保留管理员自行设置的秘钥。
             cursor.execute('''

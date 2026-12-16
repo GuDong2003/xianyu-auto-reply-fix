@@ -3,6 +3,53 @@
 // 全局变量和配置
 // ================================
 const apiBase = location.origin;
+
+// 统一 HTML 转义函数（覆盖 5 个高危字符，防止属性与文本注入）
+function escapeHtml(text) {
+    if (text === null || text === undefined) return '';
+    return String(text).replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    }[ch]));
+}
+
+// 统一外部链接 / 媒体地址协议校验（仅允许 http / https 及安全相对路径，拒绝 javascript:/data:/vbscript:）
+function sanitizeExternalUrl(raw) {
+    const value = String(raw || '').trim();
+    if (!value || value === '#' || value.startsWith('#')) return '';
+    if (/[\u0000-\u001f\u007f]/.test(value)) return '';
+    const isHttp = /^https?:\/\//i.test(value);
+    const isProtocolRelative = /^\/\/[^/\s]/.test(value);
+    const isRootRelative = /^\/(?!\/)/.test(value);
+    if (!isHttp && !isProtocolRelative && !isRootRelative) return '';
+    try {
+        const base = (typeof window !== 'undefined' && window.location && window.location.origin)
+            ? window.location.origin
+            : 'https://localhost';
+        const parsed = new URL(value, base);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.href;
+        }
+    } catch (error) {
+        return '';
+    }
+    return '';
+}
+
+if (typeof document !== 'undefined' && !window.__xianyuSafeOpenUrlBound) {
+    window.__xianyuSafeOpenUrlBound = true;
+    document.addEventListener('click', (event) => {
+        const trigger = event.target && event.target.closest ? event.target.closest('[data-open-url]') : null;
+        if (!trigger) return;
+        const safeUrl = sanitizeExternalUrl(trigger.getAttribute('data-open-url'));
+        if (!safeUrl) return;
+        event.preventDefault();
+        window.open(safeUrl, '_blank', 'noopener,noreferrer');
+    });
+}
 let keywordsData = {};
 let currentCookieId = '';
 let editCookieId = '';
@@ -1027,8 +1074,8 @@ function buildManualInterventionAlert(statusNote, runtimeStatus, options = {}) {
                 <div class="manual-intervention-alert-title">${escapeHtml(alert.title)}</div>
                 <div class="manual-intervention-alert-detail">${escapeHtml(alert.detail)}</div>
             </div>
-            ${alert.vncAvailable ? `
-                <a class="manual-intervention-alert-action" href="${escapeHtml(alert.vncUrl)}" target="_blank" rel="noopener" onclick="event.stopPropagation();">
+            ${alert.vncAvailable && sanitizeExternalUrl(alert.vncUrl) ? `
+                <a class="manual-intervention-alert-action" href="${escapeHtml(sanitizeExternalUrl(alert.vncUrl))}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">
                     <i class="bi bi-display"></i>
                     打开远程桌面
                 </a>
@@ -4504,10 +4551,11 @@ function buildAboutVncAccessPanel(runtimeStatus) {
                 </div>
                 <div class="account-diagnostics-vnc-url">${escapeHtml(vncUrl)}</div>
             </div>
-            <a class="account-diagnostics-vnc-button" href="${escapeHtml(vncUrl)}" target="_blank" rel="noopener">
+            ${sanitizeExternalUrl(vncUrl) ? `
+            <a class="account-diagnostics-vnc-button" href="${escapeHtml(sanitizeExternalUrl(vncUrl))}" target="_blank" rel="noopener noreferrer">
                 <i class="bi bi-box-arrow-up-right"></i>
                 打开远程桌面
-            </a>
+            </a>` : ''}
         </div>
     `;
 }
@@ -6236,9 +6284,9 @@ async function showCommentTemplates(accountId) {
                                 <p class="mb-0 text-muted small" style="white-space: pre-wrap; max-height: 60px; overflow: hidden;">${escapeHtml(template.content)}</p>
                             </div>
                             <div class="btn-group btn-group-sm ms-2">
-                                ${!template.is_active ? `<button class="btn btn-outline-success" onclick="activateCommentTemplate('${accountId}', ${template.id})" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
-                                <button class="btn btn-outline-primary" onclick="editCommentTemplate(${template.id}, '${escapeHtml(template.name)}', '${escapeHtml(template.content)}')" title="编辑"><i class="bi bi-pencil"></i></button>
-                                <button class="btn btn-outline-danger" onclick="deleteCommentTemplate('${accountId}', ${template.id})" title="删除"><i class="bi bi-trash"></i></button>
+                                ${!template.is_active ? `<button class="btn btn-outline-success" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="activateCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
+                                <button class="btn btn-outline-primary" data-template-id="${escapeHtml(template.id)}" data-template-name="${escapeHtml(template.name)}" data-template-content="${escapeHtml(template.content)}" onclick="editCommentTemplate(Number(this.dataset.templateId), this.dataset.templateName, this.dataset.templateContent)" title="编辑"><i class="bi bi-pencil"></i></button>
+                                <button class="btn btn-outline-danger" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="deleteCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="删除"><i class="bi bi-trash"></i></button>
                             </div>
                         </div>
                     </div>
@@ -6576,14 +6624,6 @@ async function activateCommentTemplate(accountId, templateId) {
         showToast('网络错误，请稍后重试', 'error');
     }
     toggleLoading(false);
-}
-
-// HTML转义函数
-function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
 }
 
 // 跳转到自动回复页面并选择指定账号
@@ -7409,11 +7449,11 @@ async function testAIReply() {
     if (response.ok) {
         const result = await response.json();
         setAlertVariant('alert-success');
-        testReplyContent.innerHTML = '';
+        testReplyContent.textContent = '';
 
         const replyNode = document.createElement('div');
         replyNode.style.whiteSpace = 'pre-wrap';
-        replyNode.textContent = result.reply || '';
+        replyNode.textContent = result.reply == null ? '' : String(result.reply);
         testReplyContent.appendChild(replyNode);
 
         const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(currentSettings) !== _aiConfigInitialSnapshot;
@@ -7427,7 +7467,7 @@ async function testAIReply() {
     } else {
         const errorMessage = await _extractErrorMessage(response);
         setAlertVariant('alert-danger');
-        testReplyContent.innerHTML = '';
+        testReplyContent.textContent = '';
         const errSpan = document.createElement('span');
         errSpan.className = 'text-danger';
         errSpan.textContent = `测试失败：${errorMessage}`;
@@ -7440,7 +7480,7 @@ async function testAIReply() {
     setAlertVariant('alert-danger');
     if (testResult) testResult.style.display = 'block';
     if (testReplyContent) {
-        testReplyContent.innerHTML = '';
+        testReplyContent.textContent = '';
         const errSpan = document.createElement('span');
         errSpan.className = 'text-danger';
         errSpan.textContent = `测试失败：${error.message || '网络请求异常'}`;
@@ -12972,8 +13012,9 @@ function renderItemPublishLogs() {
 
     container.innerHTML = itemPublishLogs.map(log => {
         const timeText = log.updated_at || log.created_at || '';
-        const itemLink = log.item_url
-            ? `<a href="${escapeHtml(log.item_url)}" target="_blank" rel="noopener">查看商品</a>`
+        const safeItemUrl = sanitizeExternalUrl(log.item_url);
+        const itemLink = safeItemUrl
+            ? `<a href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">查看商品</a>`
             : (log.item_id ? `商品ID: ${escapeHtml(log.item_id)}` : '暂无商品链接');
         const detail = log.error_message || log.sync_message || '';
         return `
@@ -13399,16 +13440,16 @@ function displayCurrentPageItems() {
             <td>${formatDateTime(item.updated_at)}</td>
             <td>
                 <div class="btn-group" role="group">
-                <button class="btn btn-sm btn-outline-primary" onclick="editItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
+                <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItem(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
                     <i class="bi bi-pencil"></i>
                 </button>
-                <button class="btn btn-sm btn-outline-danger" onclick="deleteItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
+                <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItem(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
                     <i class="bi bi-trash"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiSpec('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiSpec})" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
+                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiSpec}" onclick="toggleItemMultiSpec(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
                     <i class="bi ${isMultiSpec ? 'bi-toggle-on' : 'bi-toggle-off'}"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiQuantityDelivery('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiQuantityDelivery})" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
+                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiQuantityDelivery}" onclick="toggleItemMultiQuantityDelivery(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
                     <i class="bi ${isMultiQuantityDelivery ? 'bi-box-arrow-down' : 'bi-box-arrow-up'}"></i>
                 </button>
                 <button class="btn btn-sm btn-outline-info" data-relist-account="${escapeHtml(item.cookie_id)}" data-relist-item="${escapeHtml(item.item_id)}" title="自动续售">
@@ -14125,14 +14166,6 @@ function formatDateTime(dateString) {
     return date ? date.toLocaleString('zh-CN') : '未知';
 }
 
-// HTML转义函数
-function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 // ================================
 // 【商品回复管理菜单】相关功能
 // ================================
@@ -14353,10 +14386,10 @@ function displayItemReplays(items) {
         <td>${formatDateTime(item.updated_at)}</td>
         <td>
             <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
+            <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItemReply(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
                 <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
+            <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItemReply(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
                 <i class="bi bi-trash"></i>
             </button>
             </div>
@@ -19971,13 +20004,6 @@ function displayTableData(data, columns) {
     }).join('');
 }
 
-// HTML转义函数
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 // 更新表格信息
 function updateTableInfo(tableName, recordCount) {
     const description = tableDescriptions[tableName] || tableName;
@@ -20123,7 +20149,11 @@ function deleteRecord(record, index) {
 
     Object.keys(record).forEach(key => {
         const div = document.createElement('div');
-        div.innerHTML = `<strong>${key}:</strong> ${record[key] || '-'}`;
+        const strong = document.createElement('strong');
+        strong.textContent = `${key}:`;
+        div.appendChild(strong);
+        const value = record[key];
+        div.appendChild(document.createTextNode(` ${value === null || value === undefined || value === '' ? '-' : String(value)}`));
         deleteRecordInfo.appendChild(div);
     });
 
@@ -23509,8 +23539,9 @@ function renderChatSessions(sessions) {
         const priceMeta = session.item_price ? `<span class="chat-session-price">￥${escapeHtml(String(session.item_price))}</span>` : '';
         const unread = Number(session.unread_count || 0);
         const sourceTag = session.source === 'remote_im' ? '<span class="chat-session-source">IM</span>' : '';
+        const safeAvatarUrl = avatar.type === 'image' ? sanitizeExternalUrl(avatar.value) : '';
         div.innerHTML = `
-            <div class="chat-session-avatar">${avatar.type === 'image' ? `<img src="${escapeHtml(avatar.value)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.value)}</div>
+            <div class="chat-session-avatar">${safeAvatarUrl ? `<img src="${escapeHtml(safeAvatarUrl)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.type === 'image' ? (displayName || '?').slice(0, 1) : avatar.value)}</div>
             <div class="chat-session-info">
                 <div class="chat-session-title-row">
                     <div class="chat-session-name">${escapeHtml(displayName)}</div>
@@ -23746,25 +23777,34 @@ function renderChatMessages(messages) {
         })();
         const itemShare = extra?.item_share || null;
         if (message.content_type === 2 && message.image_url) {
-            contentHtml = `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image" onclick="window.open(this.src, '_blank')">`;
-            if (message.content && message.content !== '[图片]') {
+            const safeImageUrl = sanitizeExternalUrl(message.image_url);
+            if (safeImageUrl) {
+                contentHtml = `<img src="${escapeHtml(safeImageUrl)}" class="chat-msg-image" data-open-url="${escapeHtml(safeImageUrl)}">`;
+            } else {
+                contentHtml = `<div>${escapeHtml(message.content || '[图片]')}</div>`;
+            }
+            if (safeImageUrl && message.content && message.content !== '[图片]') {
                 contentHtml += `<div class="mt-1">${escapeHtml(message.content)}</div>`;
             }
         } else if (message.content_type === 3) {
-            const poster = message.image_url ? `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(message.media_url || message.image_url)}', '_blank')">` : '';
-            const link = message.media_url ? `<a href="${escapeHtml(message.media_url)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
+            const safePosterUrl = sanitizeExternalUrl(message.image_url);
+            const safeMediaUrl = sanitizeExternalUrl(message.media_url);
+            const safeOpenUrl = safeMediaUrl || safePosterUrl;
+            const poster = safePosterUrl ? `<img src="${escapeHtml(safePosterUrl)}" class="chat-msg-image mb-2"${safeOpenUrl ? ` data-open-url="${escapeHtml(safeOpenUrl)}"` : ''}>` : '';
+            const link = safeMediaUrl ? `<a href="${escapeHtml(safeMediaUrl)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
             contentHtml = `<div class="chat-rich-card">${poster}<div class="chat-rich-title">${escapeHtml(message.content || '[视频]')}</div>${link}</div>`;
         } else if (message.content_type === 4) {
-            const linkTarget = message.link_url || extra?.payload?.targetUrl || '#';
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div><a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a></div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || extra?.payload?.targetUrl || '');
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div>${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a>` : ''}</div>`;
         } else if (message.content_type === 5) {
-            const linkTarget = message.link_url || '#';
-            const image = itemShare?.image_url || message.image_url;
-            contentHtml = `<div class="chat-rich-card chat-item-share-card">${image ? `<img src="${escapeHtml(image)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(linkTarget === '#' ? image : linkTarget)}', '_blank')">` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
+            const safeImage = sanitizeExternalUrl(itemShare?.image_url || message.image_url || '');
+            const safeImageOpenUrl = safeLinkTarget || safeImage;
+            contentHtml = `<div class="chat-rich-card chat-item-share-card">${safeImage ? `<img src="${escapeHtml(safeImage)}" class="chat-msg-image mb-2"${safeImageOpenUrl ? ` data-open-url="${escapeHtml(safeImageOpenUrl)}"` : ''}>` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
         } else if (message.content_type === 6) {
             const buttonText = extra?.button_text;
-            const linkTarget = message.link_url || '#';
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
         } else {
             const normalizedContent = String(message.content || '').trim() || '[空消息]';
             contentHtml = escapeHtml(normalizedContent).replace(/\n/g, '<br>');

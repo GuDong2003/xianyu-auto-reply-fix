@@ -1662,6 +1662,21 @@
   vertical-align: middle;
 }
 
+.dashboard-delivery-log-table .dashboard-delivery-rule {
+  min-width: 125px;
+  max-width: 220px;
+  text-align: left;
+  word-break: break-word;
+}
+
+.dashboard-delivery-log-table .dashboard-delivery-reason {
+  min-width: 240px;
+  max-width: 360px;
+  text-align: left;
+  white-space: normal;
+  word-break: break-word;
+}
+
 .dashboard-delivery-channel-auto {
   background: rgba(79, 70, 229, 0.1);
   color: var(--primary-hover);
@@ -1674,6 +1689,133 @@
   border: 1px solid rgba(245, 158, 11, 0.18);
 }
 
+.dashboard-delivery-channel-external {
+  background: rgba(14, 165, 233, 0.12);
+  color: #0369a1;
+  border: 1px solid rgba(14, 165, 233, 0.22);
+}
+
+/* 触发模式徽章与外部授权管理卡片（浅色 + 暗色高对比适配） */
+.delivery-trigger-badge {
+  display: inline-block;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.delivery-trigger-badge-auto {
+  background: rgba(16, 185, 129, 0.12);
+  color: #047857;
+  border: 1px solid rgba(16, 185, 129, 0.26);
+}
+
+.delivery-trigger-badge-manual {
+  background: rgba(245, 158, 11, 0.14);
+  color: #b45309;
+  border: 1px solid rgba(245, 158, 11, 0.28);
+}
+
+.delivery-trigger-badge-external {
+  background: rgba(14, 165, 233, 0.14);
+  color: #0369a1;
+  border: 1px solid rgba(14, 165, 233, 0.28);
+}
+
+.external-delivery-header-subtitle {
+  display: block;
+  margin-top: 2px;
+  font-size: 0.8rem;
+  font-weight: 400;
+  color: rgba(255, 255, 255, 0.86);
+}
+
+.external-delivery-header-btn {
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff !important;
+  border: 1px solid rgba(255, 255, 255, 0.45);
+  white-space: nowrap;
+}
+
+.external-delivery-header-btn:hover,
+.external-delivery-header-btn:focus {
+  background: rgba(255, 255, 255, 0.3);
+  color: #ffffff !important;
+  border-color: rgba(255, 255, 255, 0.7);
+}
+
+.external-delivery-header-switch .form-check-label {
+  color: rgba(255, 255, 255, 0.92);
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.external-delivery-example-box {
+  background: #f8fafc;
+  border: 1px solid #e2e8f0;
+  color: #334155;
+  border-radius: 10px;
+  padding: 12px;
+}
+
+.external-scope-badge {
+  background: #f1f5f9;
+  color: #1e293b;
+  border: 1px solid #cbd5e1;
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.delivery-rules-table th,
+.external-tokens-table th,
+.external-requests-table th {
+  white-space: nowrap;
+}
+
+.delivery-rules-table td:first-child {
+  min-width: 135px;
+}
+
+.delivery-rules-table td:nth-child(2) {
+  min-width: 125px;
+}
+
+.external-tokens-table td:first-child {
+  min-width: 135px;
+}
+
+.external-requests-table td:first-child {
+  min-width: 150px;
+}
+
+.external-requests-table .external-request-msg-cell {
+  min-width: 180px;
+  max-width: 260px;
+}
+
+.external-tokens-table .btn-outline-warning,
+.external-requests-table .btn-outline-warning {
+  color: #b45309;
+  border-color: #d97706;
+}
+
+.external-tokens-table .btn-outline-warning:hover,
+.external-requests-table .btn-outline-warning:hover {
+  background: #f59e0b;
+  border-color: #f59e0b;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .external-tokens-table .btn-outline-warning,
+[data-theme="dark"] .external-requests-table .btn-outline-warning {
+  color: #fcd34d;
+  border-color: #f59e0b;
+}
+
+[data-theme="dark"] .external-tokens-table .btn-outline-warning:hover,
+[data-theme="dark"] .external-requests-table .btn-outline-warning:hover {
+  background: #f59e0b;
+  color: #0f172a;
+}
+
 [data-theme="dark"] .dashboard-delivery-channel-auto {
   background: rgba(99, 102, 241, 0.18);
   color: #c7d2fe;
@@ -1684,6 +1826,42 @@
   background: rgba(245, 158, 11, 0.16);
   color: #fcd34d;
   border-color: rgba(245, 158, 11, 0.2);
+}
+
+[data-theme="dark"] .dashboard-delivery-channel-external {
+  background: rgba(14, 165, 233, 0.18);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.24);
+}
+
+[data-theme="dark"] .delivery-trigger-badge-auto {
+  background: rgba(16, 185, 129, 0.2);
+  color: #6ee7b7;
+  border-color: rgba(52, 211, 153, 0.3);
+}
+
+[data-theme="dark"] .delivery-trigger-badge-manual {
+  background: rgba(245, 158, 11, 0.2);
+  color: #fcd34d;
+  border-color: rgba(251, 191, 36, 0.3);
+}
+
+[data-theme="dark"] .delivery-trigger-badge-external {
+  background: rgba(14, 165, 233, 0.22);
+  color: #7dd3fc;
+  border-color: rgba(56, 189, 248, 0.32);
+}
+
+[data-theme="dark"] .external-delivery-example-box {
+  background: rgba(15, 23, 42, 0.65);
+  border-color: rgba(148, 163, 184, 0.24);
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .external-scope-badge {
+  background: rgba(148, 163, 184, 0.16);
+  color: #e2e8f0;
+  border-color: rgba(148, 163, 184, 0.3);
 }
 
 [data-theme="dark"] .order-kpi-item-featured {

@@ -243,11 +243,19 @@ class RelistStore:
             expected_cards = {row['card_id'] for row in sources} if sources else {rule['card_id']}
             if any(row['card_id'] not in expected_cards for row in target):
                 raise ValueError('新商品已有冲突发货规则，请人工核对')
-            for source in sources or [{'card_id':rule['card_id'],'delivery_count':1,'enabled':1,'description':'自动续售关联'}]:
+            for source in sources or [{'card_id':rule['card_id'],'delivery_count':1,'enabled':1,'trigger_mode':'auto','description':'自动续售关联'}]:
                 if any(row['card_id'] == source['card_id'] for row in target):
                     continue
-                self.db.conn.execute('''INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,description)
-                    VALUES (?,?,?,?,?)''', (new,source['card_id'],source['delivery_count'],source['enabled'],source['description']))
+                self.db.conn.execute('''INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,trigger_mode,description,user_id)
+                    VALUES (?,?,?,?,?,?,?)''', (
+                    new,
+                    source['card_id'],
+                    source['delivery_count'],
+                    source['enabled'],
+                    source.get('trigger_mode') or 'auto',
+                    source['description'],
+                    rule['user_id'],
+                ))
                 target.append({'card_id':source['card_id']})
             self.db.conn.execute('UPDATE item_info SET is_listed=0 WHERE cookie_id=? AND item_id=?', (account,old))
             self.db.conn.execute("UPDATE auto_relist_rules SET current_item_id=?,status='watching',last_error='',next_run=0,updated_at=CURRENT_TIMESTAMP WHERE id=?", (new,rule['id']))

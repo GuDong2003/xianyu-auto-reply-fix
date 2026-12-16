@@ -2675,6 +2675,8 @@ class XianyuLive:
                                                     page_size: int = 50,
                                                     max_pages: int = 3) -> bool:
         """优先查本地缓存，未命中时刷新在售商品列表进行归属校验。"""
+        from db_manager import db_manager
+
         if not item_id or item_id == "未知商品":
             return False
 
@@ -4953,19 +4955,36 @@ class XianyuLive:
                 buyer_id,
                 '',
                 include_meta=True,
+                delivery_trigger='auto',
+                expected_quantity=1,
             )
             if isinstance(delivery_result, dict):
                 delivery_content = delivery_result.get('content')
                 delivery_steps = delivery_result.get('delivery_steps') or []
                 delivery_error = delivery_result.get('error')
+                delivery_outcome = delivery_result.get('outcome')
                 delivery_meta = delivery_result
             else:
                 delivery_content = delivery_result
                 delivery_steps = []
                 delivery_error = None
+                delivery_outcome = None
                 delivery_meta = {}
 
             if not delivery_content:
+                if delivery_outcome in {'deferred', 'pending'}:
+                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                    logger.info(f"【{self.cookie_id}】{source} 订单 {order_id} 发货已按规则等待/跳过: {delivery_error}")
+                    self._record_delivery_log(
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        status=log_status,
+                        reason=delivery_error or '已跳过自动发货，等待后续触发',
+                        channel='auto',
+                        rule_meta=delivery_meta,
+                    )
+                    return False
                 self._record_delivery_log(
                     order_id=order_id,
                     item_id=item_id,
@@ -5831,11 +5850,13 @@ class XianyuLive:
                 
                 # 调用自动发货方法获取发货内容
                 delivery_result = await self._auto_delivery(
-                    item_id, item_title, order_id, user_id, chat_id, include_meta=True
+                    item_id, item_title, order_id, user_id, chat_id, include_meta=True,
+                    delivery_trigger='auto', expected_quantity=1
                 )
                 if isinstance(delivery_result, dict):
                     delivery_content = delivery_result.get('content')
                     delivery_error = delivery_result.get('error')
+                    delivery_outcome = delivery_result.get('outcome')
                     delivery_steps = delivery_result.get('delivery_steps') or []
                     delivery_rule_meta = {
                         'rule_id': delivery_result.get('rule_id'),
@@ -5856,6 +5877,7 @@ class XianyuLive:
                 else:
                     delivery_content = delivery_result
                     delivery_error = None
+                    delivery_outcome = None
                     delivery_steps = []
                     delivery_rule_meta = {}
 
@@ -5992,6 +6014,18 @@ class XianyuLive:
                     )
                     
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] ✅ 简化消息自动发货完成')
+                elif delivery_outcome in {'deferred', 'pending'}:
+                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                    logger.info(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] 简化消息自动发货已按规则等待/跳过: {delivery_error}')
+                    self._record_delivery_log(
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=user_id,
+                        status=log_status,
+                        reason=delivery_error or '已跳过自动发货，等待后续触发',
+                        channel='auto',
+                        rule_meta=delivery_rule_meta
+                    )
                 else:
                     logger.warning(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] ❌ 未找到匹配的发货规则或获取发货内容失败')
                     self._record_delivery_log(
@@ -6396,6 +6430,7 @@ class XianyuLive:
                         logger.info(f"无订单ID，发送单个卡券")
 
                     successful_send_count = 0
+                    deferred_or_pending_count = 0
                     last_delivery_error = None
                     prepared_units = []
 
@@ -6475,12 +6510,15 @@ class XianyuLive:
                                 chat_id,
                                 send_user_name,
                                 include_meta=True,
-                                delivery_unit_index=unit_index
+                                delivery_unit_index=unit_index,
+                                delivery_trigger='auto',
+                                expected_quantity=quantity_to_send
                             )
 
                             if isinstance(delivery_result, dict):
                                 delivery_content = delivery_result.get('content')
                                 delivery_error = delivery_result.get('error')
+                                delivery_outcome = delivery_result.get('outcome')
                                 delivery_steps = delivery_result.get('delivery_steps') or []
                                 rule_meta = {
                                     'success': True,
@@ -6502,9 +6540,26 @@ class XianyuLive:
                             else:
                                 delivery_content = delivery_result
                                 delivery_error = None
+                                delivery_outcome = None
                                 delivery_steps = []
 
                             if not delivery_content:
+                                if delivery_outcome in {'deferred', 'pending'}:
+                                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                                    deferred_reason = delivery_error or '已跳过自动发货，等待后续触发'
+                                    deferred_or_pending_count += 1
+                                    self._record_delivery_log(
+                                        order_id=order_id,
+                                        item_id=item_id,
+                                        buyer_id=send_user_id,
+                                        buyer_nick=send_user_name,
+                                        status=log_status,
+                                        reason=deferred_reason,
+                                        channel='auto',
+                                        rule_meta=rule_meta
+                                    )
+                                    logger.info(f"[{msg_time}] 【自动发货】订单 {order_id} 已按规则等待/跳过: {deferred_reason}")
+                                    break
                                 failure_reason = delivery_error or f"第 {unit_index}/{quantity_to_send} 个卡券内容获取失败"
                                 last_delivery_error = failure_reason
                                 self._record_delivery_log(
@@ -6774,6 +6829,8 @@ class XianyuLive:
                             await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, notify_message, chat_id, order_id=order_id)
                         else:
                             await self.send_delivery_failure_notification(send_user_name, send_user_id, item_id, "发货成功", chat_id, order_id=order_id)
+                    elif deferred_or_pending_count > 0 and not last_delivery_error:
+                        logger.info(f'[{msg_time}] 【自动发货】订单 {order_id} 已按规则等待/跳过，不记录失败也不发送失败告警')
                     else:
                         logger.warning(f'[{msg_time}] 【自动发货】未找到匹配的发货规则或获取发货内容失败')
                         self._record_delivery_log(
@@ -12069,14 +12126,29 @@ class XianyuLive:
 
     async def _auto_delivery(self, item_id: str, item_title: str = None, order_id: str = None, send_user_id: str = None,
                              chat_id: str = None, send_user_name: str = None, include_meta: bool = False,
-                             data_preview_index: int = 0, delivery_unit_index: int = 1):
+                             data_preview_index: int = 0, delivery_unit_index: int = 1,
+                             delivery_trigger: str = 'auto', delivery_context: dict = None,
+                             expected_quantity: int = None):
         """自动发货功能 - 匹配规则并准备发货内容，不直接提交副作用。"""
+        from utils.external_delivery import (
+            contains_placeholder,
+            evaluate_rule_trigger_access,
+            normalize_delivery_trigger,
+            normalize_trigger_mode,
+            redact_secret,
+        )
+
+        effective_trigger = normalize_delivery_trigger(delivery_trigger, default='auto')
+        effective_context = dict(delivery_context) if isinstance(delivery_context, dict) else {}
+        delivery_token_secret = str(effective_context.get('delivery_token') or '').strip()
+
         try:
             matched_rule_context = None
             match_mode_context = None
 
             def build_result(success: bool, content: str = None, error: str = None, matched_rule: dict = None,
-                             match_mode_value: str = None, delivery_steps_value: list = None):
+                             match_mode_value: str = None, delivery_steps_value: list = None,
+                             outcome: str = None, error_code: str = None):
                 order_spec_mode_value = 'no_spec'
                 item_config_mode_value = 'no_spec'
                 rule_spec_mode_value = None
@@ -12096,14 +12168,25 @@ class XianyuLive:
                 except Exception:
                     pass
 
+                resolved_outcome = 'ok' if success else (outcome or 'failed')
+                safe_error = redact_secret(error, delivery_token_secret) if (not success and error) else None
+                rule_trigger_mode = (
+                    normalize_trigger_mode(matched_rule.get('trigger_mode'), default='auto')
+                    if matched_rule else None
+                )
+
                 if include_meta:
                     return {
                         "success": bool(success),
+                        "outcome": resolved_outcome,
+                        "error_code": None if success else error_code,
                         "content": content if success else None,
-                        "error": error if not success else None,
+                        "error": safe_error,
                         "rule_id": matched_rule.get('id') if matched_rule else None,
                         "rule_keyword": matched_rule.get('keyword') if matched_rule else None,
                         "card_type": matched_rule.get('card_type') if matched_rule else None,
+                        "trigger_mode": rule_trigger_mode,
+                        "delivery_trigger": effective_trigger,
                         "match_mode": match_mode_value,
                         "order_spec_mode": order_spec_mode_value,
                         "rule_spec_mode": rule_spec_mode_value,
@@ -12415,6 +12498,63 @@ class XianyuLive:
                 logger.error(block_reason)
                 return build_result(False, error=block_reason, matched_rule=rule, match_mode_value='blocked_rule_mode_mismatch')
 
+            # 先匹配规则再校验触发来源；一旦不满足要求立即阻断或跳过，绝不回退去匹配其他规则
+            trigger_access = evaluate_rule_trigger_access(rule.get('trigger_mode', 'auto'), effective_trigger)
+            if not trigger_access['allowed']:
+                if trigger_access['outcome'] == 'deferred':
+                    logger.info(
+                        f"规则触发隔离跳过自动发货: order_id={order_id or 'unknown'}, rule_id={rule.get('id')}, "
+                        f"trigger_mode={trigger_access['trigger_mode']}, delivery_trigger={effective_trigger}"
+                    )
+                else:
+                    logger.warning(
+                        f"规则触发隔离拦截发货: order_id={order_id or 'unknown'}, rule_id={rule.get('id')}, "
+                        f"trigger_mode={trigger_access['trigger_mode']}, delivery_trigger={effective_trigger}"
+                    )
+                return build_result(
+                    False,
+                    error=trigger_access['reason'],
+                    matched_rule=rule,
+                    match_mode_value=trigger_access['match_mode'],
+                    outcome=trigger_access['outcome'],
+                    error_code=trigger_access['error_code'],
+                )
+
+            # 第一期外部授权规则（以及外部请求使用一次性 delivery_token 模板时）仅允许单件订单，避免在多件循环中复用一次性凭证
+            resolved_quantity = 1
+            if expected_quantity is not None:
+                try:
+                    resolved_quantity = max(resolved_quantity, int(expected_quantity))
+                except (TypeError, ValueError):
+                    pass
+            if order_id:
+                try:
+                    db_expected_qty = self._get_order_expected_delivery_quantity(order_id)
+                    if db_expected_qty:
+                        resolved_quantity = max(resolved_quantity, int(db_expected_qty))
+                except Exception:
+                    pass
+
+            if resolved_quantity > 1 and (
+                trigger_access['trigger_mode'] == 'external_only'
+                or effective_trigger == 'external'
+            ):
+                multi_qty_error = (
+                    f"外部授权发货第一期仅支持单件订单（当前订单数量为 {resolved_quantity}），"
+                    f"已在调用卡券 API 前拦截，请人工处理"
+                )
+                logger.warning(
+                    f"{multi_qty_error}: order_id={order_id or 'unknown'}, rule_id={rule.get('id')}"
+                )
+                return build_result(
+                    False,
+                    error=multi_qty_error,
+                    matched_rule=rule,
+                    match_mode_value='blocked_external_multi_quantity',
+                    outcome='failed',
+                    error_code='MULTI_QUANTITY_NOT_SUPPORTED',
+                )
+
             # 注释掉自动发货时的商品信息保存逻辑，避免重复保存导致item_detail字段内容累积
             # 商品信息应该在商品列表获取、订单详情获取等其他环节已经保存过了
             # 保存商品信息到数据库（需要有商品标题才保存）
@@ -12515,8 +12655,29 @@ class XianyuLive:
 
                 # 根据卡券类型处理发货内容
                 if rule['card_type'] == 'api':
-                    # API类型：调用API获取内容，传入订单和商品信息用于动态参数替换
-                    delivery_content = await self._get_api_card_content(rule, order_id, item_id, send_user_id, spec_name, spec_value)
+                    # API类型：调用API获取内容，传入订单、商品和服务端可信触发上下文
+                    api_card_result = await self._fetch_api_card_result(
+                        rule,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=send_user_id,
+                        spec_name=spec_name,
+                        spec_value=spec_value,
+                        delivery_trigger=effective_trigger,
+                        delivery_context=effective_context,
+                    )
+                    api_outcome = api_card_result.get('outcome')
+                    if api_outcome == 'ok':
+                        delivery_content = api_card_result.get('content')
+                    else:
+                        return build_result(
+                            False,
+                            error=api_card_result.get('message') or f"获取API卡券内容失败: 规则ID={rule['id']}",
+                            matched_rule=rule,
+                            match_mode_value=match_mode,
+                            outcome=api_outcome or 'failed',
+                            error_code=api_card_result.get('error_code') or 'API_CARD_FAILED',
+                        )
 
                 elif rule['card_type'] == 'yifan_api':
                     # 亦凡卡劵API类型：调用亦凡API获取内容
@@ -12588,7 +12749,7 @@ class XianyuLive:
                 return build_result(False, error="未检测到订单ID，跳过发货内容处理", matched_rule=rule, match_mode_value=match_mode)
 
         except Exception as e:
-            error_text = self._safe_str(e)
+            error_text = redact_secret(self._safe_str(e), delivery_token_secret)
             if matched_rule_context:
                 rule_label = matched_rule_context.get('keyword') or f"规则ID={matched_rule_context.get('id')}"
                 card_type = matched_rule_context.get('card_type') or 'unknown'
@@ -12917,8 +13078,41 @@ class XianyuLive:
                 normalized[key_str] = str(value)
         return normalized
 
-    async def _get_api_card_content(self, rule, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None, retry_count=0):
-        """调用第三方 API 获取卡券内容（使用独立 ClientSession 隔离事件循环与闲鱼 Cookie）。"""
+    async def _fetch_api_card_result(
+        self,
+        rule,
+        order_id=None,
+        item_id=None,
+        buyer_id=None,
+        spec_name=None,
+        spec_value=None,
+        retry_count=0,
+        delivery_trigger='auto',
+        delivery_context=None,
+    ):
+        """调用第三方 API 获取卡券结构化结果（隔离事件循环与闲鱼 Cookie，支持严格解析与 Header 模板）。"""
+        from utils.external_delivery import (
+            normalize_delivery_trigger,
+            parse_api_card_response,
+            redact_secret,
+            render_controlled_placeholders,
+            validate_api_card_placeholder_security,
+            validate_rendered_headers,
+        )
+
+        ctx = dict(delivery_context) if isinstance(delivery_context, dict) else {}
+        secret_token = str(ctx.get('delivery_token') or '').strip()
+        effective_trigger = normalize_delivery_trigger(delivery_trigger, default='auto')
+
+        def _err(outcome: str, error_code: str, message: str):
+            return {
+                'outcome': outcome,
+                'content': None,
+                'error_code': error_code,
+                'message': redact_secret(message, secret_token),
+                'retryable': False,
+            }
+
         try:
             import aiohttp
             import json
@@ -12926,50 +13120,91 @@ class XianyuLive:
             api_config = rule.get('api_config')
             if not api_config:
                 logger.error(f"API配置为空，规则ID: {rule.get('id')}, 卡券名称: {rule.get('card_name')}")
-                return None
+                return _err('failed', 'API_CONFIG_EMPTY', 'API 卡券配置为空')
 
             # 解析API配置
             if isinstance(api_config, str):
                 api_config = json.loads(api_config)
             if not isinstance(api_config, dict):
                 logger.error(f"API配置格式无效，规则ID: {rule.get('id')}")
-                return None
+                return _err('failed', 'API_CONFIG_INVALID', 'API 卡券配置格式无效')
 
             max_retries = self._parse_api_card_max_retries(api_config)
             if retry_count > max_retries:
                 logger.error(f"API调用失败，已达到最大重试次数({max_retries})")
-                return None
+                return _err('unknown', 'API_MAX_RETRIES_EXCEEDED', f'API 调用已达到最大重试次数({max_retries})')
 
             url = str(api_config.get('url') or '').strip()
             parsed_url = urlparse(url)
             if not url or parsed_url.scheme.lower() not in ('http', 'https') or not parsed_url.netloc:
                 logger.error(f"API地址无效，规则ID: {rule.get('id')}")
-                return None
+                return _err('failed', 'API_URL_INVALID', 'API 卡券请求地址无效')
 
             method = str(api_config.get('method') or 'GET').strip().upper()
             if method not in ('GET', 'POST'):
                 logger.error(f"不支持的HTTP方法: {method}")
-                return None
+                return _err('failed', 'API_METHOD_UNSUPPORTED', f'不支持的 HTTP 方法: {method}')
 
             timeout_seconds = self._parse_api_card_timeout(api_config.get('timeout', 10), default=10.0)
             headers_dict = self._normalize_api_card_dict_field(api_config.get('headers'), 'headers')
-            request_headers = {
+            raw_headers = {
                 str(k): str(v)
                 for k, v in headers_dict.items()
                 if k is not None and v is not None
             }
             params = self._normalize_api_card_dict_field(api_config.get('params'), 'params')
 
-            # 有动态参数时进行替换（GET 的 query 参数同样需要，
-            # 否则 {order_id} 等占位符会原样发给对方接口）
-            if params:
-                params = await self._replace_api_dynamic_params(params, order_id, item_id, buyer_id, spec_name, spec_value)
+            # 安全校验：禁止 {delivery_token} 进入 URL / GET Query；模板引用但缺失 token 时 fail-closed 拦截
+            security_err = validate_api_card_placeholder_security(
+                url=url,
+                method=method,
+                headers=raw_headers,
+                params=params,
+                delivery_context=ctx,
+            )
+            if security_err:
+                err_code, err_msg = security_err
+                logger.warning(f"API卡券占位符安全拦截(规则ID={rule.get('id')}): {err_code} - {err_msg}")
+                return _err('failed', err_code, err_msg)
+
+            # 只要 Header 模板或请求参数存在占位符，就统一构造白名单映射并受控替换
+            has_header_placeholder = any('{' in v for v in raw_headers.values())
+            has_param_placeholder = bool(params) and ('{' in json.dumps(params, ensure_ascii=False))
+            header_replaced_keys = []
+            param_replaced_keys = []
+
+            if has_header_placeholder or has_param_placeholder:
+                param_mapping = await self._build_api_dynamic_param_mapping(
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    spec_name=spec_name,
+                    spec_value=spec_value,
+                    delivery_trigger=effective_trigger,
+                    delivery_context=ctx,
+                )
+                if has_header_placeholder:
+                    request_headers, header_replaced_keys = render_controlled_placeholders(raw_headers, param_mapping)
+                else:
+                    request_headers = raw_headers
+                if has_param_placeholder:
+                    params, param_replaced_keys = render_controlled_placeholders(params, param_mapping)
+            else:
+                request_headers = raw_headers
+
+            header_validation_err = validate_rendered_headers(request_headers)
+            if header_validation_err:
+                err_code, err_msg = header_validation_err
+                logger.warning(f"API卡券请求头安全拦截(规则ID={rule.get('id')}): {err_code}")
+                return _err('failed', err_code, err_msg)
 
             safe_url = self._sanitize_api_url_for_log(url)
             retry_info = f" (重试 {retry_count}/{max_retries})" if retry_count > 0 else ""
             logger.info(
                 f"调用API获取卡券: {method} {safe_url}{retry_info} "
-                f"(timeout={timeout_seconds}s, param_keys={list(params.keys()) if isinstance(params, dict) else []})"
+                f"(trigger={effective_trigger}, timeout={timeout_seconds}s, "
+                f"param_keys={list(params.keys()) if isinstance(params, dict) else []}, "
+                f"header_placeholders={header_replaced_keys}, param_placeholders={param_replaced_keys})"
             )
 
             # 在当前运行事件循环内创建并关闭独立 ClientSession：
@@ -12990,49 +13225,51 @@ class XianyuLive:
                         status_code = response.status
                         response_text = await response.text()
 
-            if status_code == 200:
-                # 尝试解析JSON响应，如果失败则使用原始文本
-                try:
-                    result = json.loads(response_text)
-                    # 如果返回的是对象，尝试提取常见的内容字段
-                    if isinstance(result, dict):
-                        raw_content = None
-                        for field in ('data', 'content', 'card'):
-                            candidate = result.get(field)
-                            if candidate is not None and candidate != '':
-                                raw_content = candidate
-                                break
-                        if raw_content is None:
-                            content = json.dumps(result, ensure_ascii=False)
-                        elif isinstance(raw_content, (dict, list)):
-                            content = json.dumps(raw_content, ensure_ascii=False)
-                        else:
-                            content = str(raw_content)
-                    else:
-                        content = str(result)
-                except Exception:
-                    content = response_text
+            parsed_result = parse_api_card_response(status_code, response_text, api_config)
+            outcome = parsed_result.get('outcome')
 
-                logger.info(f"API调用成功，返回内容长度: {len(content)}")
-                return content
-            else:
-                logger.warning(f"API调用失败: HTTP {status_code} - {response_text[:200]}...")
+            if outcome == 'ok':
+                logger.info(f"API调用成功，返回内容长度: {len(parsed_result.get('content') or '')}")
+                return parsed_result
 
-                # 结果不明确时默认不自动重试，避免对有领卡副作用的接口造成重复领取；
-                # 仅在显式配置 max_retries > 0 时重试 5xx / 408。
-                if status_code >= 500 or status_code == 408:
-                    if retry_count < max_retries:
-                        wait_time = (retry_count + 1) * 2  # 递增等待时间: 2s, 4s, 6s
-                        logger.info(f"等待 {wait_time} 秒后重试 API 卡券请求...")
-                        await asyncio.sleep(wait_time)
-                        return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1)
-                    logger.warning("API返回结果不明确，不自动重试以避免重复领取，请先核对上游发卡状态")
+            if outcome == 'pending':
+                logger.info(
+                    f"API卡券返回等待态(pending)，不发消息不确认发货也不重试: "
+                    f"rule_id={rule.get('id')}, message={redact_secret(parsed_result.get('message'), secret_token)}"
+                )
+                return parsed_result
 
-                return None
+            if outcome == 'unknown':
+                safe_preview = redact_secret(response_text[:200], secret_token)
+                logger.warning(f"API调用结果不确定: HTTP {status_code} - {safe_preview}...")
+                if parsed_result.get('retryable') and retry_count < max_retries:
+                    wait_time = (retry_count + 1) * 2
+                    logger.info(f"等待 {wait_time} 秒后重试 API 卡券请求...")
+                    await asyncio.sleep(wait_time)
+                    return await self._fetch_api_card_result(
+                        rule,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        spec_name=spec_name,
+                        spec_value=spec_value,
+                        retry_count=retry_count + 1,
+                        delivery_trigger=effective_trigger,
+                        delivery_context=ctx,
+                    )
+                logger.warning("API返回结果不明确，不自动重试以避免重复领取，请先核对上游发卡状态")
+                return parsed_result
+
+            safe_preview = redact_secret(response_text[:200], secret_token)
+            logger.warning(
+                f"API调用失败({parsed_result.get('error_code')}): HTTP {status_code} - {safe_preview}..."
+            )
+            return parsed_result
 
         except (asyncio.TimeoutError, aiohttp.ClientError) as e:
             error_kind = type(e).__name__
-            logger.warning(f"API调用网络/超时异常({error_kind}): {self._safe_str(e)}")
+            safe_err = redact_secret(self._safe_str(e), secret_token)
+            logger.warning(f"API调用网络/超时异常({error_kind}): {safe_err}")
 
             configured_max_retries = 0
             try:
@@ -13045,16 +13282,59 @@ class XianyuLive:
                 configured_max_retries = 0
 
             if retry_count < configured_max_retries:
-                wait_time = (retry_count + 1) * 2  # 递增等待时间
+                wait_time = (retry_count + 1) * 2
                 logger.info(f"等待 {wait_time} 秒后重试 API 卡券请求...")
                 await asyncio.sleep(wait_time)
-                return await self._get_api_card_content(rule, order_id, item_id, buyer_id, spec_name, spec_value, retry_count + 1)
-            logger.error(f"API调用结果不明确({error_kind})，已停止自动重试以避免重复领取: {self._safe_str(e)}")
-            return None
+                return await self._fetch_api_card_result(
+                    rule,
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    spec_name=spec_name,
+                    spec_value=spec_value,
+                    retry_count=retry_count + 1,
+                    delivery_trigger=effective_trigger,
+                    delivery_context=ctx,
+                )
+            logger.error(f"API调用结果不明确({error_kind})，已停止自动重试以避免重复领取: {safe_err}")
+            return _err(
+                'unknown',
+                f'API_{error_kind.upper()}',
+                f'调用第三方 API 卡券超时或网络异常({error_kind})，结果不确定，请先核对上游发卡状态',
+            )
 
         except Exception as e:
-            logger.error(f"API调用异常: {self._safe_str(e)}")
-            return None
+            safe_err = redact_secret(self._safe_str(e), secret_token)
+            logger.error(f"API调用异常: {safe_err}")
+            return _err('failed', 'API_CALL_EXCEPTION', f'调用第三方 API 卡券异常: {safe_err}')
+
+    async def _get_api_card_content(
+        self,
+        rule,
+        order_id=None,
+        item_id=None,
+        buyer_id=None,
+        spec_name=None,
+        spec_value=None,
+        retry_count=0,
+        delivery_trigger='auto',
+        delivery_context=None,
+    ):
+        """兼容旧调用入口：返回 API 卡券内容字符串，非成功态返回 None。"""
+        result = await self._fetch_api_card_result(
+            rule,
+            order_id=order_id,
+            item_id=item_id,
+            buyer_id=buyer_id,
+            spec_name=spec_name,
+            spec_value=spec_value,
+            retry_count=retry_count,
+            delivery_trigger=delivery_trigger,
+            delivery_context=delivery_context,
+        )
+        if result.get('outcome') == 'ok':
+            return result.get('content')
+        return None
 
     async def _get_yifan_api_card_content(self, rule, order_id=None, item_id=None, buyer_id=None, chat_id=None):
         """调用亦凡卡劵API获取内容"""
@@ -13360,96 +13640,107 @@ class XianyuLive:
             logger.error(f"询问充值账号异常: {self._safe_str(e)}")
             return None
 
-    async def _replace_api_dynamic_params(self, params, order_id=None, item_id=None, buyer_id=None, spec_name=None, spec_value=None):
-        """替换API请求参数中的动态参数"""
+    async def _build_api_dynamic_param_mapping(
+        self,
+        order_id=None,
+        item_id=None,
+        buyer_id=None,
+        spec_name=None,
+        spec_value=None,
+        delivery_trigger='auto',
+        delivery_context=None,
+    ):
+        """构建 API 卡券白名单占位符映射（包含服务端可信触发来源与受控外部标识）。"""
+        from utils.external_delivery import normalize_delivery_trigger
+
+        order_info = None
+        item_info = None
+
+        if order_id:
+            try:
+                from db_manager import db_manager
+                order_info = db_manager.get_order_by_id(order_id)
+                if not order_info:
+                    order_detail = await self.fetch_order_detail_info(order_id, item_id, buyer_id)
+                    if order_detail:
+                        order_info = order_detail
+            except Exception as e:
+                logger.warning(f"获取订单信息失败: {self._safe_str(e)}")
+
+        if item_id:
+            try:
+                from db_manager import db_manager
+                item_info = db_manager.get_item_info(self.cookie_id, item_id)
+            except Exception as e:
+                logger.warning(f"获取商品信息失败: {self._safe_str(e)}")
+
+        ctx = delivery_context if isinstance(delivery_context, dict) else {}
+        param_mapping = {
+            'order_id': order_id or '',
+            'item_id': item_id or '',
+            'buyer_id': buyer_id or '',
+            'cookie_id': self.cookie_id or '',
+            'spec_name': spec_name or '',
+            'spec_value': spec_value or '',
+            'timestamp': str(int(time.time())),
+            'delivery_trigger': normalize_delivery_trigger(delivery_trigger, default='auto'),
+            'delivery_request_id': str(ctx.get('delivery_request_id') or ''),
+            'idempotency_key': str(ctx.get('idempotency_key') or ''),
+        }
+        if ctx.get('delivery_token') is not None:
+            param_mapping['delivery_token'] = str(ctx.get('delivery_token') or '')
+
+        if order_info:
+            param_mapping.update({
+                'order_amount': str(order_info.get('amount', '')),
+                'order_quantity': str(order_info.get('quantity', '')),
+            })
+
+        if item_info:
+            item_detail = item_info.get('item_detail', '')
+            if item_detail:
+                try:
+                    import json
+                    detail_data = json.loads(item_detail)
+                    if isinstance(detail_data, dict) and 'detail' in detail_data:
+                        item_detail = detail_data['detail']
+                except (json.JSONDecodeError, TypeError):
+                    pass
+            param_mapping['item_detail'] = item_detail
+
+        return param_mapping
+
+    async def _replace_api_dynamic_params(
+        self,
+        params,
+        order_id=None,
+        item_id=None,
+        buyer_id=None,
+        spec_name=None,
+        spec_value=None,
+        delivery_trigger='auto',
+        delivery_context=None,
+    ):
+        """替换API请求参数中的白名单动态占位符（不记录敏感值日志）。"""
+        from utils.external_delivery import render_controlled_placeholders
+
         try:
             if not params or not isinstance(params, dict):
                 return params
 
-            # 获取订单和商品信息
-            order_info = None
-            item_info = None
+            param_mapping = await self._build_api_dynamic_param_mapping(
+                order_id=order_id,
+                item_id=item_id,
+                buyer_id=buyer_id,
+                spec_name=spec_name,
+                spec_value=spec_value,
+                delivery_trigger=delivery_trigger,
+                delivery_context=delivery_context,
+            )
 
-            # 如果有订单ID，获取订单信息
-            if order_id:
-                try:
-                    from db_manager import db_manager
-                    # 尝试从数据库获取订单信息
-                    order_info = db_manager.get_order_by_id(order_id)
-                    if not order_info:
-                        # 如果数据库中没有，尝试通过API获取
-                        order_detail = await self.fetch_order_detail_info(order_id, item_id, buyer_id)
-                        if order_detail:
-                            order_info = order_detail
-                            logger.warning(f"通过API获取到订单信息: {order_id}")
-                        else:
-                            logger.warning(f"无法获取订单信息: {order_id}")
-                    else:
-                        logger.warning(f"从数据库获取到订单信息: {order_id}")
-                except Exception as e:
-                    logger.warning(f"获取订单信息失败: {self._safe_str(e)}")
-
-            # 如果有商品ID，获取商品信息
-            if item_id:
-                try:
-                    from db_manager import db_manager
-                    item_info = db_manager.get_item_info(self.cookie_id, item_id)
-                    if item_info:
-                        logger.warning(f"从数据库获取到商品信息: {item_id}")
-                    else:
-                        logger.warning(f"无法获取商品信息: {item_id}")
-                except Exception as e:
-                    logger.warning(f"获取商品信息失败: {self._safe_str(e)}")
-
-            # 构建参数映射
-            param_mapping = {
-                'order_id': order_id or '',
-                'item_id': item_id or '',
-                'buyer_id': buyer_id or '',
-                'cookie_id': self.cookie_id or '',
-                'spec_name': spec_name or '',
-                'spec_value': spec_value or '',
-                'timestamp': str(int(time.time())),
-            }
-
-            # 从订单信息中提取参数
-            if order_info:
-                param_mapping.update({
-                    'order_amount': str(order_info.get('amount', '')),
-                    'order_quantity': str(order_info.get('quantity', '')),
-                })
-
-            # 从商品信息中提取参数
-            if item_info:
-                # 处理商品详情，如果是JSON字符串则提取detail字段
-                item_detail = item_info.get('item_detail', '')
-                if item_detail:
-                    try:
-                        # 尝试解析JSON
-                        import json
-                        detail_data = json.loads(item_detail)
-                        if isinstance(detail_data, dict) and 'detail' in detail_data:
-                            item_detail = detail_data['detail']
-                    except (json.JSONDecodeError, TypeError):
-                        # 如果不是JSON或解析失败，使用原始字符串
-                        pass
-
-                param_mapping.update({
-                    'item_detail': item_detail,
-                })
-
-            # 递归替换参数
-            replaced_params = self._recursive_replace_params(params, param_mapping)
-
-            # 记录替换的参数
-            replaced_keys = []
-            for key, value in replaced_params.items():
-                if isinstance(value, str) and '{' in str(params.get(key, '')):
-                    replaced_keys.append(key)
-
-            if replaced_keys:
-                logger.info(f"API动态参数替换完成，替换的参数: {replaced_keys}")
-                logger.warning(f"参数映射: {param_mapping}")
+            replaced_params, replaced_placeholders = render_controlled_placeholders(params, param_mapping)
+            if replaced_placeholders:
+                logger.info(f"API动态参数替换完成，命中的占位符: {replaced_placeholders}")
 
             return replaced_params
 

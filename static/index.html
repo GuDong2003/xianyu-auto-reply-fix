@@ -5430,11 +5430,11 @@
                   <button type="button" class="btn btn-outline-primary ai-test-btn" onclick="testAIReply()">
                     <i class="bi bi-play me-1"></i>测试AI回复
                   </button>
-                  <small class="form-text text-muted">使用当前配置发起一次模拟请求，用于快速校验效果</small>
+                  <small class="form-text text-muted">使用当前表单配置发起一次模拟请求（不会自动保存），用于快速校验效果</small>
                 </div>
 
                 <div id="testResult" class="ai-test-result mt-3" style="display: none;">
-                  <div class="alert alert-info mb-0">
+                  <div id="testResultAlert" class="alert alert-info mb-0">
                     <div class="fw-semibold mb-2"><i class="bi bi-chat-left-quote me-1"></i>AI回复结果</div>
                     <div id="testReplyContent"></div>
                   </div>

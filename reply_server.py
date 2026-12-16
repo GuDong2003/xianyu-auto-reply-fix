@@ -33,7 +33,7 @@ import cookie_manager
 from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
-from ai_reply_engine import ai_reply_engine
+from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -11640,7 +11640,8 @@ def delete_ai_config_preset(
 
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """测试AI回复功能"""
+    """测试AI回复功能（支持携带弹窗未保存表单参数进行内存态试跑，不落库）"""
+    effective_settings: Optional[dict] = None
     try:
         cookie_id = _ensure_cookie_access(cookie_id, current_user)
         # 检查账号是否存在
@@ -11650,19 +11651,27 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if cookie_id not in cookie_manager.manager.cookies:
             raise HTTPException(status_code=404, detail='账号不存在')
 
-        # 检查是否启用AI回复
-        if not ai_reply_engine.is_ai_enabled(cookie_id):
-            raise HTTPException(status_code=400, detail='该账号未启用AI回复')
+        raw_settings_override = test_data.get('settings') if isinstance(test_data, dict) else None
+        if raw_settings_override is not None:
+            if not isinstance(raw_settings_override, dict):
+                raise HTTPException(status_code=400, detail='测试配置参数格式无效')
+            effective_settings = ai_reply_engine._merge_settings(cookie_id, raw_settings_override)
+            if not effective_settings.get('ai_enabled'):
+                raise HTTPException(status_code=400, detail='该账号未启用AI回复')
+        else:
+            # 未携带表单配置时兼容沿用已保存配置
+            if not ai_reply_engine.is_ai_enabled(cookie_id):
+                raise HTTPException(status_code=400, detail='该账号未启用AI回复')
 
         # 构造测试数据
-        test_message = test_data.get('message', '你好')
+        test_message = str(test_data.get('message') or '').strip() or '你好'
         test_item_info = {
             'title': test_data.get('item_title', '测试商品'),
             'price': test_data.get('item_price', 100),
             'desc': test_data.get('item_desc', '这是一个测试商品')
         }
 
-        # 生成测试回复（跳过去抖等待）
+        # 生成测试回复（跳过去抖等待、不写入会话历史、透传脱敏错误摘要）
         reply = ai_reply_engine.generate_reply(
             message=test_message,
             item_info=test_item_info,
@@ -11670,7 +11679,10 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             cookie_id=cookie_id,
             user_id="test_user",
             item_id="test_item",
-            skip_wait=True
+            skip_wait=True,
+            settings_override=effective_settings,
+            raise_on_error=True,
+            persist_conversation=False,
         )
 
         if reply:
@@ -11678,11 +11690,14 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         else:
             raise HTTPException(status_code=400, detail="AI回复生成失败")
 
+    except AIReplyGenerationError as e:
+        raise HTTPException(status_code=400, detail=e.user_message)
     except HTTPException:
         raise
     except Exception as e:
-        logger.error(f"测试AI回复异常: {e}")
-        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
+        safe_err = ai_reply_engine._sanitize_error_text(e, effective_settings)
+        logger.error(f"测试AI回复异常: {safe_err}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {safe_err}")
 
 
 # ==================== 日志管理API ====================

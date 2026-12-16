@@ -7050,6 +7050,50 @@ async function clearDefaultReplyRecords(accountId) {
 
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
+let _aiConfigInitialSnapshot = '';
+
+function _parseSafeInt(value, fallback) {
+    const parsed = parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+// 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
+function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
+    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    let modelName = modelSelect.value;
+
+    if (modelName === 'custom') {
+        const customModelName = (customModelInput.value || '').trim();
+        if (validateCustomModel && !customModelName) {
+            showToast('请输入自定义模型名称', 'warning');
+            return null;
+        }
+        modelName = customModelName;
+    }
+
+    const promptsObj = {};
+    const priceVal = (document.getElementById('promptPrice').value || '').trim();
+    const techVal = (document.getElementById('promptTech').value || '').trim();
+    const defaultVal = (document.getElementById('promptDefault').value || '').trim();
+    if (priceVal) promptsObj.price = priceVal;
+    if (techVal) promptsObj.tech = techVal;
+    if (defaultVal) promptsObj.default = defaultVal;
+    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
+
+    return {
+        ai_enabled: enabled,
+        model_name: modelName,
+        api_key: document.getElementById('aiApiKey').value,
+        base_url: (document.getElementById('aiBaseUrl').value || '').trim(),
+        api_type: document.getElementById('aiApiType').value,
+        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent').value, 10),
+        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount').value, 100),
+        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds').value, 3),
+        custom_prompts: customPromptsJson
+    };
+}
 
 // 配置AI回复
 async function configAIReply(accountId) {
@@ -7100,6 +7144,14 @@ async function configAIReply(accountId) {
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
 
+    // 重置旧的测试结果区，避免串号显示
+    const testResult = document.getElementById('testResult');
+    if (testResult) testResult.style.display = 'none';
+
+    // 记录打开弹窗时的已保存配置快照，用于测试成功后提醒保存未落库修改
+    const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
+    _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
+
     // 切换设置显示状态
     toggleAIReplySettings();
     updateApiUrlPreview();
@@ -7116,42 +7168,64 @@ async function configAIReply(accountId) {
     }
 }
 
-// 更新API请求地址预览
+// 更新API请求地址预览（与后端 URL 归一化规则保持一致）
 function updateApiUrlPreview() {
-    const baseUrl = (document.getElementById('aiBaseUrl').value || '').replace(/\/+$/, '');
+    const rawUrl = (document.getElementById('aiBaseUrl').value || '').trim();
     const apiType = document.getElementById('aiApiType').value;
     const preview = document.getElementById('apiUrlPreview');
-    if (!preview || !baseUrl) {
+    if (!preview || !rawUrl) {
         if (preview) preview.textContent = '';
         return;
     }
 
-    const pathMap = {
-        'openai':           '/v1/chat/completions',
-        'openai_responses': '/v1/responses',
-        'anthropic':        '/v1/messages',
+    const qIdx = rawUrl.indexOf('?');
+    const baseWithoutQuery = (qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl).replace(/\/+$/, '');
+    const querySuffix = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+
+    // 自动识别 DashScope 应用模式（/apps/{app_id}）
+    if (!apiType && baseWithoutQuery.includes('dashscope.aliyuncs.com') && baseWithoutQuery.includes('/apps/')) {
+        const appId = baseWithoutQuery.split('/apps/').pop().split('/')[0];
+        if (appId) {
+            preview.textContent = `请求端点预览: https://dashscope.aliyuncs.com/api/v1/apps/${appId}/completion`;
+            return;
+        }
+    }
+
+    const suffixMap = {
+        'openai':           '/chat/completions',
+        'openai_responses': '/responses',
+        'anthropic':        '/messages',
         'azure_openai':     '/chat/completions',
-        'ollama':           '/v1/chat/completions',
+        'ollama':           '/chat/completions',
         'gemini':           '',
     };
 
-    let path = pathMap[apiType];
-    if (path === undefined) {
+    let suffix = suffixMap[apiType];
+    if (suffix === undefined) {
         // 自动识别 — 默认 chat/completions
-        path = '/v1/chat/completions';
+        suffix = '/chat/completions';
     }
 
-    if (!path) {
+    if (!suffix) {
         // Gemini 地址格式特殊，不追加路径
-        preview.textContent = '请求端点预览: ' + baseUrl;
+        preview.textContent = '请求端点预览: ' + rawUrl;
     } else if (apiType === 'azure_openai') {
         // Azure 不自动加 /v1
-        const url = baseUrl.includes('/chat/completions') ? baseUrl : baseUrl + path;
+        const url = baseWithoutQuery.toLowerCase().includes('/chat/completions')
+            ? baseWithoutQuery + querySuffix
+            : baseWithoutQuery + suffix + querySuffix;
         preview.textContent = '请求端点预览: ' + url;
     } else {
-        const base = baseUrl.endsWith('/v1') ? baseUrl : baseUrl + '/v1';
-        const suffix = path.replace('/v1', '');
-        preview.textContent = '请求端点预览: ' + base + suffix;
+        const lowerBase = baseWithoutQuery.toLowerCase();
+        let finalBase;
+        if (lowerBase.endsWith(suffix)) {
+            finalBase = baseWithoutQuery;
+        } else if (/\/v\d+$/i.test(baseWithoutQuery)) {
+            finalBase = baseWithoutQuery + suffix;
+        } else {
+            finalBase = baseWithoutQuery + '/v1' + suffix;
+        }
+        preview.textContent = '请求端点预览: ' + finalBase + querySuffix;
     }
 }
 
@@ -7190,41 +7264,13 @@ async function saveAIReplyConfig() {
         return;
         }
     }
-// 获取模型名称
-    let modelName = document.getElementById('aiModelName').value;
-    if (modelName === 'custom') {
-        const customModelName = document.getElementById('customModelName').value.trim();
-        if (!customModelName) {
-        showToast('请输入自定义模型名称', 'warning');
+    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!settings) {
         return;
-        }
-        modelName = customModelName;
     }
-    // 从三个文本框组装自定义提示词 JSON
-    const promptsObj = {};
-    const priceVal = document.getElementById('promptPrice').value.trim();
-    const techVal = document.getElementById('promptTech').value.trim();
-    const defaultVal = document.getElementById('promptDefault').value.trim();
-    if (priceVal) promptsObj.price = priceVal;
-    if (techVal) promptsObj.tech = techVal;
-    if (defaultVal) promptsObj.default = defaultVal;
-    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
-
-    // 构建设置对象
-    const settings = {
-        ai_enabled: enabled,
-        model_name: modelName,
-        api_key: document.getElementById('aiApiKey').value,
-        base_url: document.getElementById('aiBaseUrl').value,
-        api_type: document.getElementById('aiApiType').value,
-        max_discount_percent: parseInt(document.getElementById('maxDiscountPercent').value),
-        max_discount_amount: parseInt(document.getElementById('maxDiscountAmount').value),
-        max_bargain_rounds: parseInt(document.getElementById('maxBargainRounds').value),
-        custom_prompts: customPromptsJson
-    };
 
     // 保存设置
-    const response = await fetch(`${apiBase}/ai-reply-settings/${accountId}`, {
+    const response = await fetch(`${apiBase}/ai-reply-settings/${encodeURIComponent(accountId)}`, {
         method: 'PUT',
         headers: {
         'Content-Type': 'application/json',
@@ -7234,6 +7280,7 @@ async function saveAIReplyConfig() {
     });
 
     if (response.ok) {
+        _aiConfigInitialSnapshot = JSON.stringify(settings);
         const pauseResponse = await fetch(`${apiBase}/cookies/${encodeURIComponent(accountId)}/ai-manual-pause`, {
             method:'PUT',headers:{'Content-Type':'application/json','Authorization':`Bearer ${authToken}`},
             body:JSON.stringify({enabled:document.getElementById('aiManualPauseEnabled').checked,minutes:Number(document.getElementById('aiManualPauseMinutes').value)})
@@ -7256,11 +7303,44 @@ async function saveAIReplyConfig() {
     }
 }
 
-// 测试AI回复
+// 从响应体中提取可读错误详情（兼容 FastAPI JSON detail 与纯文本）
+async function _extractErrorMessage(response) {
+    const rawText = await response.text();
+    if (!rawText) {
+        return `请求失败（HTTP ${response.status}）`;
+    }
+    try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed.detail === 'string' && parsed.detail.trim()) {
+            return parsed.detail.trim();
+        }
+        if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+            return parsed.message.trim();
+        }
+    } catch (_) {
+        // 非 JSON 响应直接退回原文
+    }
+    return rawText.trim();
+}
+
+// 测试AI回复（直接携带当前弹窗未保存表单参数进行内存态试跑）
 async function testAIReply() {
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
-    if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中...'; }
+    if (testBtn) {
+        testBtn.disabled = true;
+        testBtn.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>测试中...';
+    }
+
+    const testResult = document.getElementById('testResult');
+    const testResultAlert = document.getElementById('testResultAlert') || (testResult ? testResult.querySelector('.alert') : null);
+    const testReplyContent = document.getElementById('testReplyContent');
+
+    const setAlertVariant = (variant) => {
+        if (!testResultAlert) return;
+        testResultAlert.classList.remove('alert-info', 'alert-success', 'alert-danger');
+        testResultAlert.classList.add(variant);
+    };
 
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
@@ -7272,22 +7352,27 @@ async function testAIReply() {
         return;
     }
 
-    // 构建测试数据
+    const currentSettings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!currentSettings) {
+        return;
+    }
+
+    // 构建测试数据（携带当前弹窗表单配置）
     const testData = {
         message: testMessage,
         item_title: '测试商品',
         item_price: parseFloat(testItemPrice) || 100,
-        item_desc: '这是一个用于测试AI回复功能的商品'
+        item_desc: '这是一个用于测试AI回复功能的商品',
+        settings: currentSettings
     };
 
     // 显示加载状态
-    const testResult = document.getElementById('testResult');
-    const testReplyContent = document.getElementById('testReplyContent');
+    setAlertVariant('alert-info');
     testResult.style.display = 'block';
-    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split"></i> 正在生成AI回复...';
+    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
 
     // 调用测试API
-    const response = await fetch(`${apiBase}/ai-reply-test/${accountId}`, {
+    const response = await fetch(`${apiBase}/ai-reply-test/${encodeURIComponent(accountId)}`, {
         method: 'POST',
         headers: {
         'Content-Type': 'application/json',
@@ -7298,21 +7383,50 @@ async function testAIReply() {
 
     if (response.ok) {
         const result = await response.json();
-        testReplyContent.innerHTML = result.reply;
-        showToast('AI回复测试成功', 'success');
+        setAlertVariant('alert-success');
+        testReplyContent.innerHTML = '';
+
+        const replyNode = document.createElement('div');
+        replyNode.style.whiteSpace = 'pre-wrap';
+        replyNode.textContent = result.reply || '';
+        testReplyContent.appendChild(replyNode);
+
+        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(currentSettings) !== _aiConfigInitialSnapshot;
+        if (hasUnsavedChanges) {
+            const unsavedHint = document.createElement('div');
+            unsavedHint.className = 'small text-muted mt-2 pt-2 border-top';
+            unsavedHint.textContent = '提示：当前表单有未保存修改，测试满意后请点击右下角「保存配置」生效。';
+            testReplyContent.appendChild(unsavedHint);
+        }
+        showToast(hasUnsavedChanges ? 'AI回复测试成功（别忘了点「保存配置」生效）' : 'AI回复测试成功', 'success');
     } else {
-        const error = await response.text();
-        testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${error}</span>`;
-        showToast(`测试失败: ${error}`, 'danger');
+        const errorMessage = await _extractErrorMessage(response);
+        setAlertVariant('alert-danger');
+        testReplyContent.innerHTML = '';
+        const errSpan = document.createElement('span');
+        errSpan.className = 'text-danger';
+        errSpan.textContent = `测试失败：${errorMessage}`;
+        testReplyContent.appendChild(errSpan);
+        showToast(`测试失败：${errorMessage}`, 'danger');
     }
 
     } catch (error) {
     console.error('测试AI回复失败:', error);
-    const testReplyContent = document.getElementById('testReplyContent');
-    testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${error.message}</span>`;
-    showToast('测试AI回复失败', 'danger');
+    setAlertVariant('alert-danger');
+    if (testResult) testResult.style.display = 'block';
+    if (testReplyContent) {
+        testReplyContent.innerHTML = '';
+        const errSpan = document.createElement('span');
+        errSpan.className = 'text-danger';
+        errSpan.textContent = `测试失败：${error.message || '网络请求异常'}`;
+        testReplyContent.appendChild(errSpan);
+    }
+    showToast(`测试AI回复失败：${error.message || '网络请求异常'}`, 'danger');
     } finally {
-    if (testBtn) { testBtn.disabled = false; testBtn.textContent = '测试回复'; }
+    if (testBtn) {
+        testBtn.disabled = false;
+        testBtn.innerHTML = '<i class="bi bi-play me-1"></i>测试AI回复';
+    }
     }
 }
 

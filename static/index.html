@@ -5408,6 +5408,19 @@
                   </small>
                 </div>
 
+                <div class="ai-autoreply-prompt-box mb-3">
+                  <div class="form-check form-switch mb-1">
+                    <input class="form-check-input" type="checkbox" id="aiUseItemChatHistoryAsPrompt" checked
+                           onchange="onTestItemSelectChange()">
+                    <label class="form-check-label fw-semibold" for="aiUseItemChatHistoryAsPrompt">
+                      将同商品历史聊天记录去噪后加入系统提示词
+                    </label>
+                  </div>
+                  <small class="form-text text-muted d-block">
+                    开启后，AI 会自动提取同一商品过往买家的有效问答与卖家真实答复（自动过滤寒暄、系统消息、卡密发货并脱敏隐私）注入系统提示词，帮助模型更准确理解商品上下文。
+                  </small>
+                </div>
+
                 <div class="ai-prompt-grid">
                   <div class="ai-prompt-card">
                     <div class="ai-prompt-head">

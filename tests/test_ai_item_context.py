@@ -3,12 +3,14 @@ import unittest
 
 from utils.ai_item_context import (
     build_ai_item_info,
+    build_item_chat_history_context,
     extract_item_fields_from_pc_detail,
     extract_sku_rows,
     format_ai_item_context,
     format_item_auto_reply_context,
     readable_description,
     resolve_item_bargain_policy,
+    sanitize_chat_text_for_prompt,
 )
 
 
@@ -173,6 +175,52 @@ class AIItemContextTests(unittest.TestCase):
         prompt = format_ai_item_context(info)
         self.assertIn('商品自动回复参考内容', prompt)
         self.assertIn('24小时自动发货', prompt)
+
+    def test_build_item_chat_history_context_denoises_redacts_and_prioritizes_manual(self):
+        messages = [
+            # 寒暄、系统消息、图片占位与未回答问题应被过滤
+            {'chat_id': 'c1', 'direction': 2, 'content_type': 1, 'content': '你好，在吗？'},
+            {'chat_id': 'c1', 'direction': 1, 'content_type': 1, 'content': '亲在的', 'reply_source': '手动'},
+            {'chat_id': 'c1', 'direction': 2, 'content_type': 2, 'content': '[图片]'},
+            {'chat_id': 'c1', 'direction': 2, 'content_type': 1, 'content': '[我已拍下，待付款]'},
+            # 有效问答1（AI答复）+ 手机号脱敏
+            {'chat_id': 'c1', 'direction': 2, 'content_type': 1, 'content': '这个耳机支持蓝牙5.3吗？联系13800138000'},
+            {'chat_id': 'c1', 'direction': 1, 'content_type': 1, 'content': '支持蓝牙5.3，开盖即连', 'reply_source': 'AI'},
+            # 敏感发货/卡密/网盘/地址/引流应过滤
+            {'chat_id': 'c1', 'direction': 2, 'content_type': 1, 'content': '广东省深圳市南山区科技园路88号'},
+            {'chat_id': 'c1', 'direction': 1, 'content_type': 1, 'content': '卡密是 ABCD-1234', 'reply_source': '手动'},
+            {'chat_id': 'c1', 'direction': 1, 'content_type': 1, 'content': '链接 https://pan.baidu.com/s/abc 提取码 1234', 'reply_source': '手动'},
+            {'chat_id': 'c1', 'direction': 1, 'content_type': 1, 'content': '加我微信 abc123 详聊', 'reply_source': '手动'},
+            # AI 兜底话术和默认/自动发货来源应过滤
+            {'chat_id': 'c2', 'direction': 2, 'content_type': 1, 'content': '有原装充电盒吗？'},
+            {'chat_id': 'c2', 'direction': 1, 'content_type': 1, 'content': '等等，这个我需要看一看', 'reply_source': 'AI'},
+            {'chat_id': 'c2', 'direction': 1, 'content_type': 1, 'content': '所有宝贝都可以拍', 'reply_source': '默认'},
+            # 有效问答2（人工答复，优先级应高于 c1 的 AI 答复）+ 邮箱和长数字编号脱敏
+            {'chat_id': 'c3', 'direction': 2, 'content_type': 1, 'content': '电池续航大概多久？邮箱 test@example.com'},
+            {'chat_id': 'c3', 'direction': 1, 'content_type': 1, 'content': '单次听歌约5小时，订单202612150001可查', 'reply_source': '手动'},
+            # 孤立未回复消息不应进入结果
+            {'chat_id': 'c4', 'direction': 2, 'content_type': 1, 'content': '发顺丰还是圆通？'},
+        ]
+        summary = build_item_chat_history_context(messages, max_pairs=8, max_chars=1200)
+        self.assertIn('电池续航大概多久', summary)
+        self.assertIn('单次听歌约5小时', summary)
+        self.assertIn('支持蓝牙5.3', summary)
+        self.assertIn('[手机号]', summary)
+        self.assertIn('[邮箱]', summary)
+        self.assertIn('[编号]', summary)
+        self.assertNotIn('13800138000', summary)
+        self.assertNotIn('test@example.com', summary)
+        self.assertNotIn('202612150001', summary)
+        self.assertNotIn('科技园路88号', summary)
+        self.assertNotIn('卡密', summary)
+        self.assertNotIn('pan.baidu.com', summary)
+        self.assertNotIn('加我微信', summary)
+        self.assertNotIn('等等，这个我需要看一看', summary)
+        self.assertNotIn('所有宝贝都可以拍', summary)
+        self.assertNotIn('发顺丰还是圆通', summary)
+        # 人工答复排序应靠前
+        self.assertLess(summary.index('电池续航大概多久'), summary.index('这个耳机支持蓝牙5.3吗'))
+        self.assertEqual(sanitize_chat_text_for_prompt('好的谢谢！'), '')
 
 
 if __name__ == '__main__':

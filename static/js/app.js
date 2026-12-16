@@ -7348,7 +7348,9 @@ function onTestItemSelectChange() {
     const isMultiSpec = Boolean(item.is_multi_spec);
     const bargainSummary = buildEffectiveBargainPolicySummary(selectedId, item.item_price);
     const useAutoReplyAsPrompt = Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked);
+    const useItemChatHistoryAsPrompt = Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked);
     const itemReplyPreview = typeof item.item_reply_preview === 'string' ? item.item_reply_preview.trim() : '';
+    const chatHistoryCount = Number(item.chat_history_count || 0);
 
     let html = `<div class="ai-test-context-preview-meta">`;
     html += `<span>商品：${escapeHtml(title)}</span>`;
@@ -7358,6 +7360,9 @@ function onTestItemSelectChange() {
     }
     if (item.has_item_reply) {
         html += `<span class="badge bg-info text-dark">已设商品自动回复</span>`;
+    }
+    if (chatHistoryCount > 0) {
+        html += `<span class="badge bg-light text-dark border">历史聊天 ${chatHistoryCount} 条</span>`;
     }
     html += `</div>`;
 
@@ -7377,6 +7382,9 @@ function onTestItemSelectChange() {
     if (useAutoReplyAsPrompt && itemReplyPreview) {
         const shortReply = itemReplyPreview.length > 200 ? `${itemReplyPreview.slice(0, 200)}...` : itemReplyPreview;
         html += `<div class="ai-test-context-preview-body mt-1">自动回复提示词参考：${escapeHtml(shortReply)}</div>`;
+    }
+    if (useItemChatHistoryAsPrompt && chatHistoryCount > 0) {
+        html += `<div class="ai-test-context-preview-body mt-1">历史问答参考：测试与正式回复时将自动去噪提取该商品历史问答加入系统提示词</div>`;
     }
 
     previewEl.innerHTML = html;
@@ -7459,6 +7467,7 @@ function collectAIReplyFormSettings() {
             items: aiBargainConfigState.items || {},
         }),
         use_auto_reply_as_prompt: Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked),
+        use_item_chat_history_as_prompt: Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked),
     };
 }
 
@@ -7511,6 +7520,8 @@ async function configAIReply(accountId) {
     if (bargainSearchInput) bargainSearchInput.value = '';
     const autoReplyPromptCheck = document.getElementById('aiUseAutoReplyAsPrompt');
     if (autoReplyPromptCheck) autoReplyPromptCheck.checked = Boolean(settings.use_auto_reply_as_prompt);
+    const itemChatHistoryCheck = document.getElementById('aiUseItemChatHistoryAsPrompt');
+    if (itemChatHistoryCheck) itemChatHistoryCheck.checked = settings.use_item_chat_history_as_prompt !== false;
 
     // 解析自定义提示词 JSON，填入三个独立文本框
     let prompts = {};

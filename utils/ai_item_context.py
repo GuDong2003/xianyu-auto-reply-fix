@@ -345,10 +345,181 @@ def format_item_auto_reply_context(item_reply_content: str = '', item_keywords=N
     return '\n\n'.join(sections)[:2500]
 
 
-def build_ai_item_info(raw, auto_reply_context=''):
+_NOISE_EXACT_MESSAGES = {
+    '在吗', '在么', '在不在', '在', '你好', '您好', '哈喽', 'hi', 'hello',
+    '好的', '好', '好哒', '好滴', '嗯', '嗯嗯', '哦', '哦哦', '行', '可以', 'ok',
+    '收到', '谢谢', '感谢', '谢了', '多谢', '没事', '不用', '好的谢谢', '知道了',
+    '明白', '了解', '已拍', '拍了', '已拍下', '拍好了', '还在吗', '在的', '亲在的',
+    '老板你好', '谢谢老板', '好的老板', '麻烦了', '辛苦了', '稍等', '等一下',
+}
+
+_NOISE_SUBSTRINGS = (
+    '我已拍下', '待付款', '待发货', '等待卖家发货', '等待你发货', '确认收货',
+    '交易关闭', '快给ta一个评价', '不想宝贝被砍价', 'ai正在帮你回复',
+    '小心假客服骗钱', '蚂蚁森林能量', '曝光卡', '商品信息近期有过变更',
+    '工作台通知', '钱款已原路退返', '我已小刀', '已成功小刀',
+    '等等，这个我需要看一看', '等等，这个问题我需要看看',
+    '卡密', '兑换码', '激活码', '提取码', 'pan.baidu.com', 'quark.cn',
+    'alipan.com', 'aliyundrive.com', '运单号', '快递单号', '收货地址',
+    '加我微信', '微信号', '加vx', '加v',
+)
+
+_IGNORED_REPLY_SOURCES = {'默认', '指定商品', '自动发货', '发货', '系统'}
+
+
+def _normalize_for_dedup(text: str) -> str:
+    return re.sub(r'[\s\.,!?;:~～，。！？；：、…\'\"“”‘’（）()【】\[\]]+', '', str(text or '').lower())
+
+
+def sanitize_chat_text_for_prompt(text: str) -> str:
+    """清洗并脱敏单条历史聊天文本；若为噪音、系统消息或敏感发货内容则返回空串。"""
+    cleaned = re.sub(r'\s+', ' ', str(text or '')).strip()
+    if not cleaned:
+        return ''
+    if re.fullmatch(r'\[[^\]]{1,40}\]', cleaned):
+        return ''
+    if re.fullmatch(r'[\W\d_]+', cleaned):
+        return ''
+    if len(cleaned) < 2:
+        return ''
+
+    lowered = cleaned.lower()
+    if any(token in lowered for token in _NOISE_SUBSTRINGS):
+        return ''
+    if any(p in cleaned for p in ('省', '市')) and any(a in cleaned for a in ('区', '县', '镇', '街', '路', '号')):
+        if len(cleaned) >= 10:
+            return ''
+
+    dedup_key = _normalize_for_dedup(cleaned)
+    if not dedup_key or dedup_key in _NOISE_EXACT_MESSAGES:
+        return ''
+
+    # 隐私脱敏：手机号、邮箱、10位及以上数字编号
+    redacted = re.sub(r'(?<!\d)1[3-9]\d{9}(?!\d)', '[手机号]', cleaned)
+    redacted = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[邮箱]', redacted)
+    redacted = re.sub(r'(?<!\d)\d{10,}(?!\d)', '[编号]', redacted)
+    return redacted[:220]
+
+
+def build_item_chat_history_context(messages: list, *, max_pairs: int = 8, max_chars: int = 1200) -> str:
+    """从按时间正序排列的同商品历史消息列表中提取去噪、脱敏且人工优先的问答摘要。"""
+    if not isinstance(messages, list) or not messages:
+        return ''
+
+    grouped = {}
+    for idx, msg in enumerate(messages):
+        if not isinstance(msg, dict):
+            continue
+        content_type = msg.get('content_type')
+        if content_type not in (None, 1, '1'):
+            continue
+
+        raw_direction = msg.get('direction')
+        if raw_direction in (1, '1', 2, '2'):
+            direction = int(raw_direction)
+        else:
+            role = str(msg.get('role') or '').strip().lower()
+            if role == 'user':
+                direction = 2
+            elif role == 'assistant':
+                direction = 1
+            else:
+                continue
+
+        reply_source = str(msg.get('reply_source') or '').strip()
+        if direction == 1 and reply_source in _IGNORED_REPLY_SOURCES:
+            continue
+
+        cleaned = sanitize_chat_text_for_prompt(msg.get('content', ''))
+        if not cleaned:
+            continue
+
+        chat_key = str(msg.get('chat_id') or '_default_').strip()
+        grouped.setdefault(chat_key, []).append({
+            'direction': direction,
+            'text': cleaned,
+            'is_manual': direction == 1 and reply_source == '手动',
+            'order_idx': idx,
+        })
+
+    qa_pairs = []
+    for chat_msgs in grouped.values():
+        buyer_parts = []
+        seller_parts = []
+        seller_manual = False
+        last_order = 0
+
+        def flush_pair():
+            if buyer_parts and seller_parts:
+                q_text = '；'.join(buyer_parts)[:240]
+                a_text = '；'.join(seller_parts)[:280]
+                qa_pairs.append({
+                    'q': q_text,
+                    'a': a_text,
+                    'is_manual': seller_manual,
+                    'order_idx': last_order,
+                })
+
+        for entry in chat_msgs:
+            if entry['direction'] == 2:
+                if seller_parts:
+                    flush_pair()
+                    buyer_parts = []
+                    seller_parts = []
+                    seller_manual = False
+                if not buyer_parts or buyer_parts[-1] != entry['text']:
+                    buyer_parts.append(entry['text'])
+            else:
+                if not buyer_parts:
+                    continue
+                if not seller_parts or seller_parts[-1] != entry['text']:
+                    seller_parts.append(entry['text'])
+                if entry['is_manual']:
+                    seller_manual = True
+                last_order = entry['order_idx']
+        flush_pair()
+
+    if not qa_pairs:
+        return ''
+
+    # 人工真实回复优先，其次按最近时间排序
+    qa_pairs.sort(key=lambda item: (1 if item['is_manual'] else 0, item['order_idx']), reverse=True)
+
+    selected_blocks = []
+    seen_pairs = set()
+    seen_answers = set()
+    total_chars = 0
+
+    for pair in qa_pairs:
+        norm_q = _normalize_for_dedup(pair['q'])
+        norm_a = _normalize_for_dedup(pair['a'])
+        if not norm_q or not norm_a:
+            continue
+        if (norm_q, norm_a) in seen_pairs:
+            continue
+        if norm_a in seen_answers:
+            continue
+
+        block = f"- 买家问：{pair['q']}\n  卖家答：{pair['a']}"
+        extra_len = len(block) + (1 if selected_blocks else 0)
+        if selected_blocks and total_chars + extra_len > max_chars:
+            continue
+
+        seen_pairs.add((norm_q, norm_a))
+        seen_answers.add(norm_a)
+        selected_blocks.append(block)
+        total_chars += extra_len
+        if len(selected_blocks) >= max_pairs:
+            break
+
+    return '\n'.join(selected_blocks)
+
+
+def build_ai_item_info(raw, auto_reply_context='', item_chat_history_context=''):
     raw = raw or {}
     detail = raw.get('item_detail')
     merged_auto_reply = str(auto_reply_context or raw.get('auto_reply_context') or '').strip()[:2500]
+    merged_chat_history = str(item_chat_history_context or raw.get('item_chat_history_context') or '').strip()[:1500]
     return {
         'title': str(raw.get('item_title') or '未知商品')[:200],
         'price': raw.get('item_price') if raw.get('item_price') not in (None, '') else '未知',
@@ -357,6 +528,7 @@ def build_ai_item_info(raw, auto_reply_context=''):
         'sku_rows': extract_sku_rows(detail),
         'is_multi_spec': bool(raw.get('is_multi_spec')),
         'auto_reply_context': merged_auto_reply,
+        'item_chat_history_context': merged_chat_history,
     }
 
 

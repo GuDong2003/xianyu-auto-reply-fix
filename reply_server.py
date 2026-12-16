@@ -11366,11 +11366,17 @@ def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_
                     reply_map[rid] = content
         except Exception:
             pass
+        chat_counts = {}
+        try:
+            chat_counts = db_manager.get_item_chat_counts_by_cookie(cookie_id)
+        except Exception:
+            chat_counts = {}
         for item in items:
             rid = str(item.get('item_id') or '').strip()
             preview = reply_map.get(rid, '')
             item['has_item_reply'] = bool(preview)
             item['item_reply_preview'] = preview[:300]
+            item['chat_history_count'] = int(chat_counts.get(rid, 0) or 0)
         return {"items": items}
     except HTTPException:
         raise
@@ -11477,6 +11483,7 @@ class AIReplySettings(BaseModel):
     custom_prompts: str = ""
     bargain_config: Any = ""
     use_auto_reply_as_prompt: bool = False
+    use_item_chat_history_as_prompt: bool = True
 
 
 class AIConfigPreset(BaseModel):
@@ -11558,6 +11565,7 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         else:
             settings_dict['bargain_config'] = str(raw_bargain or '')
         settings_dict['use_auto_reply_as_prompt'] = bool(settings_dict.get('use_auto_reply_as_prompt', False))
+        settings_dict['use_item_chat_history_as_prompt'] = bool(settings_dict.get('use_item_chat_history_as_prompt', True))
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
 
         if success:
@@ -11684,6 +11692,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 'custom_prompts',
                 'bargain_config',
                 'use_auto_reply_as_prompt',
+                'use_item_chat_history_as_prompt',
             ):
                 if key in draft_settings and draft_settings[key] is not None:
                     effective_settings[key] = draft_settings[key]
@@ -11693,6 +11702,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if isinstance(effective_settings.get('bargain_config'), dict):
             effective_settings['bargain_config'] = json.dumps(effective_settings['bargain_config'], ensure_ascii=False)
         effective_settings['use_auto_reply_as_prompt'] = bool(effective_settings.get('use_auto_reply_as_prompt', False))
+        effective_settings['use_item_chat_history_as_prompt'] = bool(effective_settings.get('use_item_chat_history_as_prompt', True))
 
         resolved_api_type = ai_reply_engine._resolve_api_type(effective_settings)
         if not str(effective_settings.get('model_name') or '').strip():
@@ -11704,6 +11714,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         test_message = str(test_data.get('message') or '你好').strip() or '你好'
         selected_item_id = str(test_data.get('item_id') or '').strip()
 
+        item_chat_history_context = ''
         if selected_item_id:
             item_info_raw = db_manager.get_item_info(cookie_id, selected_item_id)
             if not item_info_raw:
@@ -11712,7 +11723,15 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 db_manager.get_item_auto_reply_context(cookie_id, selected_item_id)
                 if effective_settings.get('use_auto_reply_as_prompt') else ''
             )
-            test_item_info = build_ai_item_info(item_info_raw, auto_reply_context=auto_reply_context)
+            item_chat_history_context = (
+                db_manager.get_item_chat_history_context(cookie_id, selected_item_id)
+                if effective_settings.get('use_item_chat_history_as_prompt') else ''
+            )
+            test_item_info = build_ai_item_info(
+                item_info_raw,
+                auto_reply_context=auto_reply_context,
+                item_chat_history_context=item_chat_history_context,
+            )
             effective_item_id = selected_item_id
         else:
             raw_price = test_data.get('item_price')
@@ -11723,7 +11742,12 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 'desc': str(test_data.get('item_desc') or '这是一个测试商品')[:2000],
                 'ai_prompt': str(test_data.get('ai_prompt') or '').strip()[:4000],
                 'auto_reply_context': str(test_data.get('auto_reply_context') or '').strip()[:2500],
+                'item_chat_history_context': (
+                    str(test_data.get('item_chat_history_context') or '').strip()[:1500]
+                    if effective_settings.get('use_item_chat_history_as_prompt') else ''
+                ),
             }
+            item_chat_history_context = test_item_info['item_chat_history_context']
             effective_item_id = "test_item"
 
         bargain_policy = resolve_item_bargain_policy(
@@ -11732,6 +11756,8 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             item_price=test_item_info.get('price'),
         )
         item_context = f"{format_ai_item_context(test_item_info)}\n议价策略: {bargain_policy['summary']}"
+        if item_chat_history_context:
+            item_context += f"\n同商品历史问答参考（注入系统提示词）:\n{item_chat_history_context}"
 
         # 无状态直测回复（不写对话记录、不要求已开启线上AI开关）
         reply = ai_reply_engine.generate_reply(
@@ -11753,6 +11779,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 "item_context": item_context,
                 "item_id": effective_item_id,
                 "bargain_policy": bargain_policy,
+                "item_chat_history_context": item_chat_history_context,
             }
         else:
             raise HTTPException(status_code=400, detail="AI回复生成失败，请检查模型、API地址与密钥配置")

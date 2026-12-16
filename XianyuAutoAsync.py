@@ -10682,14 +10682,25 @@ class XianyuLive:
 
             if has_valid_item_id:
                 try:
-                    ai_settings = db_manager.get_ai_reply_settings(self.cookie_id)
+                    ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+                    updated_fields = {}
                     if ai_settings.get('use_auto_reply_as_prompt'):
                         auto_reply_context = db_manager.get_item_auto_reply_context(self.cookie_id, effective_item_id)
                         if auto_reply_context:
-                            item_info = dict(item_info)
-                            item_info['auto_reply_context'] = auto_reply_context
+                            updated_fields['auto_reply_context'] = auto_reply_context
+                    if ai_settings.get('use_item_chat_history_as_prompt', True):
+                        item_chat_history_context = db_manager.get_item_chat_history_context(
+                            self.cookie_id,
+                            effective_item_id,
+                            exclude_chat_id=chat_id,
+                        )
+                        if item_chat_history_context:
+                            updated_fields['item_chat_history_context'] = item_chat_history_context
+                    if updated_fields:
+                        item_info = dict(item_info)
+                        item_info.update(updated_fields)
                 except Exception as auto_ctx_err:
-                    logger.debug(f"【{self.cookie_id}】加载商品自动回复提示词失败: {self._safe_str(auto_ctx_err)}")
+                    logger.debug(f"【{self.cookie_id}】加载商品自动回复/历史聊天提示词失败: {self._safe_str(auto_ctx_err)}")
 
             logger.info(
                 f"【{self.cookie_id}】AI上下文摘要: item_id={effective_item_id}, "
@@ -10697,6 +10708,7 @@ class XianyuLive:
                 f"desc_len={len(str(item_info.get('desc') or ''))}, "
                 f"ai_prompt_len={len(str(item_info.get('ai_prompt') or ''))}, "
                 f"auto_reply_len={len(str(item_info.get('auto_reply_context') or ''))}, "
+                f"item_chat_history_len={len(str(item_info.get('item_chat_history_context') or ''))}, "
                 f"sku_count={len(item_info.get('sku_rows') or [])}"
             )
 

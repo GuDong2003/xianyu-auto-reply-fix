@@ -394,6 +394,7 @@ class SendMessageSecurityTests(unittest.TestCase):
             'custom_prompts': '',
             'bargain_config': json.dumps(bargain_cfg, ensure_ascii=False),
             'use_auto_reply_as_prompt': True,
+            'use_item_chat_history_as_prompt': False,
         }
         with mock.patch.object(self.server.cookie_manager, 'manager', SimpleNamespace(cookies={'owned-account': 'c'})):
             put_res = self.client.put('/ai-reply-settings/owned-account', headers=self.headers(), json=payload)
@@ -402,7 +403,79 @@ class SendMessageSecurityTests(unittest.TestCase):
         self.assertEqual(get_res.status_code, 200)
         data = get_res.json()
         self.assertTrue(data['use_auto_reply_as_prompt'])
+        self.assertFalse(data['use_item_chat_history_as_prompt'])
         self.assertEqual(json.loads(data['bargain_config']), bargain_cfg)
+
+    def test_ai_test_and_system_prompt_inject_denoised_item_chat_history(self):
+        self.db.save_cookie('other-account', 'synthetic-other-cookie', self.other_id)
+        self.db.conn.execute('''INSERT OR REPLACE INTO item_info
+            (cookie_id, item_id, item_title, item_description, item_price)
+            VALUES ('owned-account', 'hist-item-1', '机械键盘', '87键红轴，支持蓝牙双模', '299')''')
+        # 插入同商品有效历史问答、噪音消息、其它商品消息与其它账号消息
+        self.db.save_chat_message('owned-account', 'hist-chat-1', 'buyer1', '买家1', '在吗', 1, None, 'hist-item-1', 2)
+        self.db.save_chat_message('owned-account', 'hist-chat-1', 'owned-account', 'owned-account', '亲在的', 1, None, 'hist-item-1', 1, '手动')
+        self.db.save_chat_message('owned-account', 'hist-chat-1', 'buyer1', '买家1', '轴体支持热插拔吗？', 1, None, 'hist-item-1', 2)
+        self.db.save_chat_message('owned-account', 'hist-chat-1', 'owned-account', 'owned-account', '支持全键热插拔，送拔轴器', 1, None, 'hist-item-1', 1, '手动')
+        self.db.save_chat_message('owned-account', 'hist-chat-1', 'owned-account', 'owned-account', '卡密是 XXXX-9999', 1, None, 'hist-item-1', 1, '手动')
+        self.db.save_chat_message('owned-account', 'hist-chat-2', 'buyer2', '买家2', '这是另一个商品的问题', 1, None, 'other-item-2', 2)
+        self.db.save_chat_message('owned-account', 'hist-chat-2', 'owned-account', 'owned-account', '这是另一个商品的答案', 1, None, 'other-item-2', 1, '手动')
+        self.db.save_chat_message('other-account', 'hist-chat-3', 'buyer3', '买家3', '他人账号问题', 1, None, 'hist-item-1', 2)
+        self.db.save_chat_message('other-account', 'hist-chat-3', 'other-account', 'other-account', '他人账号回答', 1, None, 'hist-item-1', 1, '手动')
+
+        items_res = self.client.get('/items/cookie/owned-account', headers=self.headers())
+        self.assertEqual(items_res.status_code, 200)
+        hist_item = next(i for i in items_res.json()['items'] if i['item_id'] == 'hist-item-1')
+        self.assertEqual(hist_item['chat_history_count'], 5)
+
+        draft_on = {
+            'model_name': 'gpt-4o-mini',
+            'api_key': 'sk-draft-test',
+            'base_url': 'https://api.openai.com/v1',
+            'api_type': 'openai',
+            'use_item_chat_history_as_prompt': True,
+        }
+        with mock.patch.object(self.server.ai_reply_engine, 'generate_reply', return_value='支持全键热插拔的') as generate:
+            res_on = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
+                'message': '能换轴吗',
+                'item_id': 'hist-item-1',
+                'draft_settings': draft_on,
+            })
+            self.assertEqual(res_on.status_code, 200)
+            body_on = res_on.json()
+            self.assertIn('轴体支持热插拔吗', body_on['item_chat_history_context'])
+            self.assertIn('支持全键热插拔，送拔轴器', body_on['item_chat_history_context'])
+            self.assertNotIn('卡密', body_on['item_chat_history_context'])
+            self.assertNotIn('另一个商品', body_on['item_chat_history_context'])
+            self.assertNotIn('他人账号', body_on['item_chat_history_context'])
+            self.assertIn('同商品历史问答参考', body_on['item_context'])
+            passed_info = generate.call_args.kwargs['item_info']
+            self.assertIn('支持全键热插拔，送拔轴器', passed_info['item_chat_history_context'])
+
+            # 验证系统提示词拼装确实包含去噪历史问答
+            built_messages = self.server.ai_reply_engine._build_messages(
+                message='能换轴吗',
+                item_info=passed_info,
+                settings=draft_on,
+                item_id='hist-item-1',
+                context=[],
+                conversation_rounds=1,
+                cookie_id='owned-account',
+                chat_id='active-chat-99',
+            )
+            system_prompt = built_messages[0]['content']
+            self.assertIn('同商品历史问答参考（已去噪脱敏）', system_prompt)
+            self.assertIn('支持全键热插拔，送拔轴器', system_prompt)
+
+            # 关闭开关后不应注入历史问答
+            draft_off = {**draft_on, 'use_item_chat_history_as_prompt': False}
+            res_off = self.client.post('/ai-reply-test/owned-account', headers=self.headers(), json={
+                'message': '能换轴吗',
+                'item_id': 'hist-item-1',
+                'draft_settings': draft_off,
+            })
+            self.assertEqual(res_off.status_code, 200)
+            self.assertEqual(res_off.json()['item_chat_history_context'], '')
+            self.assertEqual(generate.call_args.kwargs['item_info']['item_chat_history_context'], '')
 
     def test_channel_templates_validate_and_remain_user_scoped(self):
         import json

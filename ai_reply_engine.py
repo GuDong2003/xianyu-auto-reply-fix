@@ -71,7 +71,13 @@ class AIReplyEngine:
         model_name = settings.get('model_name', '').lower()
         return 'gemini' in model_name
     
-    def _build_unified_system_prompt(self, custom_prompts: dict, settings: dict, bargain_policy: Optional[dict] = None) -> str:
+    def _build_unified_system_prompt(
+        self,
+        custom_prompts: dict,
+        settings: dict,
+        bargain_policy: Optional[dict] = None,
+        item_chat_history_context: str = '',
+    ) -> str:
         """
         构建统一的系统提示词
         将意图判断和回复生成整合到一个提示词中
@@ -98,6 +104,15 @@ class AIReplyEngine:
 - **当前商品不支持议价（一口价）**：买家要求降价、优惠、抹零或打折时，必须礼貌婉拒并坚持当前标价。
 - 严禁给出任何优惠、折扣、返现或降价承诺。"""
 
+        history_section = ""
+        cleaned_history = str(item_chat_history_context or '').strip()
+        if cleaned_history:
+            history_section = f"""
+
+## 同商品历史问答参考（已去噪脱敏）
+以下为该商品过往买家咨询与卖家真实答复的去噪摘要，仅用于辅助理解商品细节、使用方式与常见疑问；价格、规格与议价必须严格以当前「商品信息」及「议价策略」为准，不得泄露任何历史买家信息：
+{cleaned_history}"""
+
         unified_prompt = f"""你是一位专业的电商客服AI助手。请根据用户消息和上下文，直接生成合适的回复。
 
 ## 核心原则
@@ -115,7 +130,7 @@ class AIReplyEngine:
 {tech_guide}
 
 ### 其他一般咨询（物流、售后、商品介绍等）
-{default_guide}
+{default_guide}{history_section}
 
 ## 特别注意
 - 用户只是问价格≠用户在砍价，正常回答价格即可
@@ -451,6 +466,7 @@ class AIReplyEngine:
         context: list,
         conversation_rounds: int,
         cookie_id: str,
+        chat_id: str = '',
     ) -> list:
         custom_prompts = self._parse_custom_prompts(settings.get('custom_prompts'))
         bargain_policy = resolve_item_bargain_policy(
@@ -458,10 +474,25 @@ class AIReplyEngine:
             item_id=item_id,
             item_price=(item_info or {}).get('price'),
         )
+
+        item_chat_history_context = ''
+        if settings.get('use_item_chat_history_as_prompt', True):
+            item_chat_history_context = str((item_info or {}).get('item_chat_history_context') or '').strip()
+            if not item_chat_history_context and self._is_valid_scope_item_id(item_id):
+                try:
+                    item_chat_history_context = db_manager.get_item_chat_history_context(
+                        cookie_id,
+                        item_id,
+                        exclude_chat_id=chat_id,
+                    )
+                except Exception as hist_err:
+                    logger.debug(f"【{cookie_id}】获取同商品历史问答失败: {hist_err}")
+
         system_prompt = self._build_unified_system_prompt(
             custom_prompts,
             settings,
             bargain_policy=bargain_policy,
+            item_chat_history_context=item_chat_history_context,
         )
 
         item_desc = format_ai_item_context(item_info or {})
@@ -471,6 +502,7 @@ class AIReplyEngine:
             f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
             f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
             f"has_auto_reply={bool((item_info or {}).get('auto_reply_context'))}, "
+            f"item_chat_history_len={len(item_chat_history_context)}, "
             f"allow_bargain={bargain_policy.get('allow_bargain')}, "
             f"sku_count={len((item_info or {}).get('sku_rows') or [])}"
         )
@@ -534,6 +566,7 @@ class AIReplyEngine:
                 context=[],
                 conversation_rounds=1,
                 cookie_id=cookie_id,
+                chat_id='',
             )
             return self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
 
@@ -592,6 +625,7 @@ class AIReplyEngine:
                     context=context,
                     conversation_rounds=conversation_rounds,
                     cookie_id=cookie_id,
+                    chat_id=chat_id,
                 )
                 reply = self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
 

@@ -3576,7 +3576,7 @@ class XianyuLive:
                 log_prefix=log_prefix,
             )
             normalized_status = str(status or 'failed').strip().lower()
-            if normalized_status not in {'success', 'failed', 'skipped'}:
+            if normalized_status not in {'success', 'failed', 'skipped', 'pending', 'unknown'}:
                 normalized_status = 'failed'
             db_manager.create_delivery_log(
                 user_id=self.user_id,
@@ -4963,17 +4963,24 @@ class XianyuLive:
                 delivery_steps = delivery_result.get('delivery_steps') or []
                 delivery_error = delivery_result.get('error')
                 delivery_outcome = delivery_result.get('outcome')
+                delivery_error_code = delivery_result.get('error_code')
                 delivery_meta = delivery_result
             else:
                 delivery_content = delivery_result
                 delivery_steps = []
                 delivery_error = None
                 delivery_outcome = None
+                delivery_error_code = None
                 delivery_meta = {}
 
             if not delivery_content:
-                if delivery_outcome in {'deferred', 'pending'}:
-                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                if delivery_outcome in {'deferred', 'pending'} or delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                    if delivery_outcome == 'pending':
+                        log_status = 'pending'
+                    elif delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                        log_status = 'unknown'
+                    else:
+                        log_status = 'skipped'
                     logger.info(f"【{self.cookie_id}】{source} 订单 {order_id} 发货已按规则等待/跳过: {delivery_error}")
                     self._record_delivery_log(
                         order_id=order_id,
@@ -4989,7 +4996,7 @@ class XianyuLive:
                     order_id=order_id,
                     item_id=item_id,
                     buyer_id=buyer_id,
-                    status='failed',
+                    status='unknown' if delivery_outcome == 'unknown' else 'failed',
                     reason=delivery_error or f'{source} 未匹配到发货内容',
                     channel='auto',
                     rule_meta=delivery_meta,
@@ -5857,6 +5864,7 @@ class XianyuLive:
                     delivery_content = delivery_result.get('content')
                     delivery_error = delivery_result.get('error')
                     delivery_outcome = delivery_result.get('outcome')
+                    delivery_error_code = delivery_result.get('error_code')
                     delivery_steps = delivery_result.get('delivery_steps') or []
                     delivery_rule_meta = {
                         'rule_id': delivery_result.get('rule_id'),
@@ -5878,6 +5886,7 @@ class XianyuLive:
                     delivery_content = delivery_result
                     delivery_error = None
                     delivery_outcome = None
+                    delivery_error_code = None
                     delivery_steps = []
                     delivery_rule_meta = {}
 
@@ -6014,8 +6023,13 @@ class XianyuLive:
                     )
                     
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] ✅ 简化消息自动发货完成')
-                elif delivery_outcome in {'deferred', 'pending'}:
-                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                elif delivery_outcome in {'deferred', 'pending'} or delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                    if delivery_outcome == 'pending':
+                        log_status = 'pending'
+                    elif delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                        log_status = 'unknown'
+                    else:
+                        log_status = 'skipped'
                     logger.info(f'[{msg_time}] 【{self.cookie_id}】[{msg_id}] 简化消息自动发货已按规则等待/跳过: {delivery_error}')
                     self._record_delivery_log(
                         order_id=order_id,
@@ -6032,7 +6046,7 @@ class XianyuLive:
                         order_id=order_id,
                         item_id=item_id,
                         buyer_id=user_id,
-                        status='failed',
+                        status='unknown' if delivery_outcome == 'unknown' else 'failed',
                         reason=delivery_error or '未找到匹配的发货规则或获取发货内容失败',
                         channel='auto',
                         rule_meta=delivery_rule_meta
@@ -6519,6 +6533,7 @@ class XianyuLive:
                                 delivery_content = delivery_result.get('content')
                                 delivery_error = delivery_result.get('error')
                                 delivery_outcome = delivery_result.get('outcome')
+                                delivery_error_code = delivery_result.get('error_code')
                                 delivery_steps = delivery_result.get('delivery_steps') or []
                                 rule_meta = {
                                     'success': True,
@@ -6541,11 +6556,17 @@ class XianyuLive:
                                 delivery_content = delivery_result
                                 delivery_error = None
                                 delivery_outcome = None
+                                delivery_error_code = None
                                 delivery_steps = []
 
                             if not delivery_content:
-                                if delivery_outcome in {'deferred', 'pending'}:
-                                    log_status = 'pending' if delivery_outcome == 'pending' else 'skipped'
+                                if delivery_outcome in {'deferred', 'pending'} or delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                                    if delivery_outcome == 'pending':
+                                        log_status = 'pending'
+                                    elif delivery_error_code == 'ORDER_NEEDS_REVIEW':
+                                        log_status = 'unknown'
+                                    else:
+                                        log_status = 'skipped'
                                     deferred_reason = delivery_error or '已跳过自动发货，等待后续触发'
                                     deferred_or_pending_count += 1
                                     self._record_delivery_log(
@@ -6567,12 +6588,14 @@ class XianyuLive:
                                     item_id=item_id,
                                     buyer_id=send_user_id,
                                     buyer_nick=send_user_name,
-                                    status='failed',
+                                    status='unknown' if delivery_outcome == 'unknown' else 'failed',
                                     reason=failure_reason,
                                     channel='auto',
                                     rule_meta=rule_meta
                                 )
                                 logger.warning(failure_reason)
+                                if delivery_outcome == 'unknown':
+                                    break
                                 continue
 
                             if not delivery_steps:
@@ -12204,6 +12227,25 @@ class XianyuLive:
 
             from db_manager import db_manager
 
+            # 跨触发入口统一待核查锁定：订单若存在尚未核查放行的外部不确定结果记录，
+            # 无论是延迟到达的付款自动触发、后台手动重试还是外部重试，均在订单锁内阻断再次领卡。
+            if order_id and getattr(self, 'user_id', None) is not None:
+                unresolved_review = db_manager.get_unresolved_external_delivery_review(self.user_id, order_id)
+                if unresolved_review:
+                    review_req_id = unresolved_review.get('delivery_request_id') or unresolved_review.get('id')
+                    review_block_msg = (
+                        f"订单存在尚未核查放行的外部不确定结果请求({review_req_id})，"
+                        f"已阻断{effective_trigger}触发重复领卡；请在后台核对上游状态并放行后再试"
+                    )
+                    logger.warning(f"{review_block_msg}: order_id={order_id}")
+                    return build_result(
+                        False,
+                        error=review_block_msg,
+                        match_mode_value='blocked_needs_manual_review',
+                        outcome='unknown',
+                        error_code='ORDER_NEEDS_REVIEW',
+                    )
+
             logger.info(f"开始自动发货检查: 商品ID={item_id}")
 
             # 获取商品详细信息
@@ -12647,6 +12689,28 @@ class XianyuLive:
                     logger.error(f"保存基本订单信息失败: {self._safe_str(db_e)}")
 
                 # 开始处理发货内容
+                if effective_trigger == 'external':
+                    from utils.external_delivery import EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES
+                    latest_order_for_claim = db_manager.get_order_by_id(order_id)
+                    if latest_order_for_claim is not None:
+                        normalized_claim_status = db_manager._normalize_order_status(
+                            latest_order_for_claim.get('order_status')
+                        )
+                        if normalized_claim_status not in EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES:
+                            status_block_msg = (
+                                f"订单当前状态({normalized_claim_status or 'unknown'})不满足外部首次发货条件，"
+                                f"仅允许已付款待发货(pending_ship)订单领卡发货"
+                            )
+                            logger.warning(f"{status_block_msg}: order_id={order_id}, rule_id={rule.get('id')}")
+                            return build_result(
+                                False,
+                                error=status_block_msg,
+                                matched_rule=rule,
+                                match_mode_value='blocked_order_status',
+                                outcome='failed',
+                                error_code='ORDER_STATUS_NOT_DELIVERABLE',
+                            )
+
                 logger.info(f"开始处理发货内容，规则: {rule['keyword']} -> {rule['card_name']} ({rule['card_type']})")
 
                 delivery_content = None

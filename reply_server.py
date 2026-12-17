@@ -15629,7 +15629,7 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                             'error_code': delivery_error_code,
                             'error': fail_reason,
                         })
-                        if delivery_outcome in {'blocked_trigger', 'pending'}:
+                        if delivery_outcome in {'blocked_trigger', 'pending', 'unknown'}:
                             break
 
                 ws = getattr(xianyu_instance, 'ws', None)
@@ -15859,11 +15859,13 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                             "message": pending_now[0].get('error') or "上游返回等待状态，尚未发货",
                         }
                     if unknown_now:
+                        first_unknown_code = unknown_now[0].get('error_code') or 'API_RESULT_UNKNOWN'
                         return {
                             "success": False,
                             "delivered": False,
+                            "blocked": first_unknown_code == 'ORDER_NEEDS_REVIEW',
                             "requires_manual_review": True,
-                            "error_code": unknown_now[0].get('error_code') or 'API_RESULT_UNKNOWN',
+                            "error_code": first_unknown_code,
                             "message": unknown_now[0].get('error') or "第三方卡券接口结果不确定，请先核对上游发卡状态",
                         }
 
@@ -16330,60 +16332,128 @@ async def external_deliver_order(
 
         async def _execute_external_delivery_on_manager_loop():
             async def _run_locked_external_delivery():
+                from utils.external_delivery import (
+                    EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES,
+                    EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES,
+                )
+
+                # 在订单锁内再次核查是否存在未解除的 unknown 待核查记录，并重新读取最新订单状态
+                locked_review_blocker = db_manager.get_unresolved_external_delivery_review(user_id, order_id)
+                if locked_review_blocker:
+                    finished_payload = _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='ORDER_NEEDS_REVIEW',
+                        message='该订单存在尚未核查放行的不确定结果请求，已阻断重新领卡；请在后台核对上游发卡状态并放行后再试',
+                    )
+                    finished_payload['status'] = 'unknown'
+                    finished_payload['requires_manual_review'] = True
+                    finished_payload['blocking_request_id'] = locked_review_blocker.get('delivery_request_id')
+                    finished_payload['blocking_record_id'] = locked_review_blocker.get('id')
+                    return JSONResponse(status_code=409, content=finished_payload)
+
+                latest_order = db_manager.get_order_by_id(order_id) or order
+                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
+
                 progress_before = xianyu_instance._summarize_delivery_progress(order_id, expected_quantity)
                 pending_finalize_units = list(progress_before.get('pending_finalize_unit_indexes') or [])
 
-                # 若之前已发消息但未完成平台确认，先只做补收尾，绝不重新拉取卡券或重复发送
+                # 独立路径 1：之前已向买家发送消息、仅需补完成平台确认发货（绝不重新拉取卡券或重复发送）
                 finalize_completed = 0
-                for unit_index in pending_finalize_units:
-                    pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
-                    if not pending_meta:
-                        continue
-                    finalize_res = await xianyu_instance._finalize_delivery_after_send(
-                        delivery_meta=pending_meta,
-                        order_id=order_id,
-                        item_id=item_id,
-                    )
-                    if not finalize_res.get('success'):
-                        finalize_err = finalize_res.get('error') or f"第 {unit_index} 个单元已发消息但补确认失败"
-                        if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_err):
-                            xianyu_instance._mark_delivery_pending_platform_confirm(
-                                order_id=order_id,
-                                item_id=item_id,
-                                buyer_id=buyer_id,
-                                delivery_meta=pending_meta,
-                                confirm_error=finalize_err,
-                                expected_quantity=expected_quantity,
-                                context="外部授权发货补完成收尾时平台确认失败",
-                            )
-                        else:
+                if pending_finalize_units:
+                    if normalized_order_status in {'shipped', 'completed'}:
+                        # 平台侧已处于已发货/已完成，直接将本地待收尾记录收敛为已完成，不重复调确认也不重发内容
+                        for unit_index in pending_finalize_units:
+                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
+                            if not pending_meta:
+                                continue
                             xianyu_instance._persist_delivery_finalization_state(
                                 order_id=order_id,
                                 item_id=item_id,
                                 buyer_id=buyer_id,
                                 delivery_meta=pending_meta,
                                 channel='external',
-                                status='sent',
-                                last_error=finalize_err,
+                                status='finalized',
                             )
+                            finalize_completed += 1
+                    elif normalized_order_status not in EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES:
+                        status_err = (
+                            f"订单当前状态({normalized_order_status or 'unknown'})处于不可确认发货状态，"
+                            f"已拒绝执行平台补确认"
+                        )
+                        db_manager.create_delivery_log(
+                            user_id=user_id,
+                            cookie_id=cookie_id,
+                            order_id=order_id,
+                            item_id=item_id,
+                            buyer_id=buyer_id,
+                            buyer_nick=latest_order.get('buyer_nick'),
+                            rule_id=None,
+                            rule_keyword=None,
+                            card_type=None,
+                            match_mode='blocked_order_status',
+                            channel='external',
+                            status='skipped',
+                            reason=status_err,
+                        )
                         return _finish_request(
-                            status_val='pending_finalize',
+                            status_val='failed',
                             delivered_val=False,
                             requires_review=False,
-                            error_code='PLATFORM_CONFIRM_PENDING',
-                            message=finalize_err,
-                            rule_id_val=pending_meta.get('rule_id'),
+                            error_code='ORDER_STATUS_NOT_DELIVERABLE',
+                            message=status_err,
                         )
+                    else:
+                        for unit_index in pending_finalize_units:
+                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
+                            if not pending_meta:
+                                continue
+                            finalize_res = await xianyu_instance._finalize_delivery_after_send(
+                                delivery_meta=pending_meta,
+                                order_id=order_id,
+                                item_id=item_id,
+                            )
+                            if not finalize_res.get('success'):
+                                finalize_err = finalize_res.get('error') or f"第 {unit_index} 个单元已发消息但补确认失败"
+                                if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_err):
+                                    xianyu_instance._mark_delivery_pending_platform_confirm(
+                                        order_id=order_id,
+                                        item_id=item_id,
+                                        buyer_id=buyer_id,
+                                        delivery_meta=pending_meta,
+                                        confirm_error=finalize_err,
+                                        expected_quantity=expected_quantity,
+                                        context="外部授权发货补完成收尾时平台确认失败",
+                                    )
+                                else:
+                                    xianyu_instance._persist_delivery_finalization_state(
+                                        order_id=order_id,
+                                        item_id=item_id,
+                                        buyer_id=buyer_id,
+                                        delivery_meta=pending_meta,
+                                        channel='external',
+                                        status='sent',
+                                        last_error=finalize_err,
+                                    )
+                                return _finish_request(
+                                    status_val='pending_finalize',
+                                    delivered_val=False,
+                                    requires_review=False,
+                                    error_code='PLATFORM_CONFIRM_PENDING',
+                                    message=finalize_err,
+                                    rule_id_val=pending_meta.get('rule_id'),
+                                )
 
-                    xianyu_instance._persist_delivery_finalization_state(
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        delivery_meta=pending_meta,
-                        channel='external',
-                        status='finalized',
-                    )
-                    finalize_completed += 1
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=pending_meta,
+                                channel='external',
+                                status='finalized',
+                            )
+                            finalize_completed += 1
 
                 if finalize_completed > 0:
                     progress_after_finalize = xianyu_instance._sync_order_delivery_progress(
@@ -16408,6 +16478,38 @@ async def external_deliver_order(
                             if finalize_completed > 0 else
                             "订单已完成发货（订单级防重生效，未重复领取卡券）"
                         ),
+                    )
+
+                # 独立路径 2：首次新领卡前置状态白名单校验（仅允许明确已付款待发货 pending_ship 的订单新领卡；
+                # 未付款、取消、退款中、由其他渠道已发货/已完成且无本地发货凭据、状态不明均严禁新领卡）
+                latest_order = db_manager.get_order_by_id(order_id) or latest_order
+                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
+                if normalized_order_status not in EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES:
+                    status_block_msg = (
+                        f"订单当前状态({normalized_order_status or 'unknown'})不满足外部首次发货条件，"
+                        f"仅允许已付款待发货(pending_ship)订单领卡发货"
+                    )
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=latest_order.get('buyer_nick'),
+                        rule_id=None,
+                        rule_keyword=None,
+                        card_type=None,
+                        match_mode='blocked_order_status',
+                        channel='external',
+                        status='skipped',
+                        reason=status_block_msg,
+                    )
+                    return _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='ORDER_STATUS_NOT_DELIVERABLE',
+                        message=status_block_msg,
                     )
 
                 # 调用统一发货引擎：服务端可信传入 delivery_trigger='external' 与受控上下文
@@ -16470,6 +16572,7 @@ async def external_deliver_order(
                     )
 
                 if outcome == 'unknown':
+                    is_existing_review_lock = (err_code == 'ORDER_NEEDS_REVIEW')
                     db_manager.create_delivery_log(
                         user_id=user_id,
                         cookie_id=cookie_id,
@@ -16485,6 +16588,18 @@ async def external_deliver_order(
                         status='unknown',
                         reason=err_msg,
                     )
+                    if is_existing_review_lock:
+                        finished_payload = _finish_request(
+                            status_val='failed',
+                            delivered_val=False,
+                            requires_review=False,
+                            error_code='ORDER_NEEDS_REVIEW',
+                            message=err_msg,
+                            rule_id_val=rule_id_val,
+                        )
+                        finished_payload['status'] = 'unknown'
+                        finished_payload['requires_manual_review'] = True
+                        return JSONResponse(status_code=409, content=finished_payload)
                     return _finish_request(
                         status_val='unknown',
                         delivered_val=False,
@@ -16543,6 +16658,7 @@ async def external_deliver_order(
                 if not delivery_steps:
                     fail_msg = '发货步骤构建失败'
                     xianyu_instance._release_data_reservation_if_needed(rule_meta, error=fail_msg)
+                    needs_post_claim_review = card_type in {'api', 'yifan_api'}
                     db_manager.create_delivery_log(
                         user_id=user_id,
                         cookie_id=cookie_id,
@@ -16555,13 +16671,13 @@ async def external_deliver_order(
                         card_type=card_type,
                         match_mode=match_mode,
                         channel='external',
-                        status='failed',
+                        status='unknown' if needs_post_claim_review else 'failed',
                         reason=fail_msg,
                     )
                     return _finish_request(
-                        status_val='unknown' if card_type == 'api' else 'failed',
+                        status_val='unknown' if needs_post_claim_review else 'failed',
                         delivered_val=False,
-                        requires_review=(card_type == 'api'),
+                        requires_review=needs_post_claim_review,
                         error_code='DELIVERY_STEPS_BUILD_FAILED',
                         message=fail_msg,
                         rule_id_val=rule_id_val,
@@ -16593,8 +16709,8 @@ async def external_deliver_order(
                         rule_meta,
                         error=f"外部授权发货消息发送失败: {send_err_text}",
                     )
-                    # API 卡券此时上游已返回有效卡密，消息发送失败进入待核查态防止盲目重复领卡
-                    needs_review_after_send = (card_type == 'api')
+                    # API 与亦凡卡券此时上游均已返回卡密或已提交上游订单，消息发送失败进入待核查态防止盲目重复领卡/重复下单
+                    needs_review_after_send = card_type in {'api', 'yifan_api'}
                     db_manager.create_delivery_log(
                         user_id=user_id,
                         cookie_id=cookie_id,

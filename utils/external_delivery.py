@@ -48,6 +48,32 @@ STRICT_FAILURE_STATUSES: Set[str] = {
     'canceled',
 }
 
+STRICT_UNKNOWN_STATUSES: Set[str] = {
+    'unknown',
+    'timeout',
+    'uncertain',
+    'indeterminate',
+    'needs_review',
+}
+
+DEFAULT_STRICT_SUCCESS_STATUSES: Set[str] = {
+    'ok',
+    'success',
+    'succeeded',
+    'ready',
+    'completed',
+    'delivered',
+}
+
+# 外部授权首次新领卡仅允许明确已付款待发货的订单状态
+EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES: Set[str] = {'pending_ship'}
+# 已有本地已发送记录、仅需补平台确认收尾时允许推进的订单状态
+EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES: Set[str] = {
+    'pending_ship',
+    'partial_pending_finalize',
+    'partial_success',
+}
+
 EXTERNAL_REQUEST_ACTIVE_STATUSES: Set[str] = {'processing'}
 EXTERNAL_REQUEST_REVIEW_STATUSES: Set[str] = {'unknown'}
 
@@ -343,6 +369,22 @@ def parse_pending_statuses(api_config: Optional[Dict[str, Any]]) -> Set[str]:
     return parsed or {'pending'}
 
 
+def parse_success_statuses(api_config: Optional[Dict[str, Any]]) -> Set[str]:
+    """解析严格模式下允许提取交付内容的显式成功 status 白名单。"""
+    if not isinstance(api_config, dict):
+        return set(DEFAULT_STRICT_SUCCESS_STATUSES)
+    raw = api_config.get('success_statuses')
+    if raw is None or raw == '':
+        return set(DEFAULT_STRICT_SUCCESS_STATUSES)
+    if isinstance(raw, str):
+        parsed = {part.strip().lower() for part in raw.split(',') if part.strip()}
+    elif isinstance(raw, (list, tuple, set)):
+        parsed = {str(part).strip().lower() for part in raw if str(part).strip()}
+    else:
+        parsed = set()
+    return parsed or set(DEFAULT_STRICT_SUCCESS_STATUSES)
+
+
 def _extract_dotted_field(payload: Dict[str, Any], field_path: str) -> Any:
     current: Any = payload
     for segment in str(field_path or '').split('.'):
@@ -478,6 +520,20 @@ def parse_api_card_response(
             'retryable': False,
         }
 
+    if raw_status and raw_status in STRICT_UNKNOWN_STATUSES:
+        unknown_msg = str(
+            result.get('message')
+            or result.get('msg')
+            or f'第三方 API 返回不确定业务状态({raw_status})，已转入待核查并阻断发送'
+        ).strip()
+        return {
+            'outcome': 'unknown',
+            'content': None,
+            'error_code': 'API_BUSINESS_UNKNOWN',
+            'message': unknown_msg,
+            'retryable': False,
+        }
+
     if (
         (raw_status and raw_status in STRICT_FAILURE_STATUSES)
         or result.get('success') is False
@@ -496,6 +552,22 @@ def parse_api_card_response(
             'message': fail_msg,
             'retryable': False,
         }
+
+    if raw_status:
+        success_statuses = parse_success_statuses(cfg)
+        if raw_status not in success_statuses:
+            unrecognized_msg = str(
+                result.get('message')
+                or result.get('msg')
+                or f'严格解析模式遇到未识别的业务状态({raw_status})，已默认阻断发送'
+            ).strip()
+            return {
+                'outcome': 'failed',
+                'content': None,
+                'error_code': 'UNRECOGNIZED_STRICT_STATUS',
+                'message': unrecognized_msg,
+                'retryable': False,
+            }
 
     extracted: Optional[str] = None
     explicit_field = str(cfg.get('content_field') or '').strip()

@@ -324,7 +324,14 @@ class ExternalDeliveryControlTests(unittest.TestCase):
         instance.send_delivery_failure_notification = fake_failure_notify
         return instance
 
-    def _seed_order(self, order_id: str, item_id: str, item_title: str, quantity: str = '1'):
+    def _seed_order(
+        self,
+        order_id: str,
+        item_id: str,
+        item_title: str,
+        quantity: str = '1',
+        order_status: str = 'pending_ship',
+    ):
         self.db.save_item_info(
             self.cookie_id,
             item_id,
@@ -344,7 +351,7 @@ class ExternalDeliveryControlTests(unittest.TestCase):
             spec_value='',
             quantity=str(quantity),
             amount='29.90',
-            order_status='pending_ship',
+            order_status=order_status,
             cookie_id=self.cookie_id,
             sid='chat_15201@goofish',
         )
@@ -1104,6 +1111,362 @@ class ExternalDeliveryControlTests(unittest.TestCase):
         )
         self.assertTrue(delivered)
         self.assertEqual(instance.ws.sent_texts, ['{"foo": "bar"}'])
+
+    def test_external_deliver_order_status_precheck_matrix_and_finalize_path(self):
+        """外部授权首次领卡严格限制 pending_ship 白名单；无本地发货凭据的非待发货状态全部零副作用拦截，待补确认走独立收尾路径。"""
+        _, ext_token = self._create_ext_token(name='订单状态矩阵Token')
+        self._seed_api_rule(keyword='状态校验商品_80', trigger_mode='external_only')
+        instance = self._create_live_instance()
+        fake_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: instance if cid == self.cookie_id else None,
+        )
+
+        # 1) 非待发货状态矩阵（含无本地发货记录但被外部渠道标为 shipped / completed 的订单）均不得调上游、不得发消息、不得确认发货
+        non_deliverable_statuses = [
+            'pending_payment',
+            'processing',
+            'cancelled',
+            'refunding',
+            'shipped',
+            'completed',
+            'unknown',
+        ]
+        for idx, bad_status in enumerate(non_deliverable_statuses, start=1):
+            order_id = f'52000000008{idx}'
+            self._seed_order(
+                order_id,
+                f'item_st_8{idx}',
+                '状态校验商品_80',
+                order_status=bad_status,
+            )
+            with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+                resp = self.client.post(
+                    f'/api/external/orders/{order_id}/deliver',
+                    headers={'Authorization': f'Bearer {ext_token}'},
+                    json={
+                        'idempotency_key': f'idem-st-{bad_status}',
+                        'delivery_token': f'otk-st-{bad_status}',
+                    },
+                )
+            self.assertEqual(resp.status_code, 200, f'{bad_status}: {resp.text}')
+            body = resp.json()
+            self.assertFalse(body['success'], bad_status)
+            self.assertFalse(body['delivered'], bad_status)
+            self.assertEqual(body['status'], 'failed', bad_status)
+            self.assertEqual(body['error_code'], 'ORDER_STATUS_NOT_DELIVERABLE', bad_status)
+            self.assertEqual(
+                (len(self.api_server.requests), len(instance.ws.sent_texts), instance._confirm_calls),
+                (0, 0, 0),
+                f'状态 {bad_status} 必须零上游调用、零消息发送、零平台确认',
+            )
+
+        # 2) 对照组：pending_ship 正常完成 (1, 1, 1)
+        ok_order = '520000000088'
+        self._seed_order(ok_order, 'item_st_88', '状态校验商品_80', order_status='pending_ship')
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            resp_ok = self.client.post(
+                f'/api/external/orders/{ok_order}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-st-ok-88', 'delivery_token': 'otk-st-ok-88'},
+            )
+        self.assertEqual(resp_ok.status_code, 200)
+        self.assertEqual(resp_ok.json()['status'], 'succeeded')
+        self.assertEqual(
+            (len(self.api_server.requests), len(instance.ws.sent_texts), instance._confirm_calls),
+            (1, 1, 1),
+        )
+
+        # 3) 待补确认独立路径 A：消息已发但后续订单变成 cancelled/refunding -> 拒绝补调平台确认，不重调 API 不重发消息
+        pf_cancel_order = '520000000089'
+        self._seed_order(pf_cancel_order, 'item_st_89', '状态校验商品_80', order_status='pending_ship')
+        pf_instance = self._create_live_instance(confirm_success=False)
+        pf_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: pf_instance if cid == self.cookie_id else None,
+        )
+        with mock.patch.object(self.server.cookie_manager, 'manager', pf_manager):
+            r_pf1 = self.client.post(
+                f'/api/external/orders/{pf_cancel_order}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-pfc-1', 'delivery_token': 'otk-pfc-1'},
+            )
+            self.assertEqual(r_pf1.json()['status'], 'pending_finalize')
+            api_before = len(self.api_server.requests)
+            ws_before = len(pf_instance.ws.sent_texts)
+            confirm_before = pf_instance._confirm_calls
+
+            # 订单在补确认前已退款关闭
+            self.db.insert_or_update_order(order_id=pf_cancel_order, order_status='cancelled', cookie_id=self.cookie_id)
+            r_pf2 = self.client.post(
+                f'/api/external/orders/{pf_cancel_order}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-pfc-2', 'delivery_token': 'otk-pfc-2'},
+            )
+            self.assertEqual(r_pf2.status_code, 200)
+            self.assertEqual(r_pf2.json()['status'], 'failed')
+            self.assertEqual(r_pf2.json()['error_code'], 'ORDER_STATUS_NOT_DELIVERABLE')
+            self.assertEqual(
+                (len(self.api_server.requests), len(pf_instance.ws.sent_texts), pf_instance._confirm_calls),
+                (api_before, ws_before, confirm_before),
+            )
+
+        # 4) 待补确认独立路径 B：消息已在本地发出，卖家随后在闲鱼端手工点了确认发货（order_status=shipped）-> 直接收敛为 succeeded 且零额外调用
+        pf_shipped_order = '520000000090'
+        self._seed_order(pf_shipped_order, 'item_st_90', '状态校验商品_80', order_status='pending_ship')
+        with mock.patch.object(self.server.cookie_manager, 'manager', pf_manager):
+            r_pfs1 = self.client.post(
+                f'/api/external/orders/{pf_shipped_order}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-pfs-1', 'delivery_token': 'otk-pfs-1'},
+            )
+            self.assertEqual(r_pfs1.json()['status'], 'pending_finalize')
+            api_before = len(self.api_server.requests)
+            ws_before = len(pf_instance.ws.sent_texts)
+            confirm_before = pf_instance._confirm_calls
+
+            self.db.insert_or_update_order(order_id=pf_shipped_order, order_status='shipped', cookie_id=self.cookie_id)
+            r_pfs2 = self.client.post(
+                f'/api/external/orders/{pf_shipped_order}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-pfs-2', 'delivery_token': 'otk-pfs-2'},
+            )
+            self.assertEqual(r_pfs2.status_code, 200)
+            self.assertEqual(r_pfs2.json()['status'], 'succeeded')
+            self.assertTrue(r_pfs2.json()['delivered'])
+            self.assertEqual(
+                (len(self.api_server.requests), len(pf_instance.ws.sent_texts), pf_instance._confirm_calls),
+                (api_before, ws_before, confirm_before),
+            )
+
+    def test_strict_response_explicit_unknown_and_unrecognized_status_with_content_blocked(self):
+        """严格解析模式下 HTTP 200 返回 status=unknown/timeout 或未识别 status 时，即使附带非空 content 也严禁发给买家。"""
+        _, ext_token = self._create_ext_token(name='严格状态白名单Token')
+        self._seed_api_rule(keyword='严格状态商品_91', trigger_mode='external_only', strict_response=True)
+        instance = self._create_live_instance()
+        fake_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: instance if cid == self.cookie_id else None,
+        )
+
+        # 1) HTTP 200 + {"status": "unknown", "content": "WAIT-DONT-SEND"} -> unknown 待核查锁定，零消息发送
+        order_unk = '520000000091'
+        self._seed_order(order_unk, 'item_unk_91', '严格状态商品_91')
+        self.api_server.enqueue(status=200, body={'status': 'unknown', 'content': 'WAIT-DONT-SEND'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r_unk = self.client.post(
+                f'/api/external/orders/{order_unk}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-unk-91', 'delivery_token': 'otk-unk-91'},
+            )
+        self.assertEqual(r_unk.status_code, 200)
+        b_unk = r_unk.json()
+        self.assertFalse(b_unk['success'])
+        self.assertFalse(b_unk['delivered'])
+        self.assertEqual(b_unk['status'], 'unknown')
+        self.assertTrue(b_unk['requires_manual_review'])
+        self.assertEqual(b_unk['error_code'], 'API_BUSINESS_UNKNOWN')
+        self.assertEqual(instance.ws.sent_texts, [])
+        self.assertEqual(instance._confirm_calls, 0)
+        self.assertEqual(self.db.get_order_by_id(order_unk)['order_status'], 'pending_ship')
+
+        # 2) HTTP 200 + 未识别非空 status + 非空 content -> fail-closed 阻断发送
+        order_weird = '520000000092'
+        self._seed_order(order_weird, 'item_weird_92', '严格状态商品_91')
+        self.api_server.enqueue(status=200, body={'status': 'weird_v2_state', 'content': 'NEVER-SEND-THIS'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r_weird = self.client.post(
+                f'/api/external/orders/{order_weird}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-weird-92', 'delivery_token': 'otk-weird-92'},
+            )
+        self.assertEqual(r_weird.status_code, 200)
+        b_weird = r_weird.json()
+        self.assertFalse(b_weird['delivered'])
+        self.assertEqual(b_weird['status'], 'failed')
+        self.assertEqual(b_weird['error_code'], 'UNRECOGNIZED_STRICT_STATUS')
+        self.assertEqual(instance.ws.sent_texts, [])
+        self.assertEqual(instance._confirm_calls, 0)
+
+        # 3) HTTP 200 未携带 status 字段但携带合法 content -> 仍兼容提取交付内容
+        order_nostatus = '520000000093'
+        self._seed_order(order_nostatus, 'item_ns_93', '严格状态商品_91')
+        self.api_server.enqueue(status=200, body={'content': 'VALID-WITHOUT-STATUS-93'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r_ns = self.client.post(
+                f'/api/external/orders/{order_nostatus}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-ns-93', 'delivery_token': 'otk-ns-93'},
+            )
+        self.assertEqual(r_ns.status_code, 200)
+        self.assertTrue(r_ns.json()['delivered'])
+        self.assertEqual(r_ns.json()['status'], 'succeeded')
+        self.assertEqual(instance.ws.sent_texts, ['VALID-WITHOUT-STATUS-93'])
+
+    def test_cross_trigger_unresolved_review_lock_blocks_auto_manual_and_external(self):
+        """当订单存在未放行的 unknown 待核查记录时，付款自动触发、后台手动发货与外部新请求均不得重复领卡。"""
+        _, ext_token = self._create_ext_token(name='跨入口待核查锁Token')
+        order_id = '520000000094'
+        item_id = 'item_lock_94'
+        self._seed_order(order_id, item_id, '全渠道待核查锁商品_94')
+        self._seed_api_rule(
+            keyword='全渠道待核查锁商品_94',
+            trigger_mode='auto',
+            headers={'Authorization': 'Bearer fixed-auto-94'},
+            strict_response=True,
+        )
+        instance = self._create_live_instance()
+        fake_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: instance if cid == self.cookie_id else None,
+        )
+
+        # 1) 外部触发首次返回 unknown 进入待核查锁定
+        self.api_server.enqueue(status=200, body={'status': 'timeout', 'content': 'AMBIGUOUS-CARD'})
+        self.api_server.enqueue(status=200, body={'status': 'ok', 'content': 'AFTER-UNLOCK-CARD-94'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r1 = self.client.post(
+                f'/api/external/orders/{order_id}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-lock-94-1', 'delivery_request_id': 'req-lock-94-1'},
+            )
+            self.assertEqual(r1.status_code, 200)
+            self.assertEqual(r1.json()['status'], 'unknown')
+            self.assertTrue(r1.json()['requires_manual_review'])
+        self.assertEqual(len(self.api_server.requests), 1)
+        self.assertEqual(instance.ws.sent_texts, [])
+
+        # 2) 此时延迟到达的闲鱼付款自动发货消息触发 -> 必须在订单锁内被待核查锁阻断，零上游请求、零告警风暴
+        auto_delivered = self.manager_loop_runner.run_coro(
+            instance._handle_simple_message_auto_delivery(
+                instance.ws, order_id, item_id, 'buyer_15201', 'chat_15201', '2026-12-16 20:00:00', 'msg_lock_94'
+            )
+        )
+        self.assertFalse(auto_delivered)
+        self.assertEqual(len(self.api_server.requests), 1)
+        self.assertEqual(instance.ws.sent_texts, [])
+        self.assertEqual(instance._failure_notifications, [])
+
+        # 3) 管理员未点“核查放行”直接点后台“手动发货” -> 同样被待核查锁拦截，零上游请求
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r_manual_blocked = self.client.post(
+                f'/api/orders/{order_id}/deliver',
+                headers=self.admin_headers(),
+            )
+            self.assertEqual(r_manual_blocked.status_code, 200)
+            bm = r_manual_blocked.json()
+            self.assertFalse(bm['delivered'])
+            self.assertTrue(bm.get('blocked'))
+            self.assertTrue(bm.get('requires_manual_review'))
+            self.assertEqual(bm.get('error_code'), 'ORDER_NEEDS_REVIEW')
+        self.assertEqual(len(self.api_server.requests), 1)
+
+        # 4) 管理员在后台点击“核查放行”后，手动发货即可正常通过
+        review_rows = self.client.get(
+            '/api/external-delivery-requests?only_needs_review=true',
+            headers=self.admin_headers(),
+        ).json()['requests']
+        record_id = [r['id'] for r in review_rows if r['order_id'] == order_id][0]
+        self.assertEqual(
+            self.client.post(
+                f'/api/external-delivery-requests/{record_id}/resolve-review',
+                headers=self.admin_headers(),
+                json={'note': '已确认上游超时未出卡，放行人工补发'},
+            ).status_code,
+            200,
+        )
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            r_manual_ok = self.client.post(
+                f'/api/orders/{order_id}/deliver',
+                headers=self.admin_headers(),
+            )
+            self.assertEqual(r_manual_ok.status_code, 200)
+            self.assertTrue(r_manual_ok.json()['delivered'])
+        self.assertEqual(len(self.api_server.requests), 2)
+        self.assertEqual(instance.ws.sent_texts, ['AFTER-UNLOCK-CARD-94'])
+
+    def test_auto_pending_log_preserves_pending_status_and_yifan_ws_fail_locks_review(self):
+        """自动发货遇到 pending 时发货日志保留 pending 状态；yifan_api 领卡后 WS 发送失败同样进入 unknown 待核查锁定。"""
+        # 1) 自动发货遇到 strict pending -> delivery_logs.status 必须保留 'pending' 而非降级为 'failed'
+        order_pend = '520000000095'
+        item_pend = 'item_ap_95'
+        self._seed_order(order_pend, item_pend, '自动等待日志商品_95')
+        self._seed_api_rule(
+            keyword='自动等待日志商品_95',
+            trigger_mode='auto',
+            headers={'Authorization': 'Bearer auto-pend-95'},
+            strict_response=True,
+        )
+        self.api_server.enqueue(status=200, body={'status': 'pending', 'message': '卡密排队生成中'})
+        instance = self._create_live_instance()
+        delivered = self.manager_loop_runner.run_coro(
+            instance._handle_simple_message_auto_delivery(
+                instance.ws, order_pend, item_pend, 'buyer_15201', 'chat_15201', '2026-12-16 20:10:00', 'msg_ap_95'
+            )
+        )
+        self.assertFalse(delivered)
+        pend_logs = [
+            log for log in self.db.get_recent_delivery_logs(self.admin_user_id, limit=20)
+            if log.get('order_id') == order_pend
+        ]
+        self.assertTrue(pend_logs)
+        self.assertEqual(pend_logs[0]['status'], 'pending')
+
+        # 2) yifan_api 卡券上游已返回内容但 WS 发送断开 -> 必须进入 unknown 待核查锁定
+        _, ext_token = self._create_ext_token(name='亦凡断连保护Token')
+        order_yf = '520000000096'
+        item_yf = 'item_yf_96'
+        self._seed_order(order_yf, item_yf, '亦凡断连保护商品_96')
+        yf_card_id = self.db.create_card(
+            name='亦凡测试卡券96',
+            card_type='yifan_api',
+            api_config={'api_url': 'https://example.invalid/yifan', 'token': 'dummy', 'commodity_id': '1'},
+            enabled=True,
+            user_id=self.admin_user_id,
+        )
+        self.db.create_delivery_rule(
+            keyword='亦凡断连保护商品_96',
+            card_id=yf_card_id,
+            delivery_count=1,
+            enabled=True,
+            user_id=self.admin_user_id,
+            trigger_mode='external_only',
+        )
+        yf_instance = self._create_live_instance(fail_ws=True)
+        yf_claims = []
+
+        async def fake_yifan_claim(rule, oid, iid, buyer_id, cid):
+            yf_claims.append(oid)
+            return 'YIFAN-CLAIMED-CODE-96'
+
+        yf_instance._get_yifan_api_card_content = fake_yifan_claim
+        yf_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: yf_instance if cid == self.cookie_id else None,
+        )
+
+        with mock.patch.object(self.server.cookie_manager, 'manager', yf_manager):
+            r_yf1 = self.client.post(
+                f'/api/external/orders/{order_yf}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-yf-96-1'},
+            )
+            self.assertEqual(r_yf1.status_code, 200)
+            byf1 = r_yf1.json()
+            self.assertEqual(byf1['status'], 'unknown')
+            self.assertTrue(byf1['requires_manual_review'])
+            self.assertEqual(byf1['error_code'], 'WS_SEND_FAILED_AFTER_CLAIM')
+            self.assertEqual(len(yf_claims), 1)
+
+            # 换 key 重试必须被 409 ORDER_NEEDS_REVIEW 拦住，不触发第二次亦凡下单
+            r_yf2 = self.client.post(
+                f'/api/external/orders/{order_yf}/deliver',
+                headers={'Authorization': f'Bearer {ext_token}'},
+                json={'idempotency_key': 'idem-yf-96-2'},
+            )
+            self.assertEqual(r_yf2.status_code, 409)
+            self.assertEqual(r_yf2.json()['error_code'], 'ORDER_NEEDS_REVIEW')
+            self.assertEqual(len(yf_claims), 1)
 
 
 if __name__ == '__main__':

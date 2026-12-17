@@ -2200,6 +2200,8 @@ function renderDashboardDeliveryLogs(logs) {
             blocked_external_only_manual: '仅外部拦截',
             blocked_manual_only_external: '仅手动拦截',
             blocked_external_multi_quantity: '多件拦截',
+            blocked_order_status: '状态不可发',
+            blocked_needs_manual_review: '待核查锁定',
             blacklist: '黑名单拦截'
         };
 

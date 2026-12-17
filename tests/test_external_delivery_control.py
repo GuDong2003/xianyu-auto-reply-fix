@@ -1468,6 +1468,89 @@ class ExternalDeliveryControlTests(unittest.TestCase):
             self.assertEqual(r_yf2.json()['error_code'], 'ORDER_NEEDS_REVIEW')
             self.assertEqual(len(yf_claims), 1)
 
+    def test_orphaned_processing_request_blocks_cross_triggers_and_recovers_to_unknown_on_restart(self):
+        """异常中断残留的 processing 外部请求在重启前后均阻断跨入口重领，且 DB 启动时自动收敛为 unknown 待核查可一键放行。"""
+        order_id = '520000000097'
+        item_id = 'item_crash_97'
+        self._seed_order(order_id, item_id, '崩溃重启恢复商品_97')
+        self._seed_api_rule(
+            keyword='崩溃重启恢复商品_97',
+            trigger_mode='auto',
+            headers={'Authorization': 'Bearer crash-97'},
+            strict_response=True,
+        )
+        instance = self._create_live_instance()
+        fake_manager = SimpleNamespace(
+            loop=self.manager_loop_runner.loop,
+            get_xianyu_instance=lambda cid: instance if cid == self.cookie_id else None,
+        )
+
+        # 模拟进程在外部发货已占坑 processing（requires_manual_review=0）后意外崩溃留下的记录
+        claim = self.db.create_external_delivery_request(
+            user_id=self.admin_user_id,
+            order_id=order_id,
+            delivery_request_id='req-crash-97-1',
+            idempotency_key='idem-crash-97-1',
+            cookie_id=self.cookie_id,
+            status='processing',
+            message='模拟崩溃前处理中',
+        )
+        self.assertTrue(claim['created'])
+        record_id = claim['record']['id']
+
+        # 1) 即使尚未触发重启恢复，残留 processing 也会在 _auto_delivery 内拦住 auto 与 manual，防止绕过重领
+        auto_ok = self.manager_loop_runner.run_coro(
+            instance._handle_simple_message_auto_delivery(
+                instance.ws, order_id, item_id, 'buyer_15201', 'chat_15201', '2026-12-17 16:40:00', 'msg_crash_97'
+            )
+        )
+        self.assertFalse(auto_ok)
+        self.assertEqual(len(self.api_server.requests), 0)
+
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            rm = self.client.post(f'/api/orders/{order_id}/deliver', headers=self.admin_headers())
+            self.assertEqual(rm.status_code, 200)
+            self.assertFalse(rm.json()['delivered'])
+            self.assertEqual(rm.json().get('error_code'), 'ORDER_NEEDS_REVIEW')
+        self.assertEqual(len(self.api_server.requests), 0)
+
+        # 2) 模拟服务重启：重新打开 DBManager 实例时 init_db 自动将残留 processing 转为 unknown + requires_manual_review=1
+        restarted_db = self.db_module.DBManager(db_path=str(self._db_path))
+        try:
+            recovered_row = restarted_db.get_external_delivery_request_by_request_id(
+                self.admin_user_id, 'req-crash-97-1'
+            )
+            self.assertIsNotNone(recovered_row)
+            self.assertEqual(recovered_row['status'], 'unknown')
+            self.assertTrue(recovered_row['requires_manual_review'])
+            self.assertEqual(recovered_row['error_code'], 'INTERRUPTED_BY_RESTART')
+        finally:
+            restarted_db.close()
+
+        # 3) 此时后台待核查列表可直接看到该记录并一键核查放行，放行后即可正常发货
+        review_resp = self.client.get(
+            '/api/external-delivery-requests?only_needs_review=true',
+            headers=self.admin_headers(),
+        )
+        self.assertEqual(review_resp.status_code, 200)
+        self.assertIn(record_id, [r['id'] for r in review_resp.json()['requests']])
+
+        self.assertEqual(
+            self.client.post(
+                f'/api/external-delivery-requests/{record_id}/resolve-review',
+                headers=self.admin_headers(),
+                json={'note': '重启后核对上游未出卡，放行'},
+            ).status_code,
+            200,
+        )
+        self.api_server.enqueue(status=200, body={'status': 'ok', 'content': 'RECOVERED-AFTER-CRASH-97'})
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager):
+            rm_ok = self.client.post(f'/api/orders/{order_id}/deliver', headers=self.admin_headers())
+            self.assertEqual(rm_ok.status_code, 200)
+            self.assertTrue(rm_ok.json()['delivered'])
+        self.assertEqual(len(self.api_server.requests), 1)
+        self.assertEqual(instance.ws.sent_texts, ['RECOVERED-AFTER-CRASH-97'])
+
 
 if __name__ == '__main__':
     unittest.main()

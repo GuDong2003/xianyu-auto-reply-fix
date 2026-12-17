@@ -12227,8 +12227,8 @@ class XianyuLive:
 
             from db_manager import db_manager
 
-            # 跨触发入口统一待核查锁定：订单若存在尚未核查放行的外部不确定结果记录，
-            # 无论是延迟到达的付款自动触发、后台手动重试还是外部重试，均在订单锁内阻断再次领卡。
+            # 跨触发入口统一待核查与并发/残留 processing 锁定：订单若存在尚未核查放行的外部不确定结果记录，
+            # 或存在其他正在处理中/崩溃残留的外部请求，均在订单锁内阻断再次领卡。
             if order_id and getattr(self, 'user_id', None) is not None:
                 unresolved_review = db_manager.get_unresolved_external_delivery_review(self.user_id, order_id)
                 if unresolved_review:
@@ -12241,6 +12241,29 @@ class XianyuLive:
                     return build_result(
                         False,
                         error=review_block_msg,
+                        match_mode_value='blocked_needs_manual_review',
+                        outcome='unknown',
+                        error_code='ORDER_NEEDS_REVIEW',
+                    )
+                current_ext_req_id = (
+                    str((delivery_context or {}).get('delivery_request_id') or '').strip()
+                    if effective_trigger == 'external' else ''
+                )
+                other_processing = db_manager.get_processing_external_delivery_request(
+                    self.user_id,
+                    order_id,
+                    exclude_request_id=current_ext_req_id or None,
+                )
+                if other_processing:
+                    proc_req_id = other_processing.get('delivery_request_id') or other_processing.get('id')
+                    proc_block_msg = (
+                        f"订单存在未完成的外部授权发货请求({proc_req_id})，"
+                        f"已阻断{effective_trigger}触发并发或重复领卡；请先核对外部请求状态"
+                    )
+                    logger.warning(f"{proc_block_msg}: order_id={order_id}")
+                    return build_result(
+                        False,
+                        error=proc_block_msg,
                         match_mode_value='blocked_needs_manual_review',
                         outcome='unknown',
                         error_code='ORDER_NEEDS_REVIEW',

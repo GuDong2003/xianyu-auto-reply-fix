@@ -791,6 +791,19 @@ class DBManager:
             ''')
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_external_delivery_requests_order ON external_delivery_requests(user_id, order_id, created_at)")
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_external_delivery_requests_review ON external_delivery_requests(user_id, order_id, requires_manual_review)")
+            # 进程启动时将上次异常退出残留的 processing 外部请求自动收敛为 unknown 待核查，防止永久卡在 processing 或被自动/手动入口绕过重领
+            self._execute_sql(cursor, '''
+            UPDATE external_delivery_requests
+            SET status = 'unknown',
+                requires_manual_review = 1,
+                error_code = COALESCE(NULLIF(error_code, ''), 'INTERRUPTED_BY_RESTART'),
+                message = '服务重启中断了处理中的外部授权发货请求，结果不确定已自动转入待核查',
+                response_snapshot = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'processing'
+            ''')
+            if cursor.rowcount and cursor.rowcount > 0:
+                logger.warning(f"启动恢复：已将 {cursor.rowcount} 条中断残留的外部授权发货请求(processing)转为待人工核查(unknown)")
 
             # 创建默认回复表
             cursor.execute('''
@@ -6635,22 +6648,57 @@ Cookie数量: {cookie_count}
                 logger.error(f"检查订单待核查记录失败: {e}")
                 return None
 
-    def get_processing_external_delivery_request(self, user_id: int, order_id: str):
-        """检查订单是否存在正在处理中的外部发货请求。"""
+    def get_processing_external_delivery_request(self, user_id: int, order_id: str, exclude_request_id: str = None):
+        """检查订单是否存在正在处理中的外部发货请求（可选排除当前正在执行的 request_id）。"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                self._execute_sql(
-                    cursor,
-                    self._select_external_delivery_request_sql(
-                        "WHERE user_id = ? AND order_id = ? AND status = 'processing' ORDER BY id DESC LIMIT 1"
-                    ),
-                    (user_id, str(order_id)),
-                )
+                clean_exclude = str(exclude_request_id or '').strip()
+                if clean_exclude:
+                    self._execute_sql(
+                        cursor,
+                        self._select_external_delivery_request_sql(
+                            "WHERE user_id = ? AND order_id = ? AND status = 'processing' AND delivery_request_id != ? ORDER BY id DESC LIMIT 1"
+                        ),
+                        (user_id, str(order_id), clean_exclude),
+                    )
+                else:
+                    self._execute_sql(
+                        cursor,
+                        self._select_external_delivery_request_sql(
+                            "WHERE user_id = ? AND order_id = ? AND status = 'processing' ORDER BY id DESC LIMIT 1"
+                        ),
+                        (user_id, str(order_id)),
+                    )
                 return self._serialize_external_delivery_request_row(cursor.fetchone())
             except Exception as e:
                 logger.error(f"检查处理中外部发货请求失败: {e}")
                 return None
+
+    def recover_orphaned_external_delivery_requests(self) -> int:
+        """将异常崩溃残留的 processing 外部发货请求转为 unknown 待核查状态。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                UPDATE external_delivery_requests
+                SET status = 'unknown',
+                    requires_manual_review = 1,
+                    error_code = COALESCE(NULLIF(error_code, ''), 'INTERRUPTED_BY_RESTART'),
+                    message = '服务重启中断了处理中的外部授权发货请求，结果不确定已自动转入待核查',
+                    response_snapshot = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE status = 'processing'
+                ''')
+                recovered = int(cursor.rowcount or 0)
+                if recovered > 0:
+                    self.conn.commit()
+                    logger.warning(f"已将 {recovered} 条残留 processing 外部发货请求转为 unknown 待核查")
+                return recovered
+            except Exception as e:
+                logger.error(f"恢复残留外部发货请求失败: {e}")
+                self.conn.rollback()
+                return 0
 
     def create_external_delivery_request(self, user_id: int, order_id: str, delivery_request_id: str,
                                          idempotency_key: str, token_id: int = None, cookie_id: str = None,

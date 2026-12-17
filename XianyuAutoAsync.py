@@ -2131,6 +2131,12 @@ class XianyuLive:
         self.browser_cookie_refreshed = False  # 标记_refresh_cookies_via_browser是否成功更新过数据库
         self.restarted_in_browser_refresh = False  # 刷新流程内部是否已触发重启（用于去重）
 
+        # 商品详情抓取复用的浏览器（懒加载 + 空闲关闭，避免每个商品起一个 Chromium）
+        self._detail_playwright = None
+        self._detail_browser = None
+        self._detail_context = None
+        self._detail_browser_last_used = 0.0
+        self._detail_context_uses = 0
 
         # 滑块验证相关
         self.captcha_verification_count = 0  # 滑块验证次数计数器
@@ -9744,162 +9750,233 @@ class XianyuLive:
             # 如果被取消，确保锁能正确释放
             raise
 
-    async def _fetch_item_detail_from_browser(self, item_id: str) -> str:
-        """使用浏览器获取商品详情"""
-        playwright = None
-        browser = None
-        try:
-            from playwright.async_api import async_playwright
+    async def _get_detail_browser(self):
+        """获取复用的详情抓取浏览器（懒加载 + 崩溃恢复 + 空闲关闭）。"""
+        from playwright.async_api import async_playwright
 
-            logger.info(f"开始使用浏览器获取商品详情: {item_id}")
+        now = time.time()
+        idle_timeout = 600  # 空闲 10 分钟关闭，释放内存
 
-            playwright = await async_playwright().start()
+        # 共享 context 跑久了会退化渲染空页面，达到使用上限就重建
+        if self._detail_context_uses >= 10:
+            logger.info(f"【{self.cookie_id}】详情浏览器使用达上限，重建上下文")
+            await self._close_detail_browser()
+            self._detail_context_uses = 0
 
-            # 启动浏览器（参照order_detail_fetcher的配置）
+        if self._detail_browser is not None:
+            if now - self._detail_browser_last_used > idle_timeout:
+                logger.info(f"【{self.cookie_id}】详情浏览器空闲超时，关闭以释放内存")
+                await self._close_detail_browser()
+            elif not self._detail_browser.is_connected():
+                logger.warning(f"【{self.cookie_id}】详情浏览器已断开，重新启动")
+                await self._close_detail_browser()
+
+        if self._detail_browser is None:
             browser_args = [
-                '--no-sandbox',
-                '--disable-setuid-sandbox',
-                '--disable-dev-shm-usage',
-                '--disable-accelerated-2d-canvas',
-                '--no-first-run',
-                '--no-zygote',
-                '--disable-gpu',
-                '--disable-background-timer-throttling',
-                '--disable-backgrounding-occluded-windows',
-                '--disable-renderer-backgrounding',
-                '--disable-features=TranslateUI',
-                '--disable-ipc-flooding-protection',
-                '--disable-extensions',
-                '--disable-default-apps',
-                '--disable-sync',
-                '--disable-translate',
-                '--hide-scrollbars',
-                '--mute-audio',
-                '--no-default-browser-check',
-                '--no-pings'
+                '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
+                '--disable-accelerated-2d-canvas', '--no-first-run', '--no-zygote',
+                '--disable-gpu', '--disable-background-timer-throttling',
+                '--disable-backgrounding-occluded-windows', '--disable-renderer-backgrounding',
+                '--disable-features=TranslateUI', '--disable-ipc-flooding-protection',
+                '--disable-extensions', '--disable-default-apps', '--disable-sync',
+                '--disable-translate', '--hide-scrollbars', '--mute-audio',
+                '--no-default-browser-check', '--no-pings',
             ]
-
-            # 在Docker环境中添加额外参数
             if os.getenv('DOCKER_ENV'):
                 browser_args.extend([
-                    # '--single-process',  # 注释掉，避免多用户并发时的进程冲突和资源泄漏
-                    '--disable-background-networking',
-                    '--disable-client-side-phishing-detection',
-                    '--disable-hang-monitor',
-                    '--disable-popup-blocking',
-                    '--disable-prompt-on-repost',
-                    '--disable-web-resources',
-                    '--metrics-recording-only',
-                    '--safebrowsing-disable-auto-update',
-                    '--enable-automation',
-                    '--password-store=basic',
-                    '--use-mock-keychain'
+                    '--disable-background-networking', '--disable-client-side-phishing-detection',
+                    '--disable-hang-monitor', '--disable-popup-blocking', '--disable-prompt-on-repost',
+                    '--disable-web-resources', '--metrics-recording-only',
+                    '--safebrowsing-disable-auto-update', '--enable-automation',
+                    '--password-store=basic', '--use-mock-keychain',
                 ])
-
-            browser = await playwright.chromium.launch(
-                headless=True,  # 移动模式使用无头模式
-                args=browser_args
+            self._detail_playwright = await async_playwright().start()
+            self._detail_browser = await self._detail_playwright.chromium.launch(
+                headless=True,
+                args=browser_args,
             )
-
-            # 创建移动设备浏览器上下文（模拟iPhone）
-            context = await browser.new_context(
-                viewport={'width': 375, 'height': 812},  # iPhone X/11/12 尺寸
+            self._detail_context = await self._detail_browser.new_context(
+                viewport={'width': 375, 'height': 812},
                 user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AliApp(TB/11.15.0)',
-                device_scale_factor=3,  # iPhone 的屏幕缩放比例
+                device_scale_factor=3,
                 is_mobile=True,
-                has_touch=True
+                has_touch=True,
             )
-
-            # 设置Cookie
+            # 设置 Cookie
             cookies = []
             for cookie_pair in self.cookies_str.split('; '):
                 if '=' in cookie_pair:
                     name, value = cookie_pair.split('=', 1)
-                    cookies.append({
-                        'name': name.strip(),
-                        'value': value.strip(),
-                        'domain': '.goofish.com',
-                        'path': '/'
-                    })
+                    cookies.append({'name': name.strip(), 'value': value.strip(), 'domain': '.goofish.com', 'path': '/'})
+            await self._detail_context.add_cookies(cookies)
+            logger.info(f"【{self.cookie_id}】详情抓取浏览器已启动（复用模式）")
 
-            await context.add_cookies(cookies)
-            logger.info(f"已设置 {len(cookies)} 个Cookie（移动模式）")
+        self._detail_context_uses += 1
+        self._detail_browser_last_used = now
+        return self._detail_browser, self._detail_context
 
-            # 创建页面
+    async def _close_detail_browser(self):
+        """关闭复用的详情抓取浏览器。"""
+        try:
+            if self._detail_context is not None:
+                await self._detail_context.close()
+        except Exception:
+            pass
+        try:
+            if self._detail_browser is not None:
+                await self._detail_browser.close()
+        except Exception:
+            pass
+        try:
+            if self._detail_playwright is not None:
+                await self._detail_playwright.stop()
+        except Exception:
+            pass
+        self._detail_playwright = None
+        self._detail_browser = None
+        self._detail_context = None
+
+    async def _click_expand_full_text(self, page):
+        """尝试点击「展开全文/查看全文/展开」等按钮，触发详情全文展开。"""
+        expand_texts = ['展开查看全部', '展开全文', '查看全文', '展开全部', '查看全部', '展开', '查看更多', '更多']
+        for text in expand_texts:
+            loc = page.locator(f"text={text}").first
+            try:
+                c = await loc.count()
+                if c == 0:
+                    continue
+                logger.info(f"定位到展开按钮候选: 「{text}」 count={c}")
+                try:
+                    await loc.click(timeout=1500)
+                except Exception:
+                    await loc.click(timeout=1500, force=True)
+                await asyncio.sleep(0.8)
+                logger.info(f"已点击「{text}」展开按钮")
+                return True
+            except Exception:
+                continue
+        return False
+
+    async def _extract_fallback_detail(self, page):
+        """兜底提取详情：<pre> 文本 + 图片 alt。"""
+        parts = []
+        try:
+            pre_texts = await page.eval_on_selector_all('pre', 'els => els.map(e => (e.innerText || "").trim())')
+            for t in pre_texts or []:
+                if t and len(t) > 10:
+                    parts.append(t)
+        except Exception:
+            pass
+        try:
+            alt_texts = await page.eval_on_selector_all('img[alt]', 'els => els.map(e => (e.alt || "").trim())')
+            for t in alt_texts or []:
+                if t and len(t) > 4:
+                    parts.append(t)
+        except Exception:
+            pass
+        return '\n'.join(parts) if parts else ''
+
+    async def _fetch_item_detail_from_browser(self, item_id: str) -> str:
+        """使用浏览器获取商品详情（复用浏览器 + domcontentloaded + 滚动懒加载 + 展开全文 + 兜底）"""
+        page = None
+        try:
+            _browser, context = await self._get_detail_browser()
+            # 每次抓取前刷新 Cookie（账号 token 可能已刷新，共享 context 里的 cookie 可能过期）
+            try:
+                _cookies = []
+                for _pair in self.cookies_str.split('; '):
+                    if '=' in _pair:
+                        _name, _value = _pair.split('=', 1)
+                        _cookies.append({'name': _name.strip(), 'value': _value.strip(), 'domain': '.goofish.com', 'path': '/'})
+                await context.add_cookies(_cookies)
+            except Exception:
+                pass
             page = await context.new_page()
 
-            # 构造移动版商品详情页面URL
             item_url = f"https://h5.m.goofish.com/item?id={item_id}"
             logger.info(f"访问移动版商品页面: {item_url}")
 
-            # 访问页面
-            await page.goto(item_url, wait_until='networkidle', timeout=30000)
+            # 闲鱼页面有持续后台请求，networkidle 几乎永远等不到；用 domcontentloaded
+            await page.goto(item_url, wait_until='domcontentloaded', timeout=20000)
+            # 详情页是 JS 渲染，轮询等 body 出现内容（最多 10s），避免共享上下文里渲染慢导致空 body
+            for _ in range(20):
+                try:
+                    _b = await page.inner_text('body')
+                    if _b and len(_b.strip()) > 20:
+                        break
+                except Exception:
+                    pass
+                await asyncio.sleep(0.5)
 
-            # 等待页面完全加载
-            await asyncio.sleep(2)
+            # 先点「展开查看全部/展开全文」等按钮（详情默认折叠，展开后才可见）
+            await self._click_expand_full_text(page)
 
-            # 获取商品详情内容
+            # 再滚动到底触发懒加载
+            for _ in range(2):
+                try:
+                    await page.evaluate("window.scrollTo(0, document.body.scrollHeight)")
+                    await asyncio.sleep(0.4)
+                except Exception:
+                    break
+
+            # 滚动后可能又折叠/出现新的展开，再点一次
+            await self._click_expand_full_text(page)
+
             detail_text = ""
+            selectors = [
+                '.detailDesc--descText--1FMDTCm',
+                'span.rax-text-v2.detailDesc--descText--1FMDTCm',
+                '[class*="detailDesc--descText"]',
+                '[class*="descText"]',
+                '.desc--GaIUKUQY',
+                '.detail-desc',
+                '.item-desc',
+                '[class*="desc"]',
+            ]
+
+            for selector in selectors:
+                try:
+                    await page.wait_for_selector(selector, timeout=1500)
+                    detail_element = await page.query_selector(selector)
+                    if detail_element:
+                        detail_text = await detail_element.inner_text()
+                        if detail_text and len(detail_text.strip()) > 0:
+                            logger.info(f"成功获取商品详情（选择器: {selector}）: {item_id}, 长度: {len(detail_text)}")
+                            return detail_text.strip()
+                except Exception as e:
+                    logger.debug(f"选择器 {selector} 未找到: {self._safe_str(e)}")
+                    continue
+
+            # 兜底：抓 <pre> 文本 + 图片 alt
+            fallback_text = await self._extract_fallback_detail(page)
+            if fallback_text:
+                logger.info(f"兜底获取到商品详情: {item_id}, 长度: {len(fallback_text)}")
+                return fallback_text.strip()
+
+            # 如果所有选择器都失败，尝试获取整个页面的文本内容
+            logger.warning(f"未找到特定详情元素，尝试获取整个页面内容: {item_id}")
             try:
-                # 移动版页面选择器列表（按优先级排序）
-                selectors = [
-                    '.detailDesc--descText--1FMDTCm',  # 移动版商品详情主选择器
-                    'span.rax-text-v2.detailDesc--descText--1FMDTCm',  # 完整选择器
-                    '[class*="detailDesc--descText"]',  # 匹配包含detailDesc--descText的类名
-                    '[class*="descText"]',  # 匹配包含descText的类名
-                    '.desc--GaIUKUQY',  # PC版选择器（备用）
-                    '.detail-desc',     # 常见的详情选择器
-                    '.item-desc',       # 商品描述
-                    '[class*="desc"]',  # 包含desc的类名
-                ]
-                
-                for selector in selectors:
-                    try:
-                        # 尝试等待元素出现（短超时）
-                        await page.wait_for_selector(selector, timeout=3000)
-                        detail_element = await page.query_selector(selector)
-                        if detail_element:
-                            detail_text = await detail_element.inner_text()
-                            if detail_text and len(detail_text.strip()) > 0:
-                                logger.info(f"成功获取商品详情（选择器: {selector}）: {item_id}, 长度: {len(detail_text)}")
-                                return detail_text.strip()
-                    except Exception as e:
-                        logger.debug(f"选择器 {selector} 未找到: {self._safe_str(e)}")
-                        continue
-                
-                # 如果所有选择器都失败，尝试获取整个页面的文本内容
-                logger.warning(f"未找到特定详情元素，尝试获取整个页面内容: {item_id}")
                 body_text = await page.inner_text('body')
-                if body_text:
+                if body_text and len(body_text.strip()) >= 5:
                     logger.info(f"获取到页面整体内容: {item_id}, 长度: {len(body_text)}")
                     return body_text.strip()
                 else:
-                    logger.warning(f"未找到商品详情元素: {item_id}")
-
+                    logger.warning(f"未找到商品详情元素: {item_id}, body片段: {(body_text or '')[:150]!r}")
             except Exception as e:
-                logger.warning(f"获取商品详情元素失败: {item_id}, 错误: {self._safe_str(e)}")
+                logger.warning(f"获取页面整体内容失败: {item_id}, 错误: {self._safe_str(e)}")
 
-            return ""
-
+            # 页面有「网页加载失败/商品异常」等提示时会走上面的 body 兜底原样返回；
+            # 走到这里说明 body 也没内容，直接标「无详情」，不再当作失败重试
+            return "无详情"
         except Exception as e:
             logger.error(f"浏览器获取商品详情异常: {item_id}, 错误: {self._safe_str(e)}")
             return ""
         finally:
-            # 确保资源被正确清理
-            try:
-                if browser:
-                    await browser.close()
-                    logger.warning(f"Browser已关闭: {item_id}")
-            except Exception as e:
-                logger.warning(f"关闭browser时出错: {self._safe_str(e)}")
-            
-            try:
-                if playwright:
-                    await playwright.stop()
-                    logger.warning(f"Playwright已停止: {item_id}")
-            except Exception as e:
-                logger.warning(f"停止playwright时出错: {self._safe_str(e)}")
-
+            if page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
 
     async def save_items_list_to_db(self, items_list, sync_item_details=False, fetch_item_details=True):
         """批量保存商品列表信息到数据库（并发安全）
@@ -10109,6 +10186,13 @@ class XianyuLive:
                             item_id,
                             force_refresh=force_refresh,
                         )
+                        if not item_detail_text:
+                            # 浏览器崩溃/超时常见，重试一次
+                            await asyncio.sleep(1.0)
+                            item_detail_text = await self.fetch_item_detail_from_api(
+                                item_id,
+                                force_refresh=True,
+                            )
 
                         if item_detail_text:
                             # 保存详情到数据库

@@ -302,38 +302,50 @@ class ItemPublisher:
         text = response_text or ""
         head = text[:4000]
         lowered_head = head.lower()
-        combined = f"{final_url} {head}".lower()
+        final_url_lower = (final_url or "").lower()
+        combined = f"{final_url_lower} {lowered_head}"
 
-        is_login = (
-            "login" in combined
-            or "登录" in head
-            or "mini-login" in lowered_head
-            or "havana-login" in lowered_head
-            or "fish-pc/login" in lowered_head
-        )
-        is_risk = (
-            "验证" in head
-            or "滑块" in head
-            or "滑动" in head
-            or "拦截" in head
+        # 优先区分明确的风控/滑块页与明确的登录页，避免淘宝滑块验证页导航栏含“登录”字样导致误判为登录失效
+        is_explicit_risk = (
+            "punish" in combined
             or "captcha" in combined
-            or "risk" in combined
-            or "punish" in combined
+            or "baxia" in combined
+            or "滑块" in head
+            or "滑动验证" in head
+            or "安全验证" in head
+            or "验证拦截" in head
         )
+        is_explicit_login = (
+            "mini-login" in combined
+            or "havana-login" in combined
+            or "fish-pc/login" in combined
+            or "/login" in final_url_lower
+            or "login.taobao.com" in final_url_lower
+            or "login.m.taobao.com" in final_url_lower
+        )
+        is_generic_login = "login" in final_url_lower or "登录" in head
+        is_generic_risk = "验证" in head or "滑动" in head or "拦截" in head or "risk" in final_url_lower
 
-        if is_login:
+        if is_explicit_risk and not is_explicit_login:
+            return (
+                "risk_control",
+                "触发了闲鱼风控/滑块验证，接口返回了验证页面。"
+                "请先完成滑块验证，或更换账号/代理后重试。",
+            )
+        if is_explicit_login or is_generic_login:
             return (
                 "login_expired",
                 "账号登录态已失效，接口被重定向到闲鱼登录页（返回 HTML 而非 JSON）。"
                 "请重新登录该账号获取有效 Cookie 后再试。",
             )
-        if is_risk:
+        if is_generic_risk:
             return (
                 "risk_control",
                 "触发了闲鱼风控/滑块验证，接口返回了验证页面。"
                 "请先完成滑块验证，或更换账号/代理后重试。",
             )
 
+        is_html_doc = any(tag in lowered_head for tag in ("<!doctype", "<html", "<head", "<body", "<title"))
         title = ""
         start = lowered_head.find("<title>")
         if start != -1:
@@ -348,7 +360,10 @@ class ItemPublisher:
                 "接口返回了 HTML 页面而非 JSON（可能是登录态失效或被风控拦截），"
                 f"页面标题：{title}",
             )
-        return ("html", "接口返回了 HTML 页面而非 JSON（可能是登录态失效或被风控拦截）。")
+        if is_html_doc:
+            return ("html", "接口返回了 HTML 页面而非 JSON（可能是登录态失效或被风控拦截）。")
+        snippet = head.strip()[:160]
+        return ("html", f"接口返回非 JSON 响应：{snippet}" if snippet else "接口返回空响应")
 
     @staticmethod
     def _build_html_publish_error(category: str, message: str) -> RuntimeError:

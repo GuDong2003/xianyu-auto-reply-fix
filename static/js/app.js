@@ -138,15 +138,6 @@ const LOADING_SHOW_DELAY = 120;
 // ================================
 // 通用功能 - 菜单切换和导航
 // ================================
-// 点击带子菜单的父级菜单：切换展开状态并跳转到父级页面
-function showParentSection(sectionName) {
-    const navItem = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"]`);
-    if (navItem && navItem.classList.contains('has-submenu')) {
-        navItem.classList.toggle('open');
-    }
-    showSection(sectionName);
-}
-
 function showSection(sectionName) {
     console.log('切换到页面:', sectionName); // 调试信息
 
@@ -179,15 +170,6 @@ function showSection(sectionName) {
     const activeMenuLink = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"] .nav-link`);
     if (activeMenuLink) {
         activeMenuLink.classList.add('active');
-    }
-
-    // 若激活的是子菜单，自动展开其父级菜单
-    const activeNavItem = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"]`);
-    if (activeNavItem) {
-        const submenuParent = activeNavItem.parentElement ? activeNavItem.parentElement.closest('.nav-item.has-submenu') : null;
-        if (submenuParent) {
-            submenuParent.classList.add('open');
-        }
     }
 
     // 根据不同section加载对应数据
@@ -6719,6 +6701,7 @@ async function checkAuth() {
     }
 
     // 检查是否为管理员，显示管理员菜单和功能
+    window._isAdminUser = result.is_admin === true;
     if (result.is_admin === true) {
         const adminMenuSection = document.getElementById('adminMenuSection');
         if (adminMenuSection) {
@@ -11002,49 +10985,25 @@ function initMenuManagement() {
 
     const sortedItems = getSortedMenuItems();
 
-    container.innerHTML = sortedItems.map(item => {
-        let childrenHtml = '';
-        if (Array.isArray(item.children) && item.children.length) {
-            childrenHtml = `<div class="menu-sort-children">` + item.children.map(child => `
-                <div class="menu-sort-item menu-sort-child" data-menu-id="${child.id}">
-                    <span class="drag-handle"></span>
-                    <span class="menu-icon">
-                        <i class="bi ${child.icon}"></i>
-                    </span>
-                    <span class="menu-name">${child.name}</span>
-                    ${child.required ? '<span class="badge bg-secondary">必选</span>' : ''}
-                    <div class="menu-checkbox">
-                        <div class="form-check form-switch mb-0">
-                            <input class="form-check-input" type="checkbox" id="menu-${child.id}"
-                                ${child.required ? 'checked disabled' : (menuSettings[child.id] !== false ? 'checked' : '')}
-                                data-menu-id="${child.id}">
-                        </div>
-                    </div>
-                </div>`).join('') + `</div>`;
-        }
-
-        return `
-        <div class="menu-sort-item menu-sort-parent" draggable="true" data-menu-id="${item.id}">
-            <div class="menu-sort-row">
-                <span class="drag-handle">
-                    <i class="bi bi-grip-vertical"></i>
-                </span>
-                <span class="menu-icon">
-                    <i class="bi ${item.icon}"></i>
-                </span>
-                <span class="menu-name">${item.name}</span>
-                ${item.required ? '<span class="badge bg-secondary">必选</span>' : ''}
-                <div class="menu-checkbox">
-                    <div class="form-check form-switch mb-0">
-                        <input class="form-check-input" type="checkbox" id="menu-${item.id}"
-                            ${item.required ? 'checked disabled' : (menuSettings[item.id] !== false ? 'checked' : '')}
-                            data-menu-id="${item.id}">
-                    </div>
+    container.innerHTML = sortedItems.map(item => `
+        <div class="menu-sort-item" draggable="true" data-menu-id="${item.id}">
+            <span class="drag-handle">
+                <i class="bi bi-grip-vertical"></i>
+            </span>
+            <span class="menu-icon">
+                <i class="bi ${item.icon}"></i>
+            </span>
+            <span class="menu-name">${item.name}</span>
+            ${item.required ? '<span class="badge bg-secondary">必选</span>' : ''}
+            <div class="menu-checkbox">
+                <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" id="menu-${item.id}"
+                        ${item.required ? 'checked disabled' : (menuSettings[item.id] !== false ? 'checked' : '')}
+                        data-menu-id="${item.id}">
                 </div>
             </div>
-            ${childrenHtml}
-        </div>`;
-    }).join('');
+        </div>
+    `).join('');
 
     // 绑定拖拽事件
     initDragAndDrop();
@@ -11055,7 +11014,7 @@ function initDragAndDrop() {
     const container = document.getElementById('menuManagementList');
     if (!container) return;
 
-    const items = container.querySelectorAll('.menu-sort-item[draggable="true"]');
+    const items = container.querySelectorAll('.menu-sort-item');
 
     items.forEach(item => {
         item.addEventListener('dragstart', handleDragStart);
@@ -11104,7 +11063,7 @@ function handleDrop(e) {
 
     if (draggedItem !== this) {
         const container = document.getElementById('menuManagementList');
-        const items = Array.from(container.querySelectorAll('.menu-sort-item[draggable="true"]'));
+        const items = Array.from(container.querySelectorAll('.menu-sort-item'));
         const draggedIndex = items.indexOf(draggedItem);
         const targetIndex = items.indexOf(this);
 
@@ -11124,7 +11083,7 @@ function getCurrentMenuOrder() {
     const container = document.getElementById('menuManagementList');
     if (!container) return [];
 
-    const items = container.querySelectorAll('.menu-sort-item[draggable="true"]');
+    const items = container.querySelectorAll('.menu-sort-item');
     return Array.from(items).map(item => item.dataset.menuId);
 }
 
@@ -11138,17 +11097,6 @@ async function saveMenuSettings() {
             if (checkbox) {
                 visibility[item.id] = checkbox.checked;
             }
-        }
-        // 子菜单项显示/隐藏
-        if (Array.isArray(item.children)) {
-            item.children.forEach(child => {
-                if (!child.required) {
-                    const childCheckbox = document.getElementById(`menu-${child.id}`);
-                    if (childCheckbox) {
-                        visibility[child.id] = childCheckbox.checked;
-                    }
-                }
-            });
         }
     });
 
@@ -11253,17 +11201,6 @@ function applyMenuSettings() {
 
             // 设置顺序（通过CSS order属性）
             menuItem.style.order = index;
-
-            // 处理子菜单项的显示/隐藏
-            if (Array.isArray(item.children)) {
-                item.children.forEach(child => {
-                    const childItem = menuItem.querySelector(`.nav-item[data-menu-id="${child.id}"]`);
-                    if (childItem && !child.required) {
-                        const childVisible = menuSettings[child.id] !== false;
-                        childItem.style.display = childVisible ? '' : 'none';
-                    }
-                });
-            }
         }
     });
 
@@ -17367,10 +17304,28 @@ async function loadSystemSettings() {
     }
 }
 
-// 加载商品发布参数设置
+// 加载商品发布参数设置（仅管理员可见并加载，避免普通用户触发 403）
 async function loadPublishTunableSettings() {
+    const card = document.getElementById('publishTunableSettingsCard');
     try {
-        const response = await fetch('/system-settings', {
+        let isAdmin = window._isAdminUser === true;
+        if (typeof window._isAdminUser !== 'boolean') {
+            const verifyRes = await fetch(`${apiBase}/verify`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (verifyRes.ok) {
+                const verifyData = await verifyRes.json();
+                isAdmin = verifyData.is_admin === true;
+                window._isAdminUser = isAdmin;
+            }
+        }
+        if (!isAdmin) {
+            if (card) card.style.display = 'none';
+            return;
+        }
+        if (card) card.style.display = 'block';
+
+        const response = await fetch(`${apiBase}/system-settings`, {
             headers: { 'Authorization': `Bearer ${authToken}` }
         });
         if (!response.ok) throw new Error('加载商品发布参数失败');
@@ -17389,6 +17344,10 @@ async function loadPublishTunableSettings() {
 }
 
 async function savePublishTunableSettings() {
+    if (window._isAdminUser !== true) {
+        showToast('仅管理员可修改发布队列参数', 'warning');
+        return;
+    }
     const statusBox = document.getElementById('publishTunableSettingsStatus');
     const payloads = [
         { key: 'account_publish_interval', input: 'accountPublishInterval', desc: '同账号发布间隔（秒）' },
@@ -17405,7 +17364,7 @@ async function savePublishTunableSettings() {
                 showToast(`${p.desc} 不能为空`, 'warning');
                 return;
             }
-            const response = await fetch(`/system-settings/${p.key}`, {
+            const response = await fetch(`${apiBase}/system-settings/${p.key}`, {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
@@ -24599,7 +24558,10 @@ function pmStatusBadge(status) {
     if (status === 'publishing') {
         return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
     }
-    const map = { success: 'success', failed: 'danger', pending: 'secondary', pending_retry: 'info' };
+    if (status === 'pending_retry') {
+        return `<span class="badge bg-info text-dark">${escapeHtml(pmStatusText(status))}</span>`;
+    }
+    const map = { success: 'success', failed: 'danger', pending: 'secondary' };
     const cls = map[status] || 'secondary';
     return `<span class="badge bg-${cls}">${escapeHtml(pmStatusText(status))}</span>`;
 }
@@ -24797,13 +24759,18 @@ function renderPmCharts(data) {
     const accountStatus = data.by_account_status || {};
     const accountIds = Object.keys(accountStatus);
     const accountLabels = accountIds.length ? accountIds : labels;
-    const statusOrder = ['pending', 'publishing', 'success', 'failed', 'pending_retry'];
-    const accountStatusDatasets = statusOrder.map(s => ({
-        label: pmStatusText(s),
-        data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
-        backgroundColor: statusColorMap[s] || '#64748b',
-        borderRadius: 4,
-    }));
+    const hasPendingRetry = accountLabels.some(id => Number((accountStatus[id] || {}).pending_retry) > 0);
+    const statusOrder = hasPendingRetry
+        ? ['success', 'failed', 'publishing', 'pending', 'pending_retry']
+        : ['success', 'failed', 'publishing', 'pending'];
+    const accountStatusDatasets = accountIds.length
+        ? statusOrder.map(s => ({
+            label: pmStatusText(s),
+            data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
+            backgroundColor: statusColorMap[s] || '#64748b',
+            borderRadius: 4,
+        }))
+        : [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }];
 
     if (pmAccountChart) pmAccountChart.destroy();
     const acEl = document.getElementById('pmAccountChart');
@@ -24839,15 +24806,24 @@ function renderPmCharts(data) {
     (data.by_date || []).forEach(x => dateSet.add(x.date));
     const allDates = Array.from(dateSet).sort();
     const linePalette = ['#4f46e5', '#0d9488', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#65a30d', '#db2777', '#2563eb', '#ca8a04'];
-    const accountDateDatasets = trendAccountIds.map((id, i) => ({
-        label: id,
-        data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
-        borderColor: linePalette[i % linePalette.length],
-        backgroundColor: linePalette[i % linePalette.length],
-        fill: false,
-        tension: 0.25,
-        pointRadius: 2,
-    }));
+    const accountDateDatasets = trendAccountIds.length
+        ? trendAccountIds.map((id, i) => ({
+            label: id,
+            data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
+            borderColor: linePalette[i % linePalette.length],
+            backgroundColor: linePalette[i % linePalette.length],
+            fill: false,
+            tension: 0.25,
+            pointRadius: 2,
+        }))
+        : [{
+            label: '发布量',
+            data: dateCounts,
+            borderColor: '#4f46e5',
+            backgroundColor: 'rgba(79, 70, 229, 0.14)',
+            fill: true,
+            tension: 0.25,
+        }];
 
     if (pmTrendChart) pmTrendChart.destroy();
     const trEl = document.getElementById('pmTrendChart');

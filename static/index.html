@@ -1041,18 +1041,46 @@
               </div>
             </div>
 
+            <div class="card item-publish-log-card mt-4">
+              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <h5 class="mb-0">发布记录</h5>
+                <div class="d-flex align-items-center gap-2">
+                  <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="showSection('publish-manage')">
+                    <i class="bi bi-clipboard-data me-1"></i>统计与全部
+                  </button>
+                  <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="loadItemPublishLogs()">
+                    <i class="bi bi-arrow-clockwise me-1"></i>刷新
+                  </button>
+                </div>
+              </div>
+              <div class="card-body">
+                <div id="publishLogList" class="item-publish-side-list">
+                  <div class="item-publish-preview-empty">暂无发布记录</div>
+                </div>
+              </div>
+            </div>
           </div>
         </div>
       </div>
     </div>
 
     <div id="publish-manage-section" class="content-section">
-      <div class="content-header">
-        <h2 class="mb-0">
-          <i class="bi bi-clipboard-data me-2"></i>
-          发布管理
-        </h2>
-        <p class="text-muted mb-0">查看各账号的发布记录与统计</p>
+      <div class="content-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+        <div>
+          <h2 class="mb-0">
+            <i class="bi bi-clipboard-data me-2"></i>
+            发布管理
+          </h2>
+          <p class="text-muted mb-0">查看各账号的发布记录、趋势统计与外部发品 API 接入</p>
+        </div>
+        <div class="d-flex align-items-center gap-2">
+          <button type="button" class="btn btn-outline-primary btn-sm pm-header-token-btn" onclick="showCreateExternalTokenModal(['products:publish', 'products:read'])">
+            <i class="bi bi-key me-1"></i>新建发品 Token
+          </button>
+          <button type="button" class="btn btn-primary btn-sm" onclick="loadPublishManage(pmPage)">
+            <i class="bi bi-arrow-clockwise me-1"></i>刷新数据
+          </button>
+        </div>
       </div>
       <div class="content-body">
         <!-- 统计图表 -->
@@ -1988,7 +2016,7 @@
               <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
                 <div>
                   <h5 class="mb-0"><i class="bi bi-key me-2"></i>外部授权 API Token</h5>
-                  <small class="external-delivery-header-subtitle">持久化、可吊销、最小权限（仅限外部发货与状态查询，与后台登录隔离）</small>
+                  <small class="external-delivery-header-subtitle">持久化、可吊销、最小权限（支持外部授权发货与商品发布自动化，与后台登录会话隔离）</small>
                 </div>
                 <button class="btn btn-sm external-delivery-header-btn" onclick="showCreateExternalTokenModal()">
                   <i class="bi bi-plus-lg me-1"></i>新建 Token
@@ -3764,29 +3792,47 @@
           </div>
         </div>
 
-        <!-- API Token（第三方调用鉴权） -->
+        <!-- 外部授权 API Token（统一最小权限鉴权：支持商品发布与外部授权发货） -->
         <div class="row mt-4">
           <div class="col-12">
             <div class="card">
-              <div class="card-header">
-                <i class="bi bi-key me-2"></i>API Token
+              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div>
+                  <h5 class="mb-0"><i class="bi bi-key me-2"></i>外部授权 API Token</h5>
+                  <small class="external-delivery-header-subtitle">仅存 SHA-256 哈希、支持最小权限勾选与随时吊销（外部发品与外部发货通用，绝不暴露全站超管会话）</small>
+                </div>
+                <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="showCreateExternalTokenModal(['orders:deliver', 'orders:read', 'products:publish', 'products:read'])">
+                  <i class="bi bi-plus-lg me-1"></i>新建 Token
+                </button>
               </div>
               <div class="card-body">
-                <div class="alert alert-info mb-3">
-                  <i class="bi bi-info-circle me-2"></i>
-                  用于第三方程序直接调用接口鉴权（替代账号密码）。请求头携带 <code>Authorization: Bearer &lt;token&gt;</code>。
+                <div class="table-responsive">
+                  <table class="table table-sm table-hover align-middle mb-3 external-tokens-table">
+                    <thead>
+                      <tr>
+                        <th>名称 / 前缀</th>
+                        <th>权限范围</th>
+                        <th>状态</th>
+                        <th>最近使用</th>
+                        <th>操作</th>
+                      </tr>
+                    </thead>
+                    <tbody id="systemSettingsExternalTokensTableBody">
+                      <tr>
+                        <td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td>
+                      </tr>
+                    </tbody>
+                  </table>
                 </div>
-                <div class="input-group mb-3">
-                  <input type="text" class="form-control" id="apiTokenDisplay" readonly placeholder="尚未生成 API Token">
-                  <button class="btn btn-outline-secondary" type="button" id="apiTokenCopyBtn" onclick="copyApiToken()">
-                    <i class="bi bi-clipboard me-1"></i>复制
-                  </button>
-                </div>
-                <div>
-                  <button type="button" class="btn btn-primary" onclick="generateApiToken()">
-                    <i class="bi bi-arrow-repeat me-1"></i>生成新 Token
-                  </button>
-                </div>
+                <details class="small">
+                  <summary class="fw-semibold text-muted" style="cursor: pointer;">查看外部程序调用示例（商品发布 / 外部发货 / Token 自检）</summary>
+                  <div class="mt-2 external-delivery-example-box">
+                    <div class="mb-1"><strong>校验 Token 权限：</strong><code>GET /api/external/token-info</code></div>
+                    <div class="mb-1"><strong>商品发布 / 批次与日志查询：</strong><code>POST /product-publish</code> · <code>POST /product-publish/batch</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
+                    <div class="mb-2"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
+                    <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
+                  </div>
+                </details>
               </div>
             </div>
           </div>
@@ -5291,6 +5337,18 @@
                   <code>orders:read</code> — 允许查询订单发货进度与外部请求状态
                 </label>
               </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopePublish" value="products:publish">
+                <label class="form-check-label" for="externalTokenScopePublish">
+                  <code>products:publish</code> — 允许调用商品发布、素材管理与图片上传接口
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeProductsRead" value="products:read">
+                <label class="form-check-label" for="externalTokenScopeProductsRead">
+                  <code>products:read</code> — 允许查询发布记录、统计、批次进度与本人账号ID列表
+                </label>
+              </div>
             </div>
           </form>
 
@@ -5324,7 +5382,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.11"></script>
+  <script src="/static/js/app.js?v=1.2.12"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>

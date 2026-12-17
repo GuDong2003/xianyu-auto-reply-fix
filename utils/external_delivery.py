@@ -11,7 +11,12 @@ VALID_TRIGGER_MODES = ('auto', 'manual_only', 'external_only')
 VALID_DELIVERY_TRIGGERS = ('auto', 'manual', 'external')
 
 EXTERNAL_TOKEN_PREFIX = 'xyext_'
-VALID_EXTERNAL_TOKEN_SCOPES = ('orders:deliver', 'orders:read')
+VALID_EXTERNAL_TOKEN_SCOPES = (
+    'orders:deliver',
+    'orders:read',
+    'products:publish',
+    'products:read',
+)
 DEFAULT_EXTERNAL_TOKEN_SCOPES = ('orders:deliver', 'orders:read')
 
 SENSITIVE_PLACEHOLDERS: Set[str] = {'delivery_token'}

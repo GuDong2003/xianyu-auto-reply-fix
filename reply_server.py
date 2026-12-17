@@ -1096,37 +1096,22 @@ def generate_token() -> str:
 
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
-    """验证token并返回用户信息（兼容会话 token 与长期 API Token）"""
+    """验证token并返回用户信息"""
     if not credentials:
         return None
 
     token = credentials.credentials
-    if token in SESSION_TOKENS:
-        token_data = SESSION_TOKENS[token]
+    if token not in SESSION_TOKENS:
+        return None
 
-        # 检查token是否过期
-        if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
-            del SESSION_TOKENS[token]
-            return None
+    token_data = SESSION_TOKENS[token]
 
-        return token_data
+    # 检查token是否过期
+    if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
+        del SESSION_TOKENS[token]
+        return None
 
-    # 长期 API Token（api_tokens 表，绑定生成它的用户，角色随该用户）
-    try:
-        api_user_id = db_manager.get_user_id_by_api_token(token)
-        if api_user_id is not None:
-            user = db_manager.get_user_by_id(api_user_id)
-            if user:
-                return {
-                    'user_id': user['id'],
-                    'username': user['username'],
-                    'is_admin': bool(user.get('is_admin')),
-                    'timestamp': time.time(),
-                }
-    except Exception as e:
-        logger.warning(f"API Token 校验失败: {e}")
-
-    return None
+    return token_data
 
 
 def verify_admin_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Dict[str, Any]:
@@ -1200,7 +1185,7 @@ def _extract_raw_external_token(request: Request, credentials: Optional[HTTPAuth
     return None
 
 
-def require_external_token(required_scope: str):
+def require_external_token(required_scope: Optional[str] = None):
     """独立外部 API Token 鉴权依赖（与 Web 登录会话 SESSION_TOKENS 完全隔离，强制最小权限）。"""
     def _dependency(
         request: Request,
@@ -1218,10 +1203,56 @@ def require_external_token(required_scope: str):
         if not token_info:
             raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
 
-        if not token_has_scope(token_info, required_scope):
+        if required_scope and not token_has_scope(token_info, required_scope):
             raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
 
         return token_info
+
+    return _dependency
+
+
+def require_user_or_external_scope(required_scope: str):
+    """兼容后台登录会话与具备指定最小权限 Scope 的外部 API Token（xyext_）。"""
+    def _dependency(
+        request: Request,
+        credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    ) -> Dict[str, Any]:
+        from db_manager import db_manager
+        from utils.external_delivery import EXTERNAL_TOKEN_PREFIX, token_has_scope
+
+        header_api_token = (request.headers.get('X-API-Token') or '').strip()
+        bearer_token = (
+            (credentials.credentials or '').strip()
+            if credentials and credentials.credentials else ''
+        )
+        candidate_ext = header_api_token or (
+            bearer_token if bearer_token.startswith(EXTERNAL_TOKEN_PREFIX) else ''
+        )
+
+        if candidate_ext:
+            client_ip = request.client.host if request.client else None
+            token_info = db_manager.verify_external_api_token(candidate_ext, client_ip=client_ip)
+            if not token_info:
+                raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
+            if not token_has_scope(token_info, required_scope):
+                raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
+            return {
+                'user_id': token_info['user_id'],
+                'username': token_info.get('username') or f"user_{token_info['user_id']}",
+                'is_admin': False,
+                'auth_type': 'external_token',
+                'external_token_id': token_info.get('token_id'),
+                'external_scopes': token_info.get('scopes') or [],
+            }
+
+        user_info = verify_token(credentials)
+        if not user_info:
+            raise HTTPException(
+                status_code=status.HTTP_401_UNAUTHORIZED,
+                detail="未授权访问",
+                headers={"WWW-Authenticate": "Bearer"},
+            )
+        return user_info
 
     return _dependency
 
@@ -2003,19 +2034,6 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
                              current_user:Dict[str,Any]=Depends(get_current_user)):
     from utils.login_audit import LoginAuditStore
     return LoginAuditStore(db_manager).list_accounts(current_user['user_id'],page,page_size,success,keyword)
-
-
-# API Token 查询/生成（当前登录用户，角色随用户）
-@app.get('/api-token')
-def get_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
-    token = db_manager.get_api_token_by_user(current_user['user_id']) or ''
-    return {"success": True, "token": token, "configured": bool(token)}
-
-
-@app.post('/api-token/generate')
-def generate_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
-    token = db_manager.create_api_token(current_user['user_id'])
-    return {"success": True, "token": token}
 
 
 # 验证token接口
@@ -4852,7 +4870,7 @@ async def _run_live_instance_on_manager_loop(
 
 
 @app.get("/cookies")
-def list_cookies(current_user: Dict[str, Any] = Depends(get_current_user)):
+def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     if cookie_manager.manager is None:
         return []
 
@@ -9933,7 +9951,7 @@ async def add_image_keyword_batch(
 @app.post("/upload-image")
 async def upload_image(
     image: UploadFile = File(...),
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """上传图片（用于卡券等功能）"""
     try:
@@ -11346,7 +11364,7 @@ async def associate_auto_relist_result(event_id: int, request: RelistResultIn, c
 def list_product_materials(
     page: int = 1,
     page_size: int = 20,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """分页获取当前用户的商品发布素材。"""
     return {
@@ -11358,7 +11376,7 @@ def list_product_materials(
 @app.post("/product-materials")
 def create_product_material(
     request: ProductMaterialRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     """保存商品发布素材。"""
     data = _normalize_product_publish_data(_model_to_dict(request), partial=False)
@@ -11375,7 +11393,7 @@ def create_product_material(
 @app.get("/product-materials/{material_id}")
 def get_product_material(
     material_id: int,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     material = db_manager.get_product_material(material_id, current_user['user_id'])
     if not material:
@@ -11387,7 +11405,7 @@ def get_product_material(
 def update_product_material(
     material_id: int,
     request: ProductMaterialUpdateRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     existing = db_manager.get_product_material(material_id, current_user['user_id'])
     if not existing:
@@ -11416,7 +11434,7 @@ def update_product_material(
 @app.delete("/product-materials/{material_id}")
 def delete_product_material(
     material_id: int,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     if not db_manager.delete_product_material(material_id, current_user['user_id']):
         raise HTTPException(status_code=404, detail="商品素材不存在")
@@ -11427,18 +11445,28 @@ def delete_product_material(
 def get_publish_logs_stats(
     account_id: Optional[str] = None,
     days: int = 7,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
-    """发布记录统计：按账号/状态/日期聚合。"""
+    """发布记录统计：按账号/状态/日期聚合，并返回当前用户可选账号ID列表（不含任何Cookie明文）。"""
     if account_id:
         _ensure_cookie_access(account_id, current_user)
+    user_id = current_user['user_id']
+    stats = db_manager.get_publish_logs_stats(
+        user_id=user_id,
+        account_id=account_id,
+        days=days,
+    )
+    all_stats_accounts = (
+        stats.get('by_account') or []
+        if not account_id
+        else (db_manager.get_publish_logs_stats(user_id=user_id, account_id=None, days=days).get('by_account') or [])
+    )
+    owned_cookie_ids = set((db_manager.get_all_cookies(user_id) or {}).keys())
+    log_account_ids = {str(item.get('account_id') or '').strip() for item in all_stats_accounts if item.get('account_id')}
     return {
         "success": True,
-        **db_manager.get_publish_logs_stats(
-            user_id=current_user['user_id'],
-            account_id=account_id,
-            days=days,
-        ),
+        "account_ids": sorted(cid for cid in (owned_cookie_ids | log_account_ids) if cid),
+        **stats,
     }
 
 
@@ -11449,7 +11477,7 @@ def list_publish_logs(
     batch_id: Optional[str] = None,
     page: int = 1,
     page_size: int = 20,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     if account_id:
         _ensure_cookie_access(account_id, current_user)
@@ -11469,7 +11497,7 @@ def list_publish_logs(
 @app.delete("/publish-logs/old")
 def clear_old_publish_logs(
     days: int = 30,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     deleted = db_manager.clear_old_publish_logs(current_user['user_id'], days=days)
     return {"success": True, "message": f"已清理 {deleted} 条发布日志", "deleted": deleted}
@@ -11478,7 +11506,7 @@ def clear_old_publish_logs(
 @app.post("/product-publish")
 async def publish_product_json(
     request: ProductSinglePublishRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     """通过 JSON 素材发布单个商品，图片支持已上传 URL 或 Base64。"""
     data = _normalize_product_publish_data({
@@ -11515,7 +11543,7 @@ async def publish_product_json(
 async def batch_publish_products(
     request: ProductBatchPublishRequest,
     background_tasks: BackgroundTasks,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     """按账号和素材组合启动后台批量发布。"""
     account_ids = _dedupe_str_list(request.account_ids, "发布账号")
@@ -11570,7 +11598,7 @@ async def batch_publish_products(
 @app.get("/product-publish/batch/{batch_id}")
 def get_product_publish_batch_status(
     batch_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     return {
         "success": True,
@@ -11591,7 +11619,7 @@ async def publish_item(
     can_self_pickup: str = Form(default="false"),
     sku_config: str = Form(default=""),
     images: List[UploadFile] = File(...),
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
     """发布单个商品，并在成功后同步到本地商品列表。"""
     image_payloads = []
@@ -11625,7 +11653,7 @@ async def publish_item(
 
 
 @app.get("/items/cookie/{cookie_id}")
-def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取指定Cookie的商品信息"""
     try:
         # 检查cookie是否属于当前用户
@@ -11645,7 +11673,7 @@ def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_
 
 
 @app.get("/items/{cookie_id}/{item_id}")
-def get_item_detail(cookie_id: str, item_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_item_detail(cookie_id: str, item_id: str, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取商品详情"""
     try:
         # 检查cookie是否属于当前用户
@@ -16280,6 +16308,22 @@ def _build_external_delivery_response_payload(
         "created_at": record.get('created_at'),
         "updated_at": record.get('updated_at'),
         "review_resolved_at": record.get('review_resolved_at'),
+    }
+
+
+@app.get('/api/external/token-info')
+def get_external_token_info(
+    external_auth: Dict[str, Any] = Depends(require_external_token()),
+):
+    """外部 Token 自检接口：校验 xyext_ 外部授权令牌是否有效并返回其所属权限范围。"""
+    return {
+        "success": True,
+        "valid": True,
+        "token_id": external_auth.get('token_id'),
+        "name": external_auth.get('name'),
+        "token_prefix": external_auth.get('token_prefix'),
+        "user_id": external_auth.get('user_id'),
+        "scopes": external_auth.get('scopes') or [],
     }
 
 

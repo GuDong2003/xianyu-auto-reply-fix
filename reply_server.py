@@ -10319,6 +10319,11 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
         from db_manager import db_manager
         user_id = current_user['user_id']
         card_id = rule_data.get('card_id')
+        keyword = str(rule_data.get('keyword') or '').strip()
+        item_id = str(rule_data.get('item_id') or '').strip()
+
+        if not keyword and not item_id:
+            raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
 
         if card_id is not None:
             card = db_manager.get_card_by_id(card_id, user_id)
@@ -10326,7 +10331,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
                 raise HTTPException(status_code=404, detail="卡券不存在")
 
         rule_id = db_manager.create_delivery_rule(
-            keyword=rule_data.get('keyword'),
+            keyword=keyword or None,
             card_id=card_id,
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
@@ -10363,6 +10368,12 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
         from db_manager import db_manager
         user_id = current_user['user_id']
         card_id = rule_data.get('card_id')
+        keyword = rule_data.get('keyword')
+        item_id = rule_data.get('item_id')
+        has_keyword = bool(str(keyword or '').strip())
+        has_item_id = bool(str(item_id or '').strip())
+        if not has_keyword and not has_item_id:
+            raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
 
         if card_id is not None:
             card = db_manager.get_card_by_id(card_id, user_id)

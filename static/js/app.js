@@ -9800,8 +9800,9 @@ async function saveDeliveryRule() {
     const enabled = document.getElementById('ruleEnabled').checked;
     const description = document.getElementById('ruleDescription').value;
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    const itemId = document.getElementById('boundItem').value || '';
+    if ((!keyword && !itemId) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（二选一）', 'warning');
         return;
     }
 
@@ -9811,7 +9812,7 @@ async function saveDeliveryRule() {
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
         description: description,
-        item_id: document.getElementById('boundItem').value || null
+        item_id: itemId || null
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10315,8 +10316,9 @@ async function updateDeliveryRule() {
     const enabled = document.getElementById('editRuleEnabled').checked;
     const description = document.getElementById('editRuleDescription').value;
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    const itemId = document.getElementById('editBoundItem').value || '';
+    if ((!keyword && !itemId) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（二选一）', 'warning');
         return;
     }
 
@@ -10326,7 +10328,7 @@ async function updateDeliveryRule() {
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
         description: description,
-        item_id: document.getElementById('editBoundItem').value || null
+        item_id: itemId || null
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {

@@ -5055,9 +5055,9 @@
         <div class="modal-body">
           <form id="addDeliveryRuleForm">
             <div class="mb-3">
-              <label class="form-label">商品关键字 <span class="text-danger">*</span></label>
-              <input type="text" class="form-control" id="productKeyword" placeholder="例如：游戏点卡、会员卡等" required>
-              <small class="form-text text-muted">当商品标题包含此关键字时触发自动发货</small>
+              <label class="form-label">商品关键字 <span class="text-muted">(与绑定商品二选一)</span></label>
+              <input type="text" class="form-control" id="productKeyword" placeholder="例如：游戏点卡、会员卡等">
+              <small class="form-text text-muted">按商品标题匹配触发发货；若下方绑定了商品，此处可留空</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5111,9 +5111,9 @@
           <form id="editDeliveryRuleForm">
             <input type="hidden" id="editRuleId">
             <div class="mb-3">
-              <label class="form-label">商品关键字 <span class="text-danger">*</span></label>
-              <input type="text" class="form-control" id="editProductKeyword" required>
-              <small class="form-text text-muted">当商品标题包含此关键字时触发自动发货</small>
+              <label class="form-label">商品关键字 <span class="text-muted">(与绑定商品二选一)</span></label>
+              <input type="text" class="form-control" id="editProductKeyword">
+              <small class="form-text text-muted">按商品标题匹配触发发货；若下方绑定了商品，此处可留空</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>

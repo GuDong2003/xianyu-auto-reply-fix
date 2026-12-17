@@ -5417,7 +5417,8 @@ Cookie数量: {cookie_count}
     # ==================== 自动发货规则方法 ====================
 
     def create_delivery_rule(self, keyword: str, card_id: int, delivery_count: int = 1,
-                           enabled: bool = True, description: str = None, user_id: int = None):
+                           enabled: bool = True, description: str = None, user_id: int = None,
+                           item_id: str = None):
         """创建发货规则"""
         with self.lock:
             try:
@@ -5431,9 +5432,9 @@ Cookie数量: {cookie_count}
                         raise ValueError(f"卡券不存在或无权限访问: {card_id}")
 
                 cursor.execute('''
-                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, description, user_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ''', (keyword, card_id, delivery_count, enabled, description, user_id))
+                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, description, user_id, item_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (keyword, card_id, delivery_count, enabled, description, user_id, item_id))
                 self.conn.commit()
                 rule_id = cursor.lastrowid
                 logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id})")
@@ -5453,9 +5454,10 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.item_id, ii.item_title
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
+                    LEFT JOIN item_info ii ON ii.item_id = dr.item_id
                     WHERE dr.user_id = ?
                     ORDER BY dr.created_at DESC
                     ''', (user_id,))
@@ -5465,9 +5467,10 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.item_id, ii.item_title
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
+                    LEFT JOIN item_info ii ON ii.item_id = dr.item_id
                     ORDER BY dr.created_at DESC
                     ''')
 
@@ -5489,7 +5492,9 @@ Cookie数量: {cookie_count}
                         'spec_name': row[12],
                         'spec_value': row[13],
                         'spec_name_2': row[14],
-                        'spec_value_2': row[15]
+                        'spec_value_2': row[15],
+                        'item_id': row[16],
+                        'item_title': row[17]
                     })
 
                 return rules
@@ -5736,7 +5741,8 @@ Cookie数量: {cookie_count}
 
     def update_delivery_rule(self, rule_id: int, keyword: str = None, card_id: int = None,
                            delivery_count: int = None, enabled: bool = None,
-                           description: str = None, user_id: int = None):
+                           description: str = None, user_id: int = None,
+                           item_id: str = None):
         """更新发货规则（支持用户隔离）"""
         with self.lock:
             try:
@@ -5768,6 +5774,9 @@ Cookie数量: {cookie_count}
                 if description is not None:
                     update_fields.append("description = ?")
                     params.append(description)
+                if item_id is not None:
+                    update_fields.append("item_id = ?")
+                    params.append(item_id)
 
                 if not update_fields:
                     return True  # 没有需要更新的字段

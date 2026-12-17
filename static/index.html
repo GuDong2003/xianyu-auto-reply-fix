@@ -1041,17 +1041,19 @@
               </div>
             </div>
 
-            <div class="card item-publish-log-card mt-4">
+          </div>
+        </div>
+
+        <!-- 商品发布参数 (仅管理员可见) -->
+        <div id="publish-tunable-settings" class="row mt-4" style="display: none;">
+          <div class="col-12">
+            <div class="card">
               <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-                <h5 class="mb-0">发布记录</h5>
-                <div class="d-flex align-items-center gap-2">
-                  <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="showSection('publish-manage')">
-                    <i class="bi bi-clipboard-data me-1"></i>统计与全部
-                  </button>
-                  <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="loadItemPublishLogs()">
-                    <i class="bi bi-arrow-clockwise me-1"></i>刷新
-                  </button>
+                <div>
+                  <span class="fw-semibold"><i class="bi bi-send me-2"></i>商品发布参数</span>
+                  <div class="text-muted small mt-1">控制每账号发布队列的限速、空闲回收与登录态失效重试，保存后立即生效。</div>
                 </div>
+                <span class="badge bg-warning">管理员专用</span>
               </div>
               <div class="card-body">
                 <div class="row g-3">
@@ -1164,91 +1166,6 @@
       </div>
     </div>
 
-    <div id="publish-manage-section" class="content-section">
-      <div class="content-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-        <div>
-          <h2 class="mb-0">
-            <i class="bi bi-clipboard-data me-2"></i>
-            发布管理
-          </h2>
-          <p class="text-muted mb-0">查看各账号的发布记录、趋势统计与外部发品 API 接入</p>
-        </div>
-        <div class="d-flex align-items-center gap-2">
-          <button type="button" class="btn btn-outline-primary btn-sm pm-header-token-btn" onclick="showCreateExternalTokenModal(['products:publish', 'products:read'])">
-            <i class="bi bi-key me-1"></i>新建发品 Token
-          </button>
-          <button type="button" class="btn btn-primary btn-sm" onclick="loadPublishManage(pmPage)">
-            <i class="bi bi-arrow-clockwise me-1"></i>刷新数据
-          </button>
-        </div>
-      </div>
-      <div class="content-body">
-        <!-- 统计图表 -->
-        <div id="pmChartsArea">
-        <div class="row mb-4">
-          <div class="col-md-7 mb-3 mb-md-0">
-            <div class="card h-100">
-              <div class="card-body">
-                <h6 class="mb-3">各账号发布量</h6>
-                <div class="chart-container" style="height: 280px;"><canvas id="pmAccountChart"></canvas></div>
-              </div>
-            </div>
-          </div>
-          <div class="col-md-5">
-            <div class="card h-100">
-              <div class="card-body">
-                <h6 class="mb-3">发布状态分布</h6>
-                <div class="chart-container" style="height: 280px;"><canvas id="pmStatusChart"></canvas></div>
-              </div>
-            </div>
-          </div>
-        </div>
-        <div class="card mb-4">
-          <div class="card-body">
-            <h6 class="mb-3">近 7 天发布趋势</h6>
-            <div class="chart-container" style="height: 180px;"><canvas id="pmTrendChart"></canvas></div>
-          </div>
-        </div>
-        </div>
-        <div id="pmChartsEmpty" style="display:none;" class="text-center text-muted py-4">
-          <i class="bi bi-inbox me-1"></i>暂无数据
-        </div>
-        <!-- 筛选 + 列表 -->
-        <div class="card">
-          <div class="card-body">
-            <div class="row mb-3">
-              <div class="col-md-4">
-                <label class="form-label">筛选账号</label>
-                <select class="form-select" id="pmAccountFilter" onchange="loadPublishManage(1)"><option value="">所有账号</option></select>
-              </div>
-              <div class="col-md-3">
-                <label class="form-label">筛选状态</label>
-                <select class="form-select" id="pmStatusFilter" onchange="loadPublishManage(1)">
-                  <option value="">所有状态</option>
-                  <option value="success">成功</option>
-                  <option value="failed">失败</option>
-                  <option value="pending">待发布</option>
-                  <option value="publishing">发布中</option>
-                </select>
-              </div>
-            </div>
-            <div class="table-responsive">
-              <table class="table table-hover align-middle">
-                <thead><tr><th>账号</th><th>商品</th><th>状态</th><th>时间</th><th>商品ID</th><th>错误信息</th></tr></thead>
-                <tbody id="pmLogTable"></tbody>
-              </table>
-            </div>
-            <div class="d-flex justify-content-between align-items-center mt-3">
-              <button class="btn btn-outline-secondary btn-sm" id="pmPrevBtn" onclick="loadPublishManage(pmPage-1)">上一页</button>
-              <span id="pmPageInfo" class="text-muted">第 1 页</span>
-              <button class="btn btn-outline-secondary btn-sm" id="pmNextBtn" onclick="loadPublishManage(pmPage+1)">下一页</button>
-            </div>
-          </div>
-        </div>
-      </div>
-    </div>
-
-    <!-- 商品管理内容 -->
     <div id="items-section" class="content-section">
       <div class="content-header">
         <h2 class="mb-0">
@@ -1961,7 +1878,7 @@
               </div>
               <div class="card-body">
                 <div class="table-responsive">
-                  <table class="table table-hover delivery-rules-table">
+                  <table class="table table-hover">
                     <thead>
                       <tr>
                         <th>卡券名称</th>
@@ -2047,13 +1964,12 @@
               </div>
               <div class="card-body">
                 <div class="table-responsive">
-                  <table class="table table-hover delivery-rules-table">
+                  <table class="table table-hover">
                     <thead>
                       <tr>
                         <th>商品关键字</th>
                         <th>匹配卡券</th>
                         <th>卡券类型</th>
-                        <th>触发模式</th>
                         <!-- <th>发货数量</th> 隐藏发货数量列 -->
                         <th>状态</th>
                         <th>已发货次数</th>
@@ -2062,7 +1978,7 @@
                     </thead>
                     <tbody id="deliveryRulesTableBody">
                       <tr>
-                        <td colspan="7" class="text-center py-4 text-muted">
+                        <td colspan="8" class="text-center py-4 text-muted">
                           <i class="bi bi-truck fs-1 d-block mb-3"></i>
                           <h5>暂无发货规则</h5>
                           <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -2103,94 +2019,6 @@
                     <span>总发货量</span>
                     <span class="badge bg-warning" id="totalDeliveries">0</span>
                   </div>
-                </div>
-              </div>
-            </div>
-          </div>
-        </div>
-
-        <!-- 外部授权发货集成与待核查管理 -->
-        <div class="row mt-4 g-3">
-          <div class="col-lg-6">
-            <div class="card h-100">
-              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-                <div>
-                  <h5 class="mb-0"><i class="bi bi-key me-2"></i>外部授权 API Token</h5>
-                  <small class="external-delivery-header-subtitle">持久化、可吊销、最小权限（支持外部授权发货与商品发布自动化，与后台登录会话隔离）</small>
-                </div>
-                <button class="btn btn-sm external-delivery-header-btn" onclick="showCreateExternalTokenModal()">
-                  <i class="bi bi-plus-lg me-1"></i>新建 Token
-                </button>
-              </div>
-              <div class="card-body">
-                <div class="table-responsive">
-                  <table class="table table-sm table-hover align-middle mb-3 external-tokens-table">
-                    <thead>
-                      <tr>
-                        <th>名称 / 前缀</th>
-                        <th>权限</th>
-                        <th>状态</th>
-                        <th>最近使用</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody id="externalApiTokensTableBody">
-                      <tr>
-                        <td colspan="5" class="text-center text-muted py-3">暂无外部 API Token</td>
-                      </tr>
-                    </tbody>
-                  </table>
-                </div>
-                <details class="small">
-                  <summary class="fw-semibold text-muted" style="cursor: pointer;">查看外部授权接口调用示例</summary>
-                  <div class="mt-2 external-delivery-example-box">
-                    <div class="mb-1"><strong>触发发货：</strong><code>POST /api/external/orders/{order_id}/deliver</code></div>
-                    <div class="mb-1"><strong>查询订单状态：</strong><code>GET /api/external/orders/{order_id}/delivery-status</code></div>
-                    <div class="mb-2"><strong>查询单次请求：</strong><code>GET /api/external/delivery-requests/{delivery_request_id}</code></div>
-                    <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -X POST "&lt;服务地址&gt;/api/external/orders/ORDER_ID/deliver" \
-  -H "Authorization: Bearer xyext_你的外部Token" \
-  -H "Content-Type: application/json" \
-  -d '{"idempotency_key":"idem-001","delivery_request_id":"req-001","delivery_token":"一次性订单授权令牌"}'</pre>
-                  </div>
-                </details>
-              </div>
-            </div>
-          </div>
-
-          <div class="col-lg-6">
-            <div class="card h-100">
-              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-                <div>
-                  <h5 class="mb-0"><i class="bi bi-shield-exclamation me-2"></i>外部发货请求与待核查</h5>
-                  <small class="external-delivery-header-subtitle">上游超时/5xx 等不确定结果会自动锁定防重领，核对上游后点击“核查放行”</small>
-                </div>
-                <div class="d-flex align-items-center gap-2">
-                  <div class="form-check form-switch mb-0 external-delivery-header-switch">
-                    <input class="form-check-input" type="checkbox" id="externalRequestsReviewOnly" onchange="loadExternalDeliveryRequests()">
-                    <label class="form-check-label small" for="externalRequestsReviewOnly">仅看待核查</label>
-                  </div>
-                  <button class="btn btn-sm external-delivery-header-btn" onclick="loadExternalDeliveryRequests()" title="刷新列表">
-                    <i class="bi bi-arrow-clockwise"></i>
-                  </button>
-                </div>
-              </div>
-              <div class="card-body">
-                <div class="table-responsive">
-                  <table class="table table-sm table-hover align-middle mb-0 external-requests-table">
-                    <thead>
-                      <tr>
-                        <th>订单 / 请求标识</th>
-                        <th>状态</th>
-                        <th>说明</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody id="externalDeliveryRequestsTableBody">
-                      <tr>
-                        <td colspan="4" class="text-center text-muted py-3">暂无外部发货记录</td>
-                      </tr>
-                    </tbody>
-                  </table>
                 </div>
               </div>
             </div>
@@ -3892,47 +3720,29 @@
           </div>
         </div>
 
-        <!-- 外部授权 API Token（统一最小权限鉴权：支持商品发布与外部授权发货） -->
+        <!-- API Token（第三方调用鉴权） -->
         <div class="row mt-4">
           <div class="col-12">
             <div class="card">
-              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
-                <div>
-                  <h5 class="mb-0"><i class="bi bi-key me-2"></i>外部授权 API Token</h5>
-                  <small class="external-delivery-header-subtitle">仅存 SHA-256 哈希、支持最小权限勾选与随时吊销（外部发品与外部发货通用，绝不暴露全站超管会话）</small>
-                </div>
-                <button type="button" class="btn btn-sm external-delivery-header-btn" onclick="showCreateExternalTokenModal(['orders:deliver', 'orders:read', 'products:publish', 'products:read'])">
-                  <i class="bi bi-plus-lg me-1"></i>新建 Token
-                </button>
+              <div class="card-header">
+                <i class="bi bi-key me-2"></i>API Token
               </div>
               <div class="card-body">
-                <div class="table-responsive">
-                  <table class="table table-sm table-hover align-middle mb-3 external-tokens-table">
-                    <thead>
-                      <tr>
-                        <th>名称 / 前缀</th>
-                        <th>权限范围</th>
-                        <th>状态</th>
-                        <th>最近使用</th>
-                        <th>操作</th>
-                      </tr>
-                    </thead>
-                    <tbody id="systemSettingsExternalTokensTableBody">
-                      <tr>
-                        <td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td>
-                      </tr>
-                    </tbody>
-                  </table>
+                <div class="alert alert-info mb-3">
+                  <i class="bi bi-info-circle me-2"></i>
+                  用于第三方程序直接调用接口鉴权（替代账号密码）。请求头携带 <code>Authorization: Bearer &lt;token&gt;</code>。
                 </div>
-                <details class="small">
-                  <summary class="fw-semibold text-muted" style="cursor: pointer;">查看外部程序调用示例（商品发布 / 外部发货 / Token 自检）</summary>
-                  <div class="mt-2 external-delivery-example-box">
-                    <div class="mb-1"><strong>校验 Token 权限：</strong><code>GET /api/external/token-info</code></div>
-                    <div class="mb-1"><strong>商品发布 / 批次与日志查询：</strong><code>POST /product-publish</code> · <code>POST /product-publish/batch</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
-                    <div class="mb-2"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
-                    <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
-                  </div>
-                </details>
+                <div class="input-group mb-3">
+                  <input type="text" class="form-control" id="apiTokenDisplay" readonly placeholder="尚未生成 API Token">
+                  <button class="btn btn-outline-secondary" type="button" id="apiTokenCopyBtn" onclick="copyApiToken()">
+                    <i class="bi bi-clipboard me-1"></i>复制
+                  </button>
+                </div>
+                <div>
+                  <button type="button" class="btn btn-primary" onclick="generateApiToken()">
+                    <i class="bi bi-arrow-repeat me-1"></i>生成新 Token
+                  </button>
+                </div>
               </div>
             </div>
           </div>
@@ -4623,10 +4433,7 @@
                 </div>
                 <div class="mb-3">
                   <label class="form-label">请求头 (JSON格式)</label>
-                  <textarea class="form-control" id="apiHeaders" rows="3" placeholder='{"Authorization": "Bearer token", "X-Delivery-Token": "{delivery_token}", "Idempotency-Key": "{idempotency_key}"}'></textarea>
-                  <small class="form-text text-muted">
-                    固定 Header 模板支持白名单占位符：<code>{delivery_trigger}</code>、<code>{delivery_request_id}</code>、<code>{idempotency_key}</code>、<code>{delivery_token}</code> 及订单字段（<code>{delivery_token}</code> 禁止用于 URL 或 GET Query）。
-                  </small>
+                  <textarea class="form-control" id="apiHeaders" rows="3" placeholder='{"Authorization": "Bearer token", "Content-Type": "application/json"}'></textarea>
                 </div>
                 <div class="mb-3">
                   <label class="form-label">请求参数 (JSON格式)</label>
@@ -4683,22 +4490,6 @@
                             <code class="param-name">buyer_id</code>
                             <span class="text-muted ms-2">买家id</span>
                           </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_trigger</code>
-                            <span class="text-muted ms-2">可信触发来源（auto / manual / external）</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_request_id</code>
-                            <span class="text-muted ms-2">外部发货请求追踪ID</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">idempotency_key</code>
-                            <span class="text-muted ms-2">外部发货幂等键</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_token</code>
-                            <span class="text-muted ms-2">订单级一次性授权令牌（仅限 Header/POST Body）</span>
-                          </div>
                         </div>
                       </div>
                       <div class="alert alert-info mt-2 mb-0">
@@ -4711,17 +4502,6 @@
                       </div>
                     </div>
                   </div>
-                </div>
-                <div class="mb-0 pt-2 border-top">
-                  <div class="form-check">
-                    <input class="form-check-input" type="checkbox" id="apiStrictResponse">
-                    <label class="form-check-label" for="apiStrictResponse">
-                      启用严格 JSON 解析与 <code>pending</code> 等待态（推荐用于延迟履约与外部交付系统）
-                    </label>
-                  </div>
-                  <small class="form-text text-muted d-block mt-1">
-                    开启后：返回 <code>{"status": "pending"}</code> 时不发消息、不确认发货、不自动重试；HTTP 200 但业务失败或缺少有效内容字段时直接阻断，不再将原始 JSON 发给买家。默认关闭以兼容存量卡券。
-                  </small>
                 </div>
               </div>
             </div>
@@ -4980,9 +4760,6 @@
                 <div class="mb-3">
                   <label class="form-label">请求头 (JSON格式)</label>
                   <textarea class="form-control" id="editApiHeaders" rows="3"></textarea>
-                  <small class="form-text text-muted">
-                    支持白名单占位符：<code>{delivery_trigger}</code>、<code>{delivery_request_id}</code>、<code>{idempotency_key}</code>、<code>{delivery_token}</code>（<code>{delivery_token}</code> 禁止用于 URL 或 GET Query）。
-                  </small>
                 </div>
                 <div class="mb-3">
                   <label class="form-label">请求参数 (JSON格式)</label>
@@ -5039,22 +4816,6 @@
                             <code class="param-name">buyer_id</code>
                             <span class="text-muted ms-2">买家id</span>
                           </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_trigger</code>
-                            <span class="text-muted ms-2">可信触发来源（auto / manual / external）</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_request_id</code>
-                            <span class="text-muted ms-2">外部发货请求追踪ID</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">idempotency_key</code>
-                            <span class="text-muted ms-2">外部发货幂等键</span>
-                          </div>
-                          <div class="param-item mb-2">
-                            <code class="param-name">delivery_token</code>
-                            <span class="text-muted ms-2">订单级一次性授权令牌（仅限 Header/POST Body）</span>
-                          </div>
                         </div>
                       </div>
                       <div class="alert alert-info mt-2 mb-0">
@@ -5067,17 +4828,6 @@
                       </div>
                     </div>
                   </div>
-                </div>
-                <div class="mb-0 pt-2 border-top">
-                  <div class="form-check">
-                    <input class="form-check-input" type="checkbox" id="editApiStrictResponse">
-                    <label class="form-check-label" for="editApiStrictResponse">
-                      启用严格 JSON 解析与 <code>pending</code> 等待态（推荐用于延迟履约与外部交付系统）
-                    </label>
-                  </div>
-                  <small class="form-text text-muted d-block mt-1">
-                    开启后：返回 <code>{"status": "pending"}</code> 时不发消息、不确认发货、不自动重试；无有效交付内容时直接阻断，不再将原始 JSON 发给买家。
-                  </small>
                 </div>
               </div>
             </div>
@@ -5300,7 +5050,7 @@
             <i class="bi bi-truck me-2"></i>
             添加发货规则
           </h5>
-          <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
         </div>
         <div class="modal-body">
           <form id="addDeliveryRuleForm">
@@ -5316,13 +5066,11 @@
               </select>
             </div>
             <div class="mb-3">
-              <label class="form-label">触发模式</label>
-              <select class="form-select" id="ruleTriggerMode" onchange="updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint')">
-                <option value="auto" selected>自动发货（默认：付款自动 + 手动 + 外部）</option>
-                <option value="manual_only">仅手动发货（付款静默跳过，仅后台手动触发）</option>
-                <option value="external_only">仅外部授权发货（付款跳过，拦截后台手动，仅外部 API 触发）</option>
+              <label class="form-label">绑定商品 <span class="text-muted">(可选)</span></label>
+              <select class="form-select" id="boundItem">
+                <option value="">不绑定（按关键字匹配）</option>
               </select>
-              <small class="form-text text-muted" id="ruleTriggerModeHint">付款成功后自动匹配并立即发货，也支持后台手动补发。</small>
+              <small class="form-text text-muted">绑定后按商品ID精确匹配，避免关键字二义性</small>
             </div>
             <!-- 隐藏发货数量字段，默认为1 -->
             <input type="hidden" id="deliveryCount" value="1">
@@ -5357,7 +5105,7 @@
             <i class="bi bi-pencil me-2"></i>
             编辑发货规则
           </h5>
-          <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
         </div>
         <div class="modal-body">
           <form id="editDeliveryRuleForm">
@@ -5374,13 +5122,11 @@
               </select>
             </div>
             <div class="mb-3">
-              <label class="form-label">触发模式</label>
-              <select class="form-select" id="editRuleTriggerMode" onchange="updateDeliveryTriggerModeHint('editRuleTriggerMode', 'editRuleTriggerModeHint')">
-                <option value="auto">自动发货（默认：付款自动 + 手动 + 外部）</option>
-                <option value="manual_only">仅手动发货（付款静默跳过，仅后台手动触发）</option>
-                <option value="external_only">仅外部授权发货（付款跳过，拦截后台手动，仅外部 API 触发）</option>
+              <label class="form-label">绑定商品 <span class="text-muted">(可选)</span></label>
+              <select class="form-select" id="editBoundItem">
+                <option value="">不绑定（按关键字匹配）</option>
               </select>
-              <small class="form-text text-muted" id="editRuleTriggerModeHint">付款成功后自动匹配并立即发货，也支持后台手动补发。</small>
+              <small class="form-text text-muted">绑定后按商品ID精确匹配，避免关键字二义性</small>
             </div>
             <!-- 隐藏发货数量字段，默认为1 -->
             <input type="hidden" id="editDeliveryCount" value="1">
@@ -5406,70 +5152,6 @@
     </div>
   </div>
 
-  <!-- 新建外部授权 API Token 模态框 -->
-  <div class="modal fade" id="createExternalTokenModal" tabindex="-1">
-    <div class="modal-dialog">
-      <div class="modal-content">
-        <div class="modal-header">
-          <h5 class="modal-title">
-            <i class="bi bi-key me-2"></i>
-            新建外部授权 API Token
-          </h5>
-          <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-        </div>
-        <div class="modal-body">
-          <form id="createExternalTokenForm" onsubmit="event.preventDefault(); createExternalApiToken(); return false;">
-            <div class="mb-3">
-              <label class="form-label">Token 名称 <span class="text-danger">*</span></label>
-              <input type="text" class="form-control" id="externalTokenName" maxlength="80" placeholder="例如：外部发卡中台生产环境" required>
-            </div>
-            <div class="mb-3">
-              <label class="form-label">最小权限范围</label>
-              <div class="form-check">
-                <input class="form-check-input" type="checkbox" id="externalTokenScopeDeliver" value="orders:deliver" checked>
-                <label class="form-check-label" for="externalTokenScopeDeliver">
-                  <code>orders:deliver</code> — 允许调用外部授权发货接口
-                </label>
-              </div>
-              <div class="form-check mt-1">
-                <input class="form-check-input" type="checkbox" id="externalTokenScopeRead" value="orders:read" checked>
-                <label class="form-check-label" for="externalTokenScopeRead">
-                  <code>orders:read</code> — 允许查询订单发货进度与外部请求状态
-                </label>
-              </div>
-              <div class="form-check mt-1">
-                <input class="form-check-input" type="checkbox" id="externalTokenScopePublish" value="products:publish">
-                <label class="form-check-label" for="externalTokenScopePublish">
-                  <code>products:publish</code> — 允许调用商品发布、素材管理与图片上传接口
-                </label>
-              </div>
-              <div class="form-check mt-1">
-                <input class="form-check-input" type="checkbox" id="externalTokenScopeProductsRead" value="products:read">
-                <label class="form-check-label" for="externalTokenScopeProductsRead">
-                  <code>products:read</code> — 允许查询发布记录、统计、批次进度与本人账号ID列表
-                </label>
-              </div>
-            </div>
-          </form>
-
-          <div id="createdExternalTokenBox" class="alert alert-warning mt-3 mb-0" style="display: none;">
-            <div class="fw-semibold mb-1"><i class="bi bi-exclamation-triangle me-1"></i>请立即复制保存，关闭窗口后将无法再次查看明文</div>
-            <div class="input-group input-group-sm mt-2">
-              <input type="text" class="form-control font-monospace" id="createdExternalTokenValue" readonly>
-              <button class="btn btn-outline-dark" type="button" onclick="copyCreatedExternalToken()">
-                <i class="bi bi-clipboard me-1"></i>复制
-              </button>
-            </div>
-          </div>
-        </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
-          <button type="button" class="btn btn-primary" id="createExternalTokenSubmitBtn" onclick="createExternalApiToken()">生成 Token</button>
-        </div>
-      </div>
-    </div>
-  </div>
-
   <!-- 加载动画 -->
   <div class="loading d-none" id="loading">
     <div class="spinner-border text-primary loading-spinner" role="status">
@@ -5482,7 +5164,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.12"></script>
+  <script src="/static/js/app.js?v=1.2.11"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
@@ -5902,11 +5584,11 @@
                   <button type="button" class="btn btn-outline-primary ai-test-btn" onclick="testAIReply()">
                     <i class="bi bi-play me-1"></i>测试AI回复
                   </button>
-                  <small class="form-text text-muted">使用当前表单配置发起一次模拟请求（不会自动保存），用于快速校验效果</small>
+                  <small class="form-text text-muted">使用当前配置发起一次模拟请求，用于快速校验效果</small>
                 </div>
 
                 <div id="testResult" class="ai-test-result mt-3" style="display: none;">
-                  <div id="testResultAlert" class="alert alert-info mb-0">
+                  <div class="alert alert-info mb-0">
                     <div class="fw-semibold mb-2"><i class="bi bi-chat-left-quote me-1"></i>AI回复结果</div>
                     <div id="testReplyContent"></div>
                   </div>

@@ -33,7 +33,7 @@ import cookie_manager
 from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
-from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
+from ai_reply_engine import ai_reply_engine
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -70,17 +70,6 @@ from utils.notification_dispatcher import (
 )
 from chat_event_hub import chat_event_hub, publish_chat_message
 from order_event_hub import order_event_hub, publish_order_update_event
-from utils.security_helpers import (
-    INTERNAL_REPLY_TOKEN_HEADER,
-    is_docker_hot_update_blocked,
-    is_registration_enabled,
-    is_registration_forced_disabled,
-    is_show_login_info_enabled,
-    is_show_login_info_forced_disabled,
-    restore_masked_api_config_secrets,
-    sanitize_card_for_response,
-    verify_internal_reply_token,
-)
 
 from loguru import logger
 
@@ -1174,102 +1163,6 @@ def require_admin(current_user: Dict[str, Any] = Depends(get_current_user)) -> D
     return current_user
 
 
-class CreateExternalTokenRequest(BaseModel):
-    name: str
-    scopes: Optional[List[str]] = None
-
-
-class ExternalDeliverOrderRequest(BaseModel):
-    idempotency_key: str
-    delivery_request_id: Optional[str] = None
-    delivery_token: Optional[str] = None
-
-
-class ResolveExternalReviewRequest(BaseModel):
-    note: Optional[str] = None
-
-
-def _extract_raw_external_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials]) -> Optional[str]:
-    header_token = (request.headers.get('X-API-Token') or '').strip()
-    if header_token:
-        return header_token
-    if credentials and credentials.credentials:
-        return credentials.credentials.strip()
-    return None
-
-
-def require_external_token(required_scope: Optional[str] = None):
-    """独立外部 API Token 鉴权依赖（与 Web 登录会话 SESSION_TOKENS 完全隔离，强制最小权限）。"""
-    def _dependency(
-        request: Request,
-        credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-    ) -> Dict[str, Any]:
-        from db_manager import db_manager
-        from utils.external_delivery import token_has_scope
-
-        raw_token = _extract_raw_external_token(request, credentials)
-        if not raw_token:
-            raise HTTPException(status_code=401, detail="缺少外部授权 API Token")
-
-        client_ip = request.client.host if request.client else None
-        token_info = db_manager.verify_external_api_token(raw_token, client_ip=client_ip)
-        if not token_info:
-            raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
-
-        if required_scope and not token_has_scope(token_info, required_scope):
-            raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
-
-        return token_info
-
-    return _dependency
-
-
-def require_user_or_external_scope(required_scope: str):
-    """兼容后台登录会话与具备指定最小权限 Scope 的外部 API Token（xyext_）。"""
-    def _dependency(
-        request: Request,
-        credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-    ) -> Dict[str, Any]:
-        from db_manager import db_manager
-        from utils.external_delivery import EXTERNAL_TOKEN_PREFIX, token_has_scope
-
-        header_api_token = (request.headers.get('X-API-Token') or '').strip()
-        bearer_token = (
-            (credentials.credentials or '').strip()
-            if credentials and credentials.credentials else ''
-        )
-        candidate_ext = header_api_token or (
-            bearer_token if bearer_token.startswith(EXTERNAL_TOKEN_PREFIX) else ''
-        )
-
-        if candidate_ext:
-            client_ip = request.client.host if request.client else None
-            token_info = db_manager.verify_external_api_token(candidate_ext, client_ip=client_ip)
-            if not token_info:
-                raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
-            if not token_has_scope(token_info, required_scope):
-                raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
-            return {
-                'user_id': token_info['user_id'],
-                'username': token_info.get('username') or f"user_{token_info['user_id']}",
-                'is_admin': False,
-                'auth_type': 'external_token',
-                'external_token_id': token_info.get('token_id'),
-                'external_scopes': token_info.get('scopes') or [],
-            }
-
-        user_info = verify_token(credentials)
-        if not user_info:
-            raise HTTPException(
-                status_code=status.HTTP_401_UNAUTHORIZED,
-                detail="未授权访问",
-                headers={"WWW-Authenticate": "Bearer"},
-            )
-        return user_info
-
-    return _dependency
-
-
 def log_with_user(level: str, message: str, user_info: Dict[str, Any] = None):
     """带用户信息的日志记录"""
     prefix = get_user_log_prefix(user_info)
@@ -1496,16 +1389,12 @@ async def log_requests(request, call_next):
         # 从请求头中获取Authorization
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ", 1)[1].strip()
+            token = auth_header.split(" ")[1]
             if token in SESSION_TOKENS:
                 token_data = SESSION_TOKENS[token]
                 # 检查token是否过期
                 if time.time() - token_data['timestamp'] <= TOKEN_EXPIRE_TIME:
                     user_info = f"【{token_data['username']}#{token_data['user_id']}】"
-            elif token.startswith("xyext_"):
-                user_info = "【外部Token】"
-        elif request.headers.get("X-API-Token"):
-            user_info = "【外部Token】"
     except Exception:
         pass
 
@@ -1721,10 +1610,10 @@ async def login_page():
 # 注册页面路由
 @app.get('/register.html', response_class=HTMLResponse)
 async def register_page():
-    # 检查注册是否开启（同时受环境变量与数据库设置约束）
+    # 检查注册是否开启
     from db_manager import db_manager
     registration_enabled = db_manager.get_system_setting('registration_enabled')
-    if not is_registration_enabled(registration_enabled):
+    if registration_enabled != 'true':
         return HTMLResponse('''
         <!DOCTYPE html>
         <html>
@@ -2562,11 +2451,6 @@ async def send_verification_code(request: SendCodeRequest):
 
         # 根据验证码类型进行不同的检查
         if request.type == 'register':
-            if not is_registration_enabled(db_manager.get_system_setting('registration_enabled')):
-                return SendCodeResponse(
-                    success=False,
-                    message="注册功能已关闭，请联系管理员"
-                )
             # 注册验证码：检查邮箱是否已注册
             existing_user = db_manager.get_user_by_email(request.email)
             if existing_user:
@@ -2618,9 +2502,9 @@ async def send_verification_code(request: SendCodeRequest):
 async def register(request: RegisterRequest):
     from db_manager import db_manager
 
-    # 检查注册是否开启（同时受环境变量与数据库设置约束）
+    # 检查注册是否开启
     registration_enabled = db_manager.get_system_setting('registration_enabled')
-    if not is_registration_enabled(registration_enabled):
+    if registration_enabled != 'true':
         logger.warning(f"【{request.username}】注册失败: 注册功能已关闭")
         return RegisterResponse(
             success=False,
@@ -2845,17 +2729,7 @@ async def send_message_api(
 
 
 @app.post("/xianyu/reply", response_model=ResponseModel)
-async def xianyu_reply(
-    req: RequestModel,
-    http_request: Request,
-    current_user: Optional[Dict[str, Any]] = Depends(get_current_user_optional),
-):
-    internal_token = http_request.headers.get(INTERNAL_REPLY_TOKEN_HEADER)
-    if not verify_internal_reply_token(internal_token):
-        if not current_user:
-            raise HTTPException(status_code=401, detail="未授权访问")
-        _ensure_cookie_access(req.cookie_id, current_user)
-
+async def xianyu_reply(req: RequestModel):
     blacklist_hit = _get_blacklist_block_by_cookie(req.cookie_id, req.send_user_id, req.item_id)
     if blacklist_hit:
         logger.warning(
@@ -4933,7 +4807,7 @@ async def _run_live_instance_on_manager_loop(
 
 
 @app.get("/cookies")
-def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
+def list_cookies(current_user: Dict[str, Any] = Depends(get_current_user)):
     if cookie_manager.manager is None:
         return []
 
@@ -8693,8 +8567,6 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)
     try:
         settings = db_manager.get_all_system_settings()
         settings.pop('admin_password_hash', None)
-        settings['registration_enabled'] = 'true' if is_registration_enabled(settings.get('registration_enabled')) else 'false'
-        settings['show_default_login_info'] = 'true' if is_show_login_info_enabled(settings.get('show_default_login_info')) else 'false'
 
         is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
         if not is_admin:
@@ -8729,16 +8601,6 @@ def update_system_setting(
             raise HTTPException(status_code=400, detail='不允许修改该系统设置')
 
         value = _validate_system_setting_value(key, setting_data.value)
-        if key == 'registration_enabled' and value == 'true' and is_registration_forced_disabled():
-            raise HTTPException(
-                status_code=400,
-                detail='注册功能已由环境变量禁用，请先调整 USER_REGISTRATION_ENABLED / FORCE_DISABLE_REGISTRATION 后重启',
-            )
-        if key == 'show_default_login_info' and value == 'true' and is_show_login_info_forced_disabled():
-            raise HTTPException(
-                status_code=400,
-                detail='默认登录信息展示已由环境变量 SHOW_DEFAULT_LOGIN_INFO 禁用',
-            )
 
         success = db_manager.set_system_setting(key, value, setting_data.description)
         if success:
@@ -8761,8 +8623,13 @@ def get_registration_status():
         enabled_str = db_manager.get_system_setting('registration_enabled')
         logger.info(f"从数据库获取的注册设置值: '{enabled_str}'")  # 调试信息
 
-        enabled_bool = is_registration_enabled(enabled_str)
-        message = '注册功能已开启' if enabled_bool else '注册功能已关闭'
+        # 如果设置不存在，默认为开启
+        if enabled_str is None:
+            enabled_bool = True
+            message = '注册功能已开启'
+        else:
+            enabled_bool = enabled_str == 'true'
+            message = '注册功能已开启' if enabled_bool else '注册功能已关闭'
 
         logger.info(f"解析后的注册状态: enabled={enabled_bool}, message='{message}'")  # 调试信息
 
@@ -8772,11 +8639,7 @@ def get_registration_status():
         }
     except Exception as e:
         logger.error(f"获取注册状态失败: {e}")
-        fallback_enabled = not is_registration_forced_disabled()
-        return {
-            'enabled': fallback_enabled,
-            'message': '注册功能已开启' if fallback_enabled else '注册功能已关闭',
-        }
+        return {'enabled': True, 'message': '注册功能已开启'}  # 出错时默认开启
 
 
 @app.get('/login-info-status')
@@ -8787,12 +8650,17 @@ def get_login_info_status():
         enabled_str = db_manager.get_system_setting('show_default_login_info')
         logger.debug(f"从数据库获取的登录信息显示设置值: '{enabled_str}'")
 
-        enabled_bool = is_show_login_info_enabled(enabled_str)
+        # 如果设置不存在，默认为开启
+        if enabled_str is None:
+            enabled_bool = True
+        else:
+            enabled_bool = enabled_str == 'true'
 
         return {"enabled": enabled_bool}
     except Exception as e:
         logger.error(f"获取登录信息显示状态失败: {e}")
-        return {"enabled": not is_show_login_info_forced_disabled()}
+        # 出错时默认为开启
+        return {"enabled": True}
 
 
 class RegistrationSettingUpdate(BaseModel):
@@ -8809,11 +8677,6 @@ def update_registration_settings(setting_data: RegistrationSettingUpdate, admin_
     from db_manager import db_manager
     try:
         enabled = setting_data.enabled
-        if enabled and is_registration_forced_disabled():
-            raise HTTPException(
-                status_code=400,
-                detail='注册功能已由环境变量禁用，请先调整 USER_REGISTRATION_ENABLED / FORCE_DISABLE_REGISTRATION 后重启',
-            )
         success = db_manager.set_system_setting(
             'registration_enabled',
             'true' if enabled else 'false',
@@ -8840,11 +8703,6 @@ def update_login_info_settings(setting_data: LoginInfoSettingUpdate, admin_user:
     from db_manager import db_manager
     try:
         enabled = setting_data.enabled
-        if enabled and is_show_login_info_forced_disabled():
-            raise HTTPException(
-                status_code=400,
-                detail='默认登录信息展示已由环境变量 SHOW_DEFAULT_LOGIN_INFO 禁用',
-            )
         success = db_manager.set_system_setting(
             'show_default_login_info',
             'true' if enabled else 'false',
@@ -10014,7 +9872,7 @@ async def add_image_keyword_batch(
 @app.post("/upload-image")
 async def upload_image(
     image: UploadFile = File(...),
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
+    current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """上传图片（用于卡券等功能）"""
     try:
@@ -10138,12 +9996,12 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 # 卡券管理API
 @app.get("/cards")
 def get_cards(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
+    """获取当前用户的卡券列表"""
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         cards = db_manager.get_all_cards(user_id)
-        return [sanitize_card_for_response(card) for card in cards]
+        return cards
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -10216,17 +10074,15 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
 
 @app.get("/cards/{card_id}")
 def get_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取单个卡券详情（敏感请求头与商户密钥脱敏后返回）"""
+    """获取单个卡券详情"""
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         card = db_manager.get_card_by_id(card_id, user_id)
         if card:
-            return sanitize_card_for_response(card)
+            return card
         else:
             raise HTTPException(status_code=404, detail="卡券不存在")
-    except HTTPException:
-        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -10251,20 +10107,11 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
             if not card_data.get('spec_name') or not card_data.get('spec_value'):
                 raise HTTPException(status_code=400, detail="多规格卡券必须提供规格名称和规格值")
 
-        incoming_api_config = card_data.get('api_config')
-        if incoming_api_config is not None:
-            existing_card = db_manager.get_card_by_id(card_id, user_id)
-            if existing_card:
-                incoming_api_config = restore_masked_api_config_secrets(
-                    incoming_api_config,
-                    existing_card.get('api_config'),
-                )
-
         success = db_manager.update_card(
             card_id=card_id,
             name=card_data.get('name'),
             card_type=card_data.get('type'),
-            api_config=incoming_api_config,
+            api_config=card_data.get('api_config'),
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
             image_url=card_data.get('image_url'),
@@ -10485,11 +10332,9 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
             user_id=user_id,
-            trigger_mode=rule_data.get('trigger_mode', 'auto'),
+            item_id=rule_data.get('item_id')
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -10532,14 +10377,12 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
             user_id=user_id,
-            trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
+            item_id=rule_data.get('item_id')
         )
         if success:
             return {"message": "发货规则更新成功"}
         else:
             raise HTTPException(status_code=404, detail="发货规则不存在")
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -10791,11 +10634,6 @@ def _persist_cookie_value_for_account(
         cookie_manager.manager.update_cookie(cookie_id, cleaned_latest, save_to_db=False)
 
 
-POST_PUBLISH_SYNC_TIMEOUT_SECONDS = 25
-POST_PUBLISH_SYNC_MAX_FALLBACK_PAGE = 3
-POST_PUBLISH_SYNC_RETRY_DELAY_SECONDS = 0.8
-
-
 async def _sync_items_after_publish(
     cookie_id: str,
     cookies_str: str,
@@ -10812,53 +10650,19 @@ async def _sync_items_after_publish(
         page_sync_result = await xianyu_instance.get_item_list_info(
             page_number=1,
             page_size=MAX_ITEM_LIST_PAGE_SIZE,
-            sync_item_details=False,
-            fetch_item_details=False,
+            sync_item_details=True,
         )
 
         if published_item_id:
             item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
 
         if published_item_id and not item_synced:
-            # 新商品在平台在售列表索引中可能有短暂延迟，或排在第 2~3 页；
-            # 这里仅通过轻量 HTTP 列表接口补查，不拉起浏览器重抓详情，也不触发全量下架对账。
-            await asyncio.sleep(POST_PUBLISH_SYNC_RETRY_DELAY_SECONDS)
-            fallback_total_count = 0
-            fallback_total_saved = 0
-            fallback_any_success = False
-            fallback_last_error = None
-
-            for page_no in range(1, POST_PUBLISH_SYNC_MAX_FALLBACK_PAGE + 1):
-                probe_res = await xianyu_instance.get_item_list_info(
-                    page_number=page_no,
-                    page_size=MAX_ITEM_LIST_PAGE_SIZE,
-                    sync_item_details=False,
-                    fetch_item_details=False,
-                )
-                probe_ok = bool(probe_res and probe_res.get("success"))
-                if probe_ok:
-                    fallback_any_success = True
-                    if page_no > 1:
-                        fallback_total_count += int(probe_res.get("current_count", 0) or 0)
-                        fallback_total_saved += int(probe_res.get("saved_count", 0) or 0)
-                elif isinstance(probe_res, dict) and probe_res.get("error"):
-                    fallback_last_error = probe_res.get("error")
-
-                item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
-                if item_synced or not probe_ok:
-                    break
-
-                probe_count = int((probe_res or {}).get("current_count", 0) or 0)
-                has_next = (probe_res or {}).get("has_next")
-                if has_next is False or (has_next is None and probe_count < MAX_ITEM_LIST_PAGE_SIZE):
-                    break
-
-            fallback_result = {
-                "success": fallback_any_success,
-                "total_count": fallback_total_count,
-                "total_saved": fallback_total_saved,
-                "error": None if fallback_any_success else fallback_last_error,
-            }
+            fallback_result = await xianyu_instance.get_all_items(
+                page_size=MAX_ITEM_LIST_PAGE_SIZE,
+                max_pages=3,
+                sync_item_details=True,
+            )
+            item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
 
         sync_success = bool(page_sync_result and page_sync_result.get("success"))
         fallback_success = bool(fallback_result and fallback_result.get("success"))
@@ -11068,73 +10872,62 @@ async def _publish_product_to_account(
     batch_id: Optional[str] = None,
     log_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    from utils.item_publisher import ItemPublisher, format_publish_error, PublishLoginExpired, PublishRiskControl
+    from utils.item_publisher import ItemPublisher, PublishLoginExpired, PublishRiskControl
 
     user_prefix = get_user_log_prefix(current_user)
-    created_log_id = log_id
-    publish_succeeded = False
-    publisher_instance: Optional[ItemPublisher] = None
-    current_stage = "前置参数校验"
+    cleaned_account_id = _ensure_cookie_access(account_id, current_user)
+    cookies_map = _get_user_cookies_map(current_user)
+    cookies_str = str(cookies_map.get(cleaned_account_id) or '').strip()
+    if not cookies_str:
+        raise HTTPException(status_code=400, detail="账号 Cookie 为空，无法发布商品")
+    proxy_config = db_manager.get_cookie_proxy_config(cleaned_account_id)
 
-    def _active_step() -> Optional[str]:
-        if publisher_instance and publisher_instance.current_step:
-            return publisher_instance.current_step
-        return current_stage
+    cleaned_title = str(title or '').strip()
+    cleaned_description = str(description or '').strip()
+    if not cleaned_title:
+        raise HTTPException(status_code=400, detail="商品标题不能为空")
+    if not cleaned_description:
+        raise HTTPException(status_code=400, detail="商品描述不能为空")
+
+    image_payloads = _validate_publish_images(images)
+    current_price_value = _parse_optional_non_negative_float(current_price, "现价")
+    original_price_value = _parse_optional_non_negative_float(original_price, "原价")
+    post_price_value = _parse_optional_non_negative_float(post_price, "邮费")
+    try:
+        normalized_sku_config = normalize_sku_config(sku_config)
+    except ProductSkuValidationError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    if original_price_value is not None and current_price_value is None and not normalized_sku_config:
+        raise HTTPException(status_code=400, detail="填写原价时必须同时填写现价")
+    if delivery_choice not in PRODUCT_PUBLISH_DELIVERY_CHOICES:
+        raise HTTPException(status_code=400, detail="不支持的运费方式")
+    if delivery_choice == "一口价" and post_price_value is None:
+        raise HTTPException(status_code=400, detail="运费方式为一口价时必须填写邮费")
+
+    created_log_id = log_id
+    if not created_log_id:
+        created_log_id = db_manager.add_publish_log(
+            current_user['user_id'],
+            cleaned_account_id,
+            cleaned_title,
+            description=cleaned_description,
+            price=str(current_price_value) if current_price_value is not None else None,
+            material_id=material_id,
+            batch_id=batch_id,
+            status='publishing',
+        )
+    else:
+        db_manager.update_publish_log(created_log_id, status='publishing')
 
     try:
-        cleaned_account_id = _ensure_cookie_access(account_id, current_user)
-        cookies_map = _get_user_cookies_map(current_user)
-        cookies_str = str(cookies_map.get(cleaned_account_id) or '').strip()
-        if not cookies_str:
-            raise HTTPException(status_code=400, detail="账号 Cookie 为空，无法发布商品")
-        proxy_config = db_manager.get_cookie_proxy_config(cleaned_account_id)
-
-        cleaned_title = str(title or '').strip()
-        cleaned_description = str(description or '').strip()
-        if not cleaned_title:
-            raise HTTPException(status_code=400, detail="商品标题不能为空")
-        if not cleaned_description:
-            raise HTTPException(status_code=400, detail="商品描述不能为空")
-
-        image_payloads = _validate_publish_images(images)
-        current_price_value = _parse_optional_non_negative_float(current_price, "现价")
-        original_price_value = _parse_optional_non_negative_float(original_price, "原价")
-        post_price_value = _parse_optional_non_negative_float(post_price, "邮费")
-        try:
-            normalized_sku_config = normalize_sku_config(sku_config)
-        except ProductSkuValidationError as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-        if original_price_value is not None and current_price_value is None and not normalized_sku_config:
-            raise HTTPException(status_code=400, detail="填写原价时必须同时填写现价")
-        if delivery_choice not in PRODUCT_PUBLISH_DELIVERY_CHOICES:
-            raise HTTPException(status_code=400, detail="不支持的运费方式")
-        if delivery_choice == "一口价" and post_price_value is None:
-            raise HTTPException(status_code=400, detail="运费方式为一口价时必须填写邮费")
-
-        if not created_log_id:
-            created_log_id = db_manager.add_publish_log(
-                current_user['user_id'],
-                cleaned_account_id,
-                cleaned_title,
-                description=cleaned_description,
-                price=str(current_price_value) if current_price_value is not None else None,
-                material_id=material_id,
-                batch_id=batch_id,
-                status='publishing',
-            )
-        else:
-            db_manager.update_publish_log(created_log_id, status='publishing')
-
         logger.info(
             f"{user_prefix} 开始发布商品: cookie_id={cleaned_account_id}, "
             f"title={cleaned_title}, images={len(image_payloads)}, delivery_choice={delivery_choice}, "
             f"multi_sku={bool(normalized_sku_config)}"
         )
 
-        current_stage = "初始化发布会话"
-        publisher_instance = ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config)
-        async with publisher_instance as publisher:
+        async with ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config) as publisher:
             publish_result = await publisher.publish_item(
                 title=cleaned_title,
                 description=cleaned_description,
@@ -11163,58 +10956,35 @@ async def _publish_product_to_account(
                     )
                 raise HTTPException(status_code=400, detail=f"商品发布失败: {error_message}")
 
-        publish_succeeded = True
-        item_url = _build_published_item_url(published_item_id)
-        if created_log_id:
-            db_manager.update_publish_log(
-                created_log_id,
-                status='success',
-                item_url=item_url,
-                item_id=published_item_id,
-                sync_status='pending',
-                raw_response=publish_result,
-            )
+        _persist_cookie_value_for_account(
+            cleaned_account_id,
+            current_user,
+            cookies_str,
+            latest_cookies_str,
+        )
 
-        current_stage = "持久化最新Cookie"
         try:
-            _persist_cookie_value_for_account(
+            sync_result = await _sync_items_after_publish(
                 cleaned_account_id,
-                current_user,
-                cookies_str,
-                latest_cookies_str,
-            )
-        except Exception as cookie_exc:
-            logger.warning(
-                f"{user_prefix} 商品发布成功但持久化最新 Cookie 失败: "
-                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(format_publish_error(cookie_exc))}"
-            )
-
-        current_stage = "同步商品列表"
-        try:
-            sync_result = await asyncio.wait_for(
-                _sync_items_after_publish(
-                    cleaned_account_id,
-                    latest_cookies_str or cookies_str,
-                    published_item_id=published_item_id,
-                ),
-                timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
+                latest_cookies_str or cookies_str,
+                published_item_id=published_item_id,
             )
         except Exception as sync_exc:
-            sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
             logger.warning(
                 f"{user_prefix} 商品发布成功但同步商品列表失败: "
-                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
+                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_exc)}"
             )
             sync_result = {
                 "success": False,
-                "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
+                "message": f"发布成功，但同步最新商品列表失败: {str(sync_exc)}",
                 "published_item_id": published_item_id,
                 "item_synced": False,
-                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
+                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": str(sync_exc)},
                 "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
             }
 
         sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
+        item_url = _build_published_item_url(published_item_id)
 
         if created_log_id:
             db_manager.update_publish_log(
@@ -11252,56 +11022,54 @@ async def _publish_product_to_account(
             "sync_result": sync_result,
         }
 
-    except asyncio.CancelledError as exc:
-        err_msg = format_publish_error(exc, step=_active_step())
-        if created_log_id:
-            if publish_succeeded:
-                db_manager.update_publish_log(
-                    created_log_id,
-                    sync_status='failed',
-                    sync_message='发布成功，但商品列表同步已取消',
-                )
-            else:
-                db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
-        logger.warning(
-            f"{user_prefix} 商品发布任务已取消: account_id={account_id}, "
-            f"published={publish_succeeded}, error={mask_sensitive_text(err_msg)}"
-        )
-        raise
     except HTTPException as exc:
-        detail_text = str(exc.detail).strip() if exc.detail is not None else ""
-        err_msg = detail_text or format_publish_error(exc, step=_active_step())
-        if created_log_id and exc.status_code >= 400 and not publish_succeeded:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
+        if created_log_id and exc.status_code >= 400:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc.detail))
         raise
     except ValueError as exc:
-        err_msg = format_publish_error(exc)
-        if created_log_id and not publish_succeeded:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
-        raise HTTPException(status_code=400, detail=err_msg)
+        if created_log_id:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc))
+        raise HTTPException(status_code=400, detail=str(exc))
     except PublishLoginExpired as exc:
-        err_msg = format_publish_error(exc, step=_active_step())
-        if created_log_id and not publish_succeeded:
-            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"登录态失效：{err_msg}")
-        logger.warning(f"{user_prefix} 商品发布登录态失效: cookie_id={cleaned_account_id}, error={mask_sensitive_text(err_msg)}")
-        raise PublishFailureHTTPException(status_code=400, detail=err_msg, failure_type="login_expired")
+        if created_log_id:
+            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"登录态失效：{exc}")
+        logger.warning(f"{user_prefix} 商品发布登录态失效: cookie_id={cleaned_account_id}, error={mask_sensitive_text(exc)}")
+        raise PublishFailureHTTPException(status_code=400, detail=str(exc), failure_type="login_expired")
     except PublishRiskControl as exc:
-        err_msg = format_publish_error(exc, step=_active_step())
-        if created_log_id and not publish_succeeded:
-            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"风控拦截：{err_msg}")
-        logger.warning(f"{user_prefix} 商品发布触发风控: cookie_id={cleaned_account_id}, error={mask_sensitive_text(err_msg)}")
-        raise PublishFailureHTTPException(status_code=400, detail=err_msg, failure_type="risk_control")
+        if created_log_id:
+            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"风控拦截：{exc}")
+        logger.warning(f"{user_prefix} 商品发布触发风控: cookie_id={cleaned_account_id}, error={mask_sensitive_text(exc)}")
+        raise PublishFailureHTTPException(status_code=400, detail=str(exc), failure_type="risk_control")
     except RuntimeError as exc:
-        err_msg = format_publish_error(exc, step=_active_step())
-        if created_log_id and not publish_succeeded:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
-        logger.error(f"{user_prefix} 商品发布运行失败: {mask_sensitive_text(err_msg)}")
-        raise HTTPException(status_code=500, detail=err_msg)
+        if created_log_id:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc))
+        logger.error(f"{user_prefix} 商品发布运行失败: {mask_sensitive_text(exc)}")
+        raise HTTPException(status_code=500, detail=str(exc))
     except Exception as exc:
-        err_msg = format_publish_error(exc, step=_active_step())
-        if created_log_id and not publish_succeeded:
+        err_msg = str(exc) or repr(exc) or type(exc).__name__
+        # 查在售兜底：发布接口可能挂起但商品实际已上架
+        try:
+            confirmed_item_id = await _confirm_published_by_on_sale(cleaned_account_id, cookies_str, cleaned_title)
+        except Exception:
+            confirmed_item_id = None
+        if confirmed_item_id:
+            item_url = _build_published_item_url(confirmed_item_id)
+            if created_log_id:
+                db_manager.update_publish_log(created_log_id, status='success', item_id=confirmed_item_id, item_url=item_url)
+            logger.info(
+                f"{user_prefix} 发布接口异常但商品已在售，判定成功: title={cleaned_title}, item_id={confirmed_item_id}"
+            )
+            return {
+                "success": True,
+                "message": "商品已发布（接口异常但已在售）",
+                "published_item_id": confirmed_item_id,
+                "item_url": item_url,
+                "log_id": created_log_id,
+                "batch_id": batch_id,
+            }
+        if created_log_id:
             db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
-        logger.error(f"{user_prefix} 商品发布异常: {mask_sensitive_text(err_msg)}")
+        logger.error(f"{user_prefix} 商品发布异常: {err_msg}", exc_info=True)
         raise HTTPException(status_code=500, detail=f"商品发布异常: {err_msg}")
 
 
@@ -11435,15 +11203,11 @@ class _AccountPublishWorker:
                 f"account_id={account_id}, material_id={material.get('id')}, error={exc.detail}"
             )
         except Exception as exc:
-            from utils.item_publisher import format_publish_error
-            err_msg = format_publish_error(exc, step="批量发布")
             if log_id:
-                existing_log = db_manager.get_publish_log(log_id, self.current_user['user_id'])
-                if not existing_log or existing_log.get('status') in ('pending', 'publishing'):
-                    db_manager.update_publish_log(log_id, status='failed', error_message=err_msg)
+                db_manager.update_publish_log(log_id, status='failed', error_message=str(exc))
             logger.error(
                 f"{get_user_log_prefix(self.current_user)} 商品批量发布异常: batch_id={batch_id}, "
-                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(err_msg)}"
+                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(exc)}"
             )
 
     async def _handle_relogin_retry(self, job: Dict[str, Any], failure_type: str, message: str):
@@ -11585,7 +11349,7 @@ async def associate_auto_relist_result(event_id: int, request: RelistResultIn, c
 def list_product_materials(
     page: int = 1,
     page_size: int = 20,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """分页获取当前用户的商品发布素材。"""
     return {
@@ -11597,7 +11361,7 @@ def list_product_materials(
 @app.post("/product-materials")
 def create_product_material(
     request: ProductMaterialRequest,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """保存商品发布素材。"""
     data = _normalize_product_publish_data(_model_to_dict(request), partial=False)
@@ -11614,7 +11378,7 @@ def create_product_material(
 @app.get("/product-materials/{material_id}")
 def get_product_material(
     material_id: int,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     material = db_manager.get_product_material(material_id, current_user['user_id'])
     if not material:
@@ -11626,7 +11390,7 @@ def get_product_material(
 def update_product_material(
     material_id: int,
     request: ProductMaterialUpdateRequest,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     existing = db_manager.get_product_material(material_id, current_user['user_id'])
     if not existing:
@@ -11655,7 +11419,7 @@ def update_product_material(
 @app.delete("/product-materials/{material_id}")
 def delete_product_material(
     material_id: int,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     if not db_manager.delete_product_material(material_id, current_user['user_id']):
         raise HTTPException(status_code=404, detail="商品素材不存在")
@@ -11666,28 +11430,18 @@ def delete_product_material(
 def get_publish_logs_stats(
     account_id: Optional[str] = None,
     days: int = 7,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
-    """发布记录统计：按账号/状态/日期聚合，并返回当前用户可选账号ID列表（不含任何Cookie明文）。"""
+    """发布记录统计：按账号/状态/日期聚合。"""
     if account_id:
         _ensure_cookie_access(account_id, current_user)
-    user_id = current_user['user_id']
-    stats = db_manager.get_publish_logs_stats(
-        user_id=user_id,
-        account_id=account_id,
-        days=days,
-    )
-    all_stats_accounts = (
-        stats.get('by_account') or []
-        if not account_id
-        else (db_manager.get_publish_logs_stats(user_id=user_id, account_id=None, days=days).get('by_account') or [])
-    )
-    owned_cookie_ids = set((db_manager.get_all_cookies(user_id) or {}).keys())
-    log_account_ids = {str(item.get('account_id') or '').strip() for item in all_stats_accounts if item.get('account_id')}
     return {
         "success": True,
-        "account_ids": sorted(cid for cid in (owned_cookie_ids | log_account_ids) if cid),
-        **stats,
+        **db_manager.get_publish_logs_stats(
+            user_id=current_user['user_id'],
+            account_id=account_id,
+            days=days,
+        ),
     }
 
 
@@ -11698,7 +11452,7 @@ def list_publish_logs(
     batch_id: Optional[str] = None,
     page: int = 1,
     page_size: int = 20,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     if account_id:
         _ensure_cookie_access(account_id, current_user)
@@ -11718,7 +11472,7 @@ def list_publish_logs(
 @app.delete("/publish-logs/old")
 def clear_old_publish_logs(
     days: int = 30,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     deleted = db_manager.clear_old_publish_logs(current_user['user_id'], days=days)
     return {"success": True, "message": f"已清理 {deleted} 条发布日志", "deleted": deleted}
@@ -11727,7 +11481,7 @@ def clear_old_publish_logs(
 @app.post("/product-publish")
 async def publish_product_json(
     request: ProductSinglePublishRequest,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """通过 JSON 素材发布单个商品，图片支持已上传 URL 或 Base64。"""
     data = _normalize_product_publish_data({
@@ -11764,7 +11518,7 @@ async def publish_product_json(
 async def batch_publish_products(
     request: ProductBatchPublishRequest,
     background_tasks: BackgroundTasks,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """按账号和素材组合启动后台批量发布。"""
     account_ids = _dedupe_str_list(request.account_ids, "发布账号")
@@ -11819,7 +11573,7 @@ async def batch_publish_products(
 @app.get("/product-publish/batch/{batch_id}")
 def get_product_publish_batch_status(
     batch_id: str,
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     return {
         "success": True,
@@ -11840,7 +11594,7 @@ async def publish_item(
     can_self_pickup: str = Form(default="false"),
     sku_config: str = Form(default=""),
     images: List[UploadFile] = File(...),
-    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
+    current_user: Dict[str, Any] = Depends(get_current_user),
 ):
     """发布单个商品，并在成功后同步到本地商品列表。"""
     image_payloads = []
@@ -11874,7 +11628,7 @@ async def publish_item(
 
 
 @app.get("/items/cookie/{cookie_id}")
-def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
+def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(get_current_user)):
     """获取指定Cookie的商品信息"""
     try:
         # 检查cookie是否属于当前用户
@@ -11894,7 +11648,7 @@ def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_
 
 
 @app.get("/items/{cookie_id}/{item_id}")
-def get_item_detail(cookie_id: str, item_id: str, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
+def get_item_detail(cookie_id: str, item_id: str, current_user: Dict[str, Any] = Depends(get_current_user)):
     """获取商品详情"""
     try:
         # 检查cookie是否属于当前用户
@@ -12170,8 +11924,7 @@ def delete_ai_config_preset(
 
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """测试AI回复功能（支持携带弹窗未保存表单参数进行内存态试跑，不落库）"""
-    effective_settings: Optional[dict] = None
+    """测试AI回复功能"""
     try:
         cookie_id = _ensure_cookie_access(cookie_id, current_user)
         # 检查账号是否存在
@@ -12181,27 +11934,19 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if cookie_id not in cookie_manager.manager.cookies:
             raise HTTPException(status_code=404, detail='账号不存在')
 
-        raw_settings_override = test_data.get('settings') if isinstance(test_data, dict) else None
-        if raw_settings_override is not None:
-            if not isinstance(raw_settings_override, dict):
-                raise HTTPException(status_code=400, detail='测试配置参数格式无效')
-            effective_settings = ai_reply_engine._merge_settings(cookie_id, raw_settings_override)
-            if not effective_settings.get('ai_enabled'):
-                raise HTTPException(status_code=400, detail='该账号未启用AI回复')
-        else:
-            # 未携带表单配置时兼容沿用已保存配置
-            if not ai_reply_engine.is_ai_enabled(cookie_id):
-                raise HTTPException(status_code=400, detail='该账号未启用AI回复')
+        # 检查是否启用AI回复
+        if not ai_reply_engine.is_ai_enabled(cookie_id):
+            raise HTTPException(status_code=400, detail='该账号未启用AI回复')
 
         # 构造测试数据
-        test_message = str(test_data.get('message') or '').strip() or '你好'
+        test_message = test_data.get('message', '你好')
         test_item_info = {
             'title': test_data.get('item_title', '测试商品'),
             'price': test_data.get('item_price', 100),
             'desc': test_data.get('item_desc', '这是一个测试商品')
         }
 
-        # 生成测试回复（跳过去抖等待、不写入会话历史、透传脱敏错误摘要）
+        # 生成测试回复（跳过去抖等待）
         reply = ai_reply_engine.generate_reply(
             message=test_message,
             item_info=test_item_info,
@@ -12209,10 +11954,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             cookie_id=cookie_id,
             user_id="test_user",
             item_id="test_item",
-            skip_wait=True,
-            settings_override=effective_settings,
-            raise_on_error=True,
-            persist_conversation=False,
+            skip_wait=True
         )
 
         if reply:
@@ -12220,14 +11962,11 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         else:
             raise HTTPException(status_code=400, detail="AI回复生成失败")
 
-    except AIReplyGenerationError as e:
-        raise HTTPException(status_code=400, detail=e.user_message)
     except HTTPException:
         raise
     except Exception as e:
-        safe_err = ai_reply_engine._sanitize_error_text(e, effective_settings)
-        logger.error(f"测试AI回复异常: {safe_err}")
-        raise HTTPException(status_code=500, detail=f"服务器错误: {safe_err}")
+        logger.error(f"测试AI回复异常: {e}")
+        raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
 # ==================== 日志管理API ====================
@@ -15976,17 +15715,13 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         order_id=order_id,
                         send_user_id=buyer_id,
                         include_meta=True,
-                        delivery_unit_index=unit_index,
-                        delivery_trigger='manual',
-                        expected_quantity=expected_quantity,
+                        delivery_unit_index=unit_index
                     )
 
                     if isinstance(delivery_result, dict):
                         delivery_content = delivery_result.get('content')
                         delivery_steps = delivery_result.get('delivery_steps') or []
                         delivery_success = bool(delivery_result.get('success') and delivery_content)
-                        delivery_outcome = delivery_result.get('outcome')
-                        delivery_error_code = delivery_result.get('error_code')
                         rule_id = delivery_result.get('rule_id')
                         rule_keyword = delivery_result.get('rule_keyword')
                         card_type = delivery_result.get('card_type')
@@ -16004,8 +15739,6 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         delivery_content = delivery_result
                         delivery_steps = []
                         delivery_success = bool(delivery_content)
-                        delivery_outcome = 'ok' if delivery_success else 'failed'
-                        delivery_error_code = None
                         rule_id = None
                         rule_keyword = None
                         card_type = None
@@ -16070,14 +15803,6 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         })
                     else:
                         fail_reason = failure_reason or f"第 {unit_index} 个发货单元未匹配到发货规则，请检查卡券和发货规则配置"
-                        if delivery_outcome == 'blocked_trigger':
-                            log_status = 'skipped'
-                        elif delivery_outcome == 'pending':
-                            log_status = 'pending'
-                        elif delivery_outcome == 'unknown':
-                            log_status = 'unknown'
-                        else:
-                            log_status = 'failed'
                         db_manager.create_delivery_log(
                             user_id=user_id,
                             cookie_id=cookie_id,
@@ -16090,17 +15815,10 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                             card_type=card_type,
                             match_mode=match_mode,
                             channel='manual',
-                            status=log_status,
+                            status='failed',
                             reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
                         )
-                        unit_results.append({
-                            'unit_index': unit_index,
-                            'status': delivery_outcome or 'failed',
-                            'error_code': delivery_error_code,
-                            'error': fail_reason,
-                        })
-                        if delivery_outcome in {'blocked_trigger', 'pending', 'unknown'}:
-                            break
+                        unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
 
                 ws = getattr(xianyu_instance, 'ws', None)
                 if ws is not None and getattr(ws, 'closed', False):
@@ -16306,38 +16024,7 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
 
                 finalized_now = [r for r in unit_results if r.get('status') == 'finalized']
                 pending_finalize_now = [r for r in unit_results if r.get('status') == 'pending_finalize']
-                blocked_now = [r for r in unit_results if r.get('status') == 'blocked_trigger']
-                pending_now = [r for r in unit_results if r.get('status') == 'pending']
-                unknown_now = [r for r in unit_results if r.get('status') == 'unknown']
                 failed_now = [r for r in unit_results if r.get('status') == 'failed']
-
-                if not finalized_now and finalize_completed_units == 0 and not pending_finalize_now:
-                    if blocked_now:
-                        return {
-                            "success": False,
-                            "delivered": False,
-                            "blocked": True,
-                            "error_code": blocked_now[0].get('error_code') or 'TRIGGER_NOT_ALLOWED',
-                            "message": blocked_now[0].get('error') or "当前发货规则不允许后台手动发货",
-                        }
-                    if pending_now:
-                        return {
-                            "success": False,
-                            "delivered": False,
-                            "pending": True,
-                            "error_code": pending_now[0].get('error_code') or 'DELIVERY_PENDING',
-                            "message": pending_now[0].get('error') or "上游返回等待状态，尚未发货",
-                        }
-                    if unknown_now:
-                        first_unknown_code = unknown_now[0].get('error_code') or 'API_RESULT_UNKNOWN'
-                        return {
-                            "success": False,
-                            "delivered": False,
-                            "blocked": first_unknown_code == 'ORDER_NEEDS_REVIEW',
-                            "requires_manual_review": True,
-                            "error_code": first_unknown_code,
-                            "message": unknown_now[0].get('error') or "第三方卡券接口结果不确定，请先核对上游发卡状态",
-                        }
 
                 message_parts = []
                 if finalize_completed_units > 0:
@@ -16394,1062 +16081,6 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
         import traceback
         logger.error(f"手动发货异常堆栈: {traceback.format_exc()}")
         return {"success": False, "delivered": False, "message": f"发货失败: {str(e)}"}
-
-
-# ==================== 独立外部授权 API Token 管理接口（后台登录态） ====================
-
-
-@app.get('/api/external-tokens')
-def list_external_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的外部授权 API Token 列表（不含明文与哈希）。"""
-    from db_manager import db_manager
-    tokens = db_manager.list_external_api_tokens(current_user['user_id'])
-    return {"tokens": tokens}
-
-
-@app.post('/api/external-tokens')
-def create_external_token(
-    payload: CreateExternalTokenRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    """创建新的独立外部授权 API Token（明文仅本次响应返回一次）。"""
-    from db_manager import db_manager
-    try:
-        created = db_manager.create_external_api_token(
-            user_id=current_user['user_id'],
-            name=payload.name,
-            scopes=payload.scopes,
-        )
-        return {
-            "success": True,
-            "message": "外部 API Token 创建成功，请立即复制保存，页面关闭后将无法再次查看明文",
-            "token_info": created,
-        }
-    except ValueError as e:
-        raise HTTPException(status_code=400, detail=str(e))
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"创建外部 API Token 失败: {str(e)}")
-
-
-@app.post('/api/external-tokens/{token_id}/revoke')
-def revoke_external_token(token_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """吊销外部授权 API Token（立即生效）。"""
-    from db_manager import db_manager
-    ok = db_manager.revoke_external_api_token(token_id=token_id, user_id=current_user['user_id'])
-    if not ok:
-        raise HTTPException(status_code=404, detail="外部 API Token 不存在")
-    return {"success": True, "message": "外部 API Token 已吊销"}
-
-
-@app.delete('/api/external-tokens/{token_id}')
-def delete_external_token(token_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """删除外部授权 API Token 记录。"""
-    from db_manager import db_manager
-    ok = db_manager.delete_external_api_token(token_id=token_id, user_id=current_user['user_id'])
-    if not ok:
-        raise HTTPException(status_code=404, detail="外部 API Token 不存在")
-    return {"success": True, "message": "外部 API Token 已删除"}
-
-
-@app.get('/api/external-delivery-requests')
-def list_external_delivery_requests_admin(
-    order_id: Optional[str] = None,
-    status: Optional[str] = None,
-    only_needs_review: bool = False,
-    limit: int = 50,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    """后台查看外部授权发货请求与待核查记录。"""
-    from db_manager import db_manager
-    records = db_manager.list_external_delivery_requests(
-        user_id=current_user['user_id'],
-        order_id=order_id,
-        status=status,
-        only_needs_review=only_needs_review,
-        limit=limit,
-    )
-    return {"requests": records}
-
-
-@app.post('/api/external-delivery-requests/{record_id}/resolve-review')
-def resolve_external_delivery_review_admin(
-    record_id: int,
-    payload: Optional[ResolveExternalReviewRequest] = None,
-    current_user: Dict[str, Any] = Depends(get_current_user),
-):
-    """管理员核对上游发卡状态后，解除订单的 unknown 待核查锁定。"""
-    from db_manager import db_manager
-    note = payload.note if payload else None
-    updated = db_manager.resolve_external_delivery_review(
-        record_id=record_id,
-        user_id=current_user['user_id'],
-        note=note,
-    )
-    if not updated:
-        raise HTTPException(status_code=404, detail="未找到需要核查放行的外部发货记录")
-    log_with_user(
-        'info',
-        f"已解除外部发货待核查锁定: record_id={record_id}, order_id={updated.get('order_id')}, request_id={updated.get('delivery_request_id')}",
-        current_user,
-    )
-    return {
-        "success": True,
-        "message": "已解除待核查锁定，允许外部系统使用新的 idempotency_key 重新发起发货",
-        "request": updated,
-    }
-
-
-# ==================== 独立外部授权发货与状态查询接口（外部 API Token） ====================
-
-
-def _build_external_delivery_response_payload(
-    record: Dict[str, Any],
-    *,
-    idempotent_replay: bool = False,
-    order_status: Optional[str] = None,
-    delivery_progress: Optional[Dict[str, Any]] = None,
-) -> Dict[str, Any]:
-    status_val = record.get('status') or 'failed'
-    snapshot = record.get('response_snapshot') if isinstance(record.get('response_snapshot'), dict) else {}
-    return {
-        "success": status_val == 'succeeded',
-        "status": status_val,
-        "delivered": bool(record.get('delivered')),
-        "pending": status_val == 'pending',
-        "requires_manual_review": bool(record.get('requires_manual_review')),
-        "idempotent_replay": bool(idempotent_replay),
-        "order_id": record.get('order_id'),
-        "delivery_request_id": record.get('delivery_request_id'),
-        "idempotency_key": record.get('idempotency_key'),
-        "rule_id": record.get('rule_id'),
-        "error_code": record.get('error_code'),
-        "message": record.get('message') or snapshot.get('message') or '',
-        "order_status": order_status if order_status is not None else snapshot.get('order_status'),
-        "delivery_progress": delivery_progress if delivery_progress is not None else snapshot.get('delivery_progress'),
-        "created_at": record.get('created_at'),
-        "updated_at": record.get('updated_at'),
-        "review_resolved_at": record.get('review_resolved_at'),
-    }
-
-
-@app.get('/api/external/token-info')
-def get_external_token_info(
-    external_auth: Dict[str, Any] = Depends(require_external_token()),
-):
-    """外部 Token 自检接口：校验 xyext_ 外部授权令牌是否有效并返回其所属权限范围。"""
-    return {
-        "success": True,
-        "valid": True,
-        "token_id": external_auth.get('token_id'),
-        "name": external_auth.get('name'),
-        "token_prefix": external_auth.get('token_prefix'),
-        "user_id": external_auth.get('user_id'),
-        "scopes": external_auth.get('scopes') or [],
-    }
-
-
-@app.post('/api/external/orders/{order_id}/deliver')
-async def external_deliver_order(
-    order_id: str,
-    payload: ExternalDeliverOrderRequest,
-    external_auth: Dict[str, Any] = Depends(require_external_token('orders:deliver')),
-):
-    """独立外部授权发货入口：服务端可信标识 external，本地持久化幂等防重与不确定结果保护。"""
-    from db_manager import db_manager
-    import cookie_manager
-    from utils.external_delivery import has_crlf, redact_secret
-
-    user_id = external_auth['user_id']
-    token_id = external_auth['token_id']
-    auth_log_user = {'user_id': user_id, 'username': f"ext:{external_auth['username']}#{token_id}"}
-
-    idempotency_key = str(payload.idempotency_key or '').strip()
-    if not idempotency_key or len(idempotency_key) > 128 or has_crlf(idempotency_key):
-        raise HTTPException(status_code=400, detail="idempotency_key 必填、长度不超过 128 且不可包含换行符")
-
-    delivery_request_id = str(payload.delivery_request_id or '').strip()
-    if not delivery_request_id:
-        delivery_request_id = f"extreq_{secrets.token_hex(12)}"
-    elif len(delivery_request_id) > 128 or has_crlf(delivery_request_id):
-        raise HTTPException(status_code=400, detail="delivery_request_id 长度不超过 128 且不可包含换行符")
-
-    # delivery_token 仅保存在当前请求内存中用于白名单模板透传，绝不落库、绝不入日志
-    delivery_token = payload.delivery_token if payload.delivery_token is not None else None
-    if delivery_token is not None:
-        delivery_token = str(delivery_token).strip()
-        if len(delivery_token) > 4096 or has_crlf(delivery_token):
-            raise HTTPException(status_code=400, detail="delivery_token 格式无效")
-
-    # 1) 本地幂等重放检查（同 idempotency_key 直接返回已有状态，不重复调上游或发消息）
-    existing_by_idem = db_manager.get_external_delivery_request_by_idempotency_key(user_id, idempotency_key)
-    if existing_by_idem:
-        if existing_by_idem.get('order_id') != order_id:
-            return JSONResponse(
-                status_code=409,
-                content={
-                    "success": False,
-                    "status": "failed",
-                    "delivered": False,
-                    "error_code": "IDEMPOTENCY_KEY_ORDER_MISMATCH",
-                    "message": "该 idempotency_key 已绑定到其他订单，请勿跨订单复用",
-                    "idempotency_key": idempotency_key,
-                    "existing_order_id": existing_by_idem.get('order_id'),
-                },
-            )
-        order_now = db_manager.get_order_by_id(order_id) or {}
-        try:
-            qty_now = max(1, int(order_now.get('quantity') or 1))
-        except (TypeError, ValueError):
-            qty_now = 1
-        progress_now = db_manager.get_delivery_progress_summary(order_id, expected_quantity=qty_now)
-        return _build_external_delivery_response_payload(
-            existing_by_idem,
-            idempotent_replay=True,
-            order_status=order_now.get('order_status'),
-            delivery_progress=progress_now,
-        )
-
-    existing_by_req_id = db_manager.get_external_delivery_request_by_request_id(user_id, delivery_request_id)
-    if existing_by_req_id:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "success": False,
-                "status": "failed",
-                "delivered": False,
-                "error_code": "DELIVERY_REQUEST_ID_CONFLICT",
-                "message": "该 delivery_request_id 已被其他幂等请求使用",
-                "delivery_request_id": delivery_request_id,
-            },
-        )
-
-    # 2) 校验订单归属、在线状态与必要字段
-    order = db_manager.get_order_by_id(order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="订单不存在")
-
-    cookie_id = order.get('cookie_id')
-    if not cookie_id:
-        raise HTTPException(status_code=400, detail="订单缺少账号信息")
-
-    cookie_info = db_manager.get_cookie_details(cookie_id)
-    if not cookie_info or cookie_info.get('user_id') != user_id:
-        raise HTTPException(status_code=403, detail="无权操作此订单")
-
-    # 3) 不确定结果（unknown 待核查）保护与并发处理中拦截（换新 idempotency_key 也绝不盲目重领）
-    review_blocker = db_manager.get_unresolved_external_delivery_review(user_id, order_id)
-    if review_blocker:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "success": False,
-                "status": "unknown",
-                "delivered": False,
-                "pending": False,
-                "requires_manual_review": True,
-                "idempotent_replay": False,
-                "order_id": order_id,
-                "delivery_request_id": delivery_request_id,
-                "idempotency_key": idempotency_key,
-                "blocking_request_id": review_blocker.get('delivery_request_id'),
-                "blocking_record_id": review_blocker.get('id'),
-                "error_code": "ORDER_NEEDS_REVIEW",
-                "message": "该订单存在尚未核查放行的不确定结果请求，已阻断重新领卡；请在后台核对上游发卡状态并放行后再试",
-            },
-        )
-
-    processing_blocker = db_manager.get_processing_external_delivery_request(user_id, order_id)
-    if processing_blocker:
-        return JSONResponse(
-            status_code=409,
-            content={
-                "success": False,
-                "status": "processing",
-                "delivered": False,
-                "pending": False,
-                "requires_manual_review": False,
-                "idempotent_replay": False,
-                "order_id": order_id,
-                "delivery_request_id": processing_blocker.get('delivery_request_id'),
-                "idempotency_key": processing_blocker.get('idempotency_key'),
-                "error_code": "ORDER_DELIVERY_IN_PROGRESS",
-                "message": "该订单正在执行外部授权发货中，请稍后通过状态查询接口核对结果",
-            },
-        )
-
-    xianyu_instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None
-    if not xianyu_instance:
-        return JSONResponse(
-            status_code=503,
-            content={
-                "success": False,
-                "status": "failed",
-                "delivered": False,
-                "error_code": "ACCOUNT_OFFLINE",
-                "message": f"账号 {cookie_id} 未运行，请先启动账号后重试",
-                "order_id": order_id,
-            },
-        )
-
-    item_id = order.get('item_id')
-    buyer_id = order.get('buyer_id')
-    if not item_id:
-        raise HTTPException(status_code=400, detail="订单缺少商品信息")
-    if not buyer_id:
-        raise HTTPException(status_code=400, detail="订单缺少买家信息，无法发送消息")
-
-    try:
-        expected_quantity = max(1, int(order.get('quantity') or 1))
-    except (TypeError, ValueError):
-        expected_quantity = 1
-
-    # 4) 原子占坑本地幂等记录（状态 processing）
-    claim = db_manager.create_external_delivery_request(
-        user_id=user_id,
-        order_id=order_id,
-        delivery_request_id=delivery_request_id,
-        idempotency_key=idempotency_key,
-        token_id=token_id,
-        cookie_id=cookie_id,
-        status='processing',
-        message='外部授权发货处理中',
-    )
-    if not claim.get('created'):
-        conflict_record = claim.get('record')
-        if claim.get('conflict_field') == 'idempotency_key' and conflict_record and conflict_record.get('order_id') == order_id:
-            return _build_external_delivery_response_payload(conflict_record, idempotent_replay=True)
-        return JSONResponse(
-            status_code=409,
-            content={
-                "success": False,
-                "status": "failed",
-                "delivered": False,
-                "error_code": "EXTERNAL_REQUEST_CONFLICT",
-                "message": "幂等标识或请求标识冲突，请先查询原请求状态",
-                "order_id": order_id,
-                "idempotency_key": idempotency_key,
-                "delivery_request_id": delivery_request_id,
-            },
-        )
-
-    record_id = claim['record']['id']
-
-    def _finish_request(
-        *,
-        status_val: str,
-        delivered_val: bool,
-        requires_review: bool,
-        error_code: Optional[str],
-        message: str,
-        rule_id_val: Optional[int] = None,
-    ) -> Dict[str, Any]:
-        safe_message = redact_secret(message, delivery_token)
-        order_latest = db_manager.get_order_by_id(order_id) or {}
-        try:
-            qty_latest = max(1, int(order_latest.get('quantity') or expected_quantity))
-        except (TypeError, ValueError):
-            qty_latest = expected_quantity
-        progress_latest = db_manager.get_delivery_progress_summary(order_id, expected_quantity=qty_latest)
-        snapshot = {
-            "order_status": order_latest.get('order_status'),
-            "delivery_progress": progress_latest,
-            "message": safe_message,
-        }
-        updated_record = db_manager.update_external_delivery_request(
-            record_id=record_id,
-            user_id=user_id,
-            status=status_val,
-            cookie_id=cookie_id,
-            rule_id=rule_id_val,
-            error_code=error_code,
-            message=safe_message,
-            delivered=delivered_val,
-            requires_manual_review=requires_review,
-            response_snapshot=snapshot,
-        )
-        return _build_external_delivery_response_payload(
-            updated_record,
-            idempotent_replay=False,
-            order_status=order_latest.get('order_status'),
-            delivery_progress=progress_latest,
-        )
-
-    try:
-        # 黑名单检查
-        blacklist_hit = blacklist_service.is_buyer_blacklisted(
-            user_id=user_id,
-            buyer_id=buyer_id,
-            cookie_id=cookie_id,
-            item_id=item_id,
-        )
-        if blacklist_hit:
-            block_message = _format_blacklist_block_message(blacklist_hit)
-            db_manager.create_delivery_log(
-                user_id=user_id,
-                cookie_id=cookie_id,
-                order_id=order_id,
-                item_id=item_id,
-                buyer_id=buyer_id,
-                buyer_nick=order.get('buyer_nick'),
-                rule_id=None,
-                rule_keyword=None,
-                card_type=None,
-                match_mode='blacklist',
-                channel='external',
-                status='skipped',
-                reason=block_message,
-            )
-            return _finish_request(
-                status_val='failed',
-                delivered_val=False,
-                requires_review=False,
-                error_code='BUYER_BLACKLISTED',
-                message=block_message,
-            )
-
-        item_info = db_manager.get_item_info(cookie_id, item_id)
-        item_title = item_info.get('item_title', '') if item_info else ''
-
-        log_with_user(
-            'info',
-            f"外部授权发货请求开始: order_id={order_id}, request_id={delivery_request_id}, idempotency_key={idempotency_key}",
-            auth_log_user,
-        )
-
-        async def _execute_external_delivery_on_manager_loop():
-            async def _run_locked_external_delivery():
-                from utils.external_delivery import (
-                    EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES,
-                    EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES,
-                )
-
-                # 在订单锁内再次核查是否存在未解除的 unknown 待核查记录，并重新读取最新订单状态
-                locked_review_blocker = db_manager.get_unresolved_external_delivery_review(user_id, order_id)
-                if locked_review_blocker:
-                    finished_payload = _finish_request(
-                        status_val='failed',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code='ORDER_NEEDS_REVIEW',
-                        message='该订单存在尚未核查放行的不确定结果请求，已阻断重新领卡；请在后台核对上游发卡状态并放行后再试',
-                    )
-                    finished_payload['status'] = 'unknown'
-                    finished_payload['requires_manual_review'] = True
-                    finished_payload['blocking_request_id'] = locked_review_blocker.get('delivery_request_id')
-                    finished_payload['blocking_record_id'] = locked_review_blocker.get('id')
-                    return JSONResponse(status_code=409, content=finished_payload)
-
-                latest_order = db_manager.get_order_by_id(order_id) or order
-                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
-
-                progress_before = xianyu_instance._summarize_delivery_progress(order_id, expected_quantity)
-                pending_finalize_units = list(progress_before.get('pending_finalize_unit_indexes') or [])
-
-                # 独立路径 1：之前已向买家发送消息、仅需补完成平台确认发货（绝不重新拉取卡券或重复发送）
-                finalize_completed = 0
-                if pending_finalize_units:
-                    if normalized_order_status in {'shipped', 'completed'}:
-                        # 平台侧已处于已发货/已完成，直接将本地待收尾记录收敛为已完成，不重复调确认也不重发内容
-                        for unit_index in pending_finalize_units:
-                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
-                            if not pending_meta:
-                                continue
-                            xianyu_instance._persist_delivery_finalization_state(
-                                order_id=order_id,
-                                item_id=item_id,
-                                buyer_id=buyer_id,
-                                delivery_meta=pending_meta,
-                                channel='external',
-                                status='finalized',
-                            )
-                            finalize_completed += 1
-                    elif normalized_order_status not in EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES:
-                        status_err = (
-                            f"订单当前状态({normalized_order_status or 'unknown'})处于不可确认发货状态，"
-                            f"已拒绝执行平台补确认"
-                        )
-                        db_manager.create_delivery_log(
-                            user_id=user_id,
-                            cookie_id=cookie_id,
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                            buyer_nick=latest_order.get('buyer_nick'),
-                            rule_id=None,
-                            rule_keyword=None,
-                            card_type=None,
-                            match_mode='blocked_order_status',
-                            channel='external',
-                            status='skipped',
-                            reason=status_err,
-                        )
-                        return _finish_request(
-                            status_val='failed',
-                            delivered_val=False,
-                            requires_review=False,
-                            error_code='ORDER_STATUS_NOT_DELIVERABLE',
-                            message=status_err,
-                        )
-                    else:
-                        for unit_index in pending_finalize_units:
-                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
-                            if not pending_meta:
-                                continue
-                            finalize_res = await xianyu_instance._finalize_delivery_after_send(
-                                delivery_meta=pending_meta,
-                                order_id=order_id,
-                                item_id=item_id,
-                            )
-                            if not finalize_res.get('success'):
-                                finalize_err = finalize_res.get('error') or f"第 {unit_index} 个单元已发消息但补确认失败"
-                                if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_err):
-                                    xianyu_instance._mark_delivery_pending_platform_confirm(
-                                        order_id=order_id,
-                                        item_id=item_id,
-                                        buyer_id=buyer_id,
-                                        delivery_meta=pending_meta,
-                                        confirm_error=finalize_err,
-                                        expected_quantity=expected_quantity,
-                                        context="外部授权发货补完成收尾时平台确认失败",
-                                    )
-                                else:
-                                    xianyu_instance._persist_delivery_finalization_state(
-                                        order_id=order_id,
-                                        item_id=item_id,
-                                        buyer_id=buyer_id,
-                                        delivery_meta=pending_meta,
-                                        channel='external',
-                                        status='sent',
-                                        last_error=finalize_err,
-                                    )
-                                return _finish_request(
-                                    status_val='pending_finalize',
-                                    delivered_val=False,
-                                    requires_review=False,
-                                    error_code='PLATFORM_CONFIRM_PENDING',
-                                    message=finalize_err,
-                                    rule_id_val=pending_meta.get('rule_id'),
-                                )
-
-                            xianyu_instance._persist_delivery_finalization_state(
-                                order_id=order_id,
-                                item_id=item_id,
-                                buyer_id=buyer_id,
-                                delivery_meta=pending_meta,
-                                channel='external',
-                                status='finalized',
-                            )
-                            finalize_completed += 1
-
-                if finalize_completed > 0:
-                    progress_after_finalize = xianyu_instance._sync_order_delivery_progress(
-                        order_id=order_id,
-                        cookie_id=cookie_id,
-                        expected_quantity=expected_quantity,
-                        context="外部授权发货补完成收尾成功",
-                    )
-                    publish_order_update_event(order_id, source='external_delivery_finalize')
-                else:
-                    progress_after_finalize = progress_before
-
-                remaining_units = list(progress_after_finalize.get('remaining_unit_indexes') or [])
-                if not remaining_units:
-                    return _finish_request(
-                        status_val='succeeded',
-                        delivered_val=True,
-                        requires_review=False,
-                        error_code=None if finalize_completed > 0 else 'ALREADY_DELIVERED',
-                        message=(
-                            "检测到订单已发送消息，本次已补完成平台确认发货"
-                            if finalize_completed > 0 else
-                            "订单已完成发货（订单级防重生效，未重复领取卡券）"
-                        ),
-                    )
-
-                # 独立路径 2：首次新领卡前置状态白名单校验（仅允许明确已付款待发货 pending_ship 的订单新领卡；
-                # 未付款、取消、退款中、由其他渠道已发货/已完成且无本地发货凭据、状态不明均严禁新领卡）
-                latest_order = db_manager.get_order_by_id(order_id) or latest_order
-                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
-                if normalized_order_status not in EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES:
-                    status_block_msg = (
-                        f"订单当前状态({normalized_order_status or 'unknown'})不满足外部首次发货条件，"
-                        f"仅允许已付款待发货(pending_ship)订单领卡发货"
-                    )
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=latest_order.get('buyer_nick'),
-                        rule_id=None,
-                        rule_keyword=None,
-                        card_type=None,
-                        match_mode='blocked_order_status',
-                        channel='external',
-                        status='skipped',
-                        reason=status_block_msg,
-                    )
-                    return _finish_request(
-                        status_val='failed',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code='ORDER_STATUS_NOT_DELIVERABLE',
-                        message=status_block_msg,
-                    )
-
-                # 调用统一发货引擎：服务端可信传入 delivery_trigger='external' 与受控上下文
-                unit_index = remaining_units[0]
-                delivery_result = await xianyu_instance._auto_delivery(
-                    item_id=item_id,
-                    item_title=item_title,
-                    order_id=order_id,
-                    send_user_id=buyer_id,
-                    include_meta=True,
-                    delivery_unit_index=unit_index,
-                    delivery_trigger='external',
-                    delivery_context={
-                        'delivery_request_id': delivery_request_id,
-                        'idempotency_key': idempotency_key,
-                        'delivery_token': delivery_token,
-                    },
-                    expected_quantity=expected_quantity,
-                )
-
-                if not isinstance(delivery_result, dict):
-                    delivery_result = {
-                        'success': bool(delivery_result),
-                        'outcome': 'ok' if delivery_result else 'failed',
-                        'content': delivery_result if delivery_result else None,
-                    }
-
-                outcome = delivery_result.get('outcome') or ('ok' if delivery_result.get('success') else 'failed')
-                rule_id_val = delivery_result.get('rule_id')
-                rule_keyword = delivery_result.get('rule_keyword')
-                card_type = delivery_result.get('card_type')
-                card_id = delivery_result.get('card_id')
-                match_mode = delivery_result.get('match_mode')
-                err_code = delivery_result.get('error_code')
-                err_msg = delivery_result.get('error') or '外部授权发货失败'
-
-                if outcome == 'pending':
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status='pending',
-                        reason=err_msg,
-                    )
-                    return _finish_request(
-                        status_val='pending',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code=err_code or 'DELIVERY_PENDING',
-                        message=err_msg,
-                        rule_id_val=rule_id_val,
-                    )
-
-                if outcome == 'unknown':
-                    is_existing_review_lock = (err_code == 'ORDER_NEEDS_REVIEW')
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status='unknown',
-                        reason=err_msg,
-                    )
-                    if is_existing_review_lock:
-                        finished_payload = _finish_request(
-                            status_val='failed',
-                            delivered_val=False,
-                            requires_review=False,
-                            error_code='ORDER_NEEDS_REVIEW',
-                            message=err_msg,
-                            rule_id_val=rule_id_val,
-                        )
-                        finished_payload['status'] = 'unknown'
-                        finished_payload['requires_manual_review'] = True
-                        return JSONResponse(status_code=409, content=finished_payload)
-                    return _finish_request(
-                        status_val='unknown',
-                        delivered_val=False,
-                        requires_review=True,
-                        error_code=err_code or 'API_RESULT_UNKNOWN',
-                        message=err_msg,
-                        rule_id_val=rule_id_val,
-                    )
-
-                if outcome != 'ok' or not delivery_result.get('content'):
-                    log_status = 'skipped' if outcome == 'blocked_trigger' else 'failed'
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status=log_status,
-                        reason=err_msg,
-                    )
-                    return _finish_request(
-                        status_val='failed',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code=err_code or 'EXTERNAL_DELIVERY_FAILED',
-                        message=err_msg,
-                        rule_id_val=rule_id_val,
-                    )
-
-                delivery_steps = delivery_result.get('delivery_steps') or xianyu_instance._build_delivery_steps(
-                    delivery_result.get('content'),
-                    delivery_result.get('card_description', ''),
-                )
-                rule_meta = {
-                    'success': True,
-                    'rule_id': rule_id_val,
-                    'rule_keyword': rule_keyword,
-                    'card_id': card_id,
-                    'card_type': card_type,
-                    'match_mode': match_mode,
-                    'order_spec_mode': delivery_result.get('order_spec_mode'),
-                    'rule_spec_mode': delivery_result.get('rule_spec_mode'),
-                    'item_config_mode': delivery_result.get('item_config_mode'),
-                    'data_card_pending_consume': delivery_result.get('data_card_pending_consume'),
-                    'data_line': delivery_result.get('data_line'),
-                    'data_reservation_id': delivery_result.get('data_reservation_id'),
-                    'data_reservation_status': delivery_result.get('data_reservation_status'),
-                    'delivery_unit_index': unit_index,
-                }
-                if not delivery_steps:
-                    fail_msg = '发货步骤构建失败'
-                    xianyu_instance._release_data_reservation_if_needed(rule_meta, error=fail_msg)
-                    needs_post_claim_review = card_type in {'api', 'yifan_api'}
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status='unknown' if needs_post_claim_review else 'failed',
-                        reason=fail_msg,
-                    )
-                    return _finish_request(
-                        status_val='unknown' if needs_post_claim_review else 'failed',
-                        delivered_val=False,
-                        requires_review=needs_post_claim_review,
-                        error_code='DELIVERY_STEPS_BUILD_FAILED',
-                        message=fail_msg,
-                        rule_id_val=rule_id_val,
-                    )
-
-                ws = getattr(xianyu_instance, 'ws', None)
-                if ws is not None and getattr(ws, 'closed', False):
-                    ws = None
-                ext_chat_id = buyer_id
-                if ws:
-                    sid = order.get('sid', '')
-                    if sid:
-                        ext_chat_id = sid.replace('@goofish', '')
-
-                try:
-                    if ws:
-                        await xianyu_instance._send_delivery_steps(
-                            ws,
-                            ext_chat_id,
-                            buyer_id,
-                            delivery_steps,
-                            log_prefix=f"外部授权发货 order_id={order_id} req={delivery_request_id}",
-                        )
-                    else:
-                        await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
-                except Exception as send_err:
-                    send_err_text = redact_secret(str(send_err), delivery_token)
-                    xianyu_instance._release_data_reservation_if_needed(
-                        rule_meta,
-                        error=f"外部授权发货消息发送失败: {send_err_text}",
-                    )
-                    # API 与亦凡卡券此时上游均已返回卡密或已提交上游订单，消息发送失败进入待核查态防止盲目重复领卡/重复下单
-                    needs_review_after_send = card_type in {'api', 'yifan_api'}
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status='unknown' if needs_review_after_send else 'failed',
-                        reason=f"外部授权发货消息发送失败: {send_err_text}",
-                    )
-                    return _finish_request(
-                        status_val='unknown' if needs_review_after_send else 'failed',
-                        delivered_val=False,
-                        requires_review=needs_review_after_send,
-                        error_code='WS_SEND_FAILED_AFTER_CLAIM' if needs_review_after_send else 'WS_SEND_FAILED',
-                        message=(
-                            f"已从上游获取到卡券内容但发送买家消息失败，已转入待核查防止重复领卡: {send_err_text}"
-                            if needs_review_after_send else
-                            f"外部授权发货消息发送失败: {send_err_text}"
-                        ),
-                        rule_id_val=rule_id_val,
-                    )
-
-                if not xianyu_instance._mark_data_reservation_sent_if_needed(rule_meta):
-                    xianyu_instance._release_data_reservation_if_needed(rule_meta, error='外部发货标记预占已发送失败')
-                    return _finish_request(
-                        status_val='failed',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code='DATA_RESERVATION_MARK_FAILED',
-                        message='批量数据预占标记已发送失败',
-                        rule_id_val=rule_id_val,
-                    )
-
-                xianyu_instance._persist_delivery_finalization_state(
-                    order_id=order_id,
-                    item_id=item_id,
-                    buyer_id=buyer_id,
-                    delivery_meta=rule_meta,
-                    channel='external',
-                    status='sent',
-                )
-
-                finalize_result = await xianyu_instance._finalize_delivery_after_send(
-                    delivery_meta=rule_meta,
-                    order_id=order_id,
-                    item_id=item_id,
-                )
-                if not finalize_result.get('success'):
-                    fin_err = finalize_result.get('error') or '消息已发送但平台确认发货或收尾失败'
-                    if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(fin_err):
-                        xianyu_instance._mark_delivery_pending_platform_confirm(
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                            delivery_meta=rule_meta,
-                            confirm_error=fin_err,
-                            expected_quantity=expected_quantity,
-                            context="外部授权发货发送成功后平台确认失败",
-                        )
-                    else:
-                        xianyu_instance._persist_delivery_finalization_state(
-                            order_id=order_id,
-                            item_id=item_id,
-                            buyer_id=buyer_id,
-                            delivery_meta=rule_meta,
-                            channel='external',
-                            status='sent',
-                            last_error=fin_err,
-                        )
-                    db_manager.create_delivery_log(
-                        user_id=user_id,
-                        cookie_id=cookie_id,
-                        order_id=order_id,
-                        item_id=item_id,
-                        buyer_id=buyer_id,
-                        buyer_nick=order.get('buyer_nick'),
-                        rule_id=rule_id_val,
-                        rule_keyword=rule_keyword,
-                        card_type=card_type,
-                        match_mode=match_mode,
-                        channel='external',
-                        status='failed',
-                        reason=fin_err,
-                    )
-                    publish_order_update_event(order_id, source='external_delivery_pending_finalize')
-                    return _finish_request(
-                        status_val='pending_finalize',
-                        delivered_val=False,
-                        requires_review=False,
-                        error_code='PLATFORM_CONFIRM_PENDING',
-                        message=fin_err,
-                        rule_id_val=rule_id_val,
-                    )
-
-                xianyu_instance._persist_delivery_finalization_state(
-                    order_id=order_id,
-                    item_id=item_id,
-                    buyer_id=buyer_id,
-                    delivery_meta=rule_meta,
-                    channel='external',
-                    status='finalized',
-                )
-                xianyu_instance._sync_order_delivery_progress(
-                    order_id=order_id,
-                    cookie_id=cookie_id,
-                    expected_quantity=expected_quantity,
-                    context="外部授权发货成功",
-                )
-                publish_order_update_event(order_id, source='external_delivery')
-                db_manager.create_delivery_log(
-                    user_id=user_id,
-                    cookie_id=cookie_id,
-                    order_id=order_id,
-                    item_id=item_id,
-                    buyer_id=buyer_id,
-                    buyer_nick=order.get('buyer_nick'),
-                    rule_id=rule_id_val,
-                    rule_keyword=rule_keyword,
-                    card_type=card_type,
-                    match_mode=match_mode,
-                    channel='external',
-                    status='success',
-                    reason=f'外部授权发货成功 (request_id={delivery_request_id})',
-                )
-                return _finish_request(
-                    status_val='succeeded',
-                    delivered_val=True,
-                    requires_review=False,
-                    error_code=None,
-                    message='外部授权发货成功，已完成消息发送与平台确认发货',
-                    rule_id_val=rule_id_val,
-                )
-
-            try:
-                if hasattr(xianyu_instance, '_acquire_order_lock'):
-                    async with xianyu_instance._acquire_order_lock(order_id, timeout=45.0):
-                        return await _run_locked_external_delivery()
-                return await _run_locked_external_delivery()
-            except asyncio.TimeoutError:
-                return _finish_request(
-                    status_val='failed',
-                    delivered_val=False,
-                    requires_review=False,
-                    error_code='ORDER_LOCK_TIMEOUT',
-                    message='订单正在其他发货流程中，获取订单锁超时，请先查询状态后再决定是否重试',
-                )
-
-        return await _run_live_instance_on_manager_loop(
-            cookie_id,
-            _execute_external_delivery_on_manager_loop,
-            timeout=None,
-        )
-    except HTTPException:
-        raise
-    except Exception as exc:
-        safe_exc = redact_secret(str(exc), delivery_token)
-        log_with_user('error', f"外部授权发货异常: order_id={order_id}, request_id={delivery_request_id}, err={safe_exc}", auth_log_user)
-        return _finish_request(
-            status_val='unknown',
-            delivered_val=False,
-            requires_review=True,
-            error_code='EXTERNAL_DELIVERY_EXCEPTION',
-            message=f"外部授权发货处理异常，结果不确定已转入待核查: {safe_exc}",
-        )
-
-
-@app.get('/api/external/orders/{order_id}/delivery-status')
-def get_external_order_delivery_status(
-    order_id: str,
-    external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
-):
-    """外部最小权限查询接口：按订单号查询当前发货状态、进度与外部请求历史。"""
-    from db_manager import db_manager
-
-    user_id = external_auth['user_id']
-    order = db_manager.get_order_by_id(order_id)
-    if not order:
-        raise HTTPException(status_code=404, detail="订单不存在")
-
-    cookie_id = order.get('cookie_id')
-    cookie_info = db_manager.get_cookie_details(cookie_id) if cookie_id else None
-    if not cookie_info or cookie_info.get('user_id') != user_id:
-        raise HTTPException(status_code=403, detail="无权查询此订单")
-
-    try:
-        expected_quantity = max(1, int(order.get('quantity') or 1))
-    except (TypeError, ValueError):
-        expected_quantity = 1
-
-    progress = db_manager.get_delivery_progress_summary(order_id, expected_quantity=expected_quantity)
-    requests_list = db_manager.list_external_delivery_requests(user_id=user_id, order_id=order_id, limit=20)
-    review_blocker = db_manager.get_unresolved_external_delivery_review(user_id=user_id, order_id=order_id)
-
-    return {
-        "success": True,
-        "order_id": order_id,
-        "item_id": order.get('item_id'),
-        "order_status": order.get('order_status'),
-        "quantity": expected_quantity,
-        "requires_manual_review": bool(review_blocker),
-        "blocking_request_id": review_blocker.get('delivery_request_id') if review_blocker else None,
-        "delivery_progress": progress,
-        "latest_request": (
-            _build_external_delivery_response_payload(
-                requests_list[0],
-                order_status=order.get('order_status'),
-                delivery_progress=progress,
-            )
-            if requests_list else None
-        ),
-        "requests": [
-            _build_external_delivery_response_payload(
-                rec,
-                order_status=order.get('order_status'),
-                delivery_progress=progress,
-            )
-            for rec in requests_list
-        ],
-    }
-
-
-@app.get('/api/external/delivery-requests/{delivery_request_id}')
-def get_external_delivery_request_status(
-    delivery_request_id: str,
-    external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
-):
-    """外部最小权限查询接口：按 delivery_request_id 查询单次外部发货请求结果。"""
-    from db_manager import db_manager
-
-    user_id = external_auth['user_id']
-    record = db_manager.get_external_delivery_request_by_request_id(user_id, delivery_request_id)
-    if not record:
-        raise HTTPException(status_code=404, detail="外部发货请求记录不存在")
-
-    order_id = record.get('order_id')
-    order = db_manager.get_order_by_id(order_id) if order_id else None
-    try:
-        expected_quantity = max(1, int((order or {}).get('quantity') or 1))
-    except (TypeError, ValueError):
-        expected_quantity = 1
-    progress = db_manager.get_delivery_progress_summary(order_id, expected_quantity=expected_quantity) if order_id else None
-
-    return _build_external_delivery_response_payload(
-        record,
-        order_status=(order or {}).get('order_status'),
-        delivery_progress=progress,
-    )
 
 
 @app.post('/api/orders/{order_id}/refresh')
@@ -17642,29 +16273,27 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
 
 
 @app.post('/api/update/apply')
-async def apply_updates(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def apply_updates(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
     应用更新
     
-    下载并安装所有可用更新（仅管理员；Docker 环境下默认禁用）
+    下载并安装所有可用更新
     """
     try:
-        if is_docker_hot_update_blocked():
-            raise HTTPException(
-                status_code=403,
-                detail="Docker 容器环境默认禁用在线热更新，请拉取最新镜像升级（如需放开请显式设置 ALLOW_DOCKER_HOT_UPDATE=true）",
-            )
+        # 只允许管理员执行更新，兼容历史 admin 用户名判断
+        if not current_user.get('is_admin') and current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以执行更新")
         
         updater = get_updater()
         
-        log_with_user('info', "开始执行自动更新", admin_user)
+        log_with_user('info', "开始执行自动更新", current_user)
         
         result = await updater.perform_update()
         
         if result["success"]:
-            log_with_user('info', f"更新完成: {result['message']}", admin_user)
+            log_with_user('info', f"更新完成: {result['message']}", current_user)
         else:
-            log_with_user('error', f"更新失败: {result['message']}", admin_user)
+            log_with_user('error', f"更新失败: {result['message']}", current_user)
         
         return {
             "success": result["success"],
@@ -17682,9 +16311,9 @@ async def apply_updates(admin_user: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.get('/api/update/progress')
-async def get_update_progress(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def get_update_progress(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    获取更新进度（仅管理员）
+    获取更新进度
     
     返回当前更新状态和进度信息
     """
@@ -17715,13 +16344,17 @@ async def get_update_progress(admin_user: Dict[str, Any] = Depends(require_admin
 
 
 @app.get('/api/update/local-hashes')
-async def get_local_file_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def get_local_file_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    获取本地文件哈希值（仅管理员）
+    获取本地文件哈希值
     
     用于服务端比对哪些文件需要更新
     """
     try:
+        # 只允许管理员查看（检查username是否为admin）
+        if current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以查看文件哈希")
+        
         updater = get_updater()
         hashes = updater.get_local_file_hashes()
         
@@ -17745,18 +16378,22 @@ async def get_local_file_hashes(admin_user: Dict[str, Any] = Depends(require_adm
 
 
 @app.post('/api/update/cleanup-backups')
-async def cleanup_old_backups(days: int = 7, admin_user: Dict[str, Any] = Depends(require_admin)):
+async def cleanup_old_backups(days: int = 7, current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    清理旧的备份文件（仅管理员）
+    清理旧的备份文件
     
     Args:
         days: 保留天数，默认7天
     """
     try:
+        # 只允许管理员执行（检查username是否为admin）
+        if current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以清理备份")
+        
         updater = get_updater()
         updater.cleanup_old_backups(keep_days=days)
         
-        log_with_user('info', f"清理了 {days} 天前的备份文件", admin_user)
+        log_with_user('info', f"清理了 {days} 天前的备份文件", current_user)
         
         return {
             "success": True,
@@ -17774,13 +16411,17 @@ async def cleanup_old_backups(days: int = 7, admin_user: Dict[str, Any] = Depend
 
 
 @app.get('/api/update/file-changes')
-async def get_file_changes(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def get_file_changes(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    比较当前文件与上次更新后的哈希清单（仅管理员）
+    比较当前文件与上次更新后的哈希清单
     
     用于检测哪些文件在更新后被本地修改过
     """
     try:
+        # 只允许管理员查看
+        if current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以查看文件变化")
+        
         updater = get_updater()
         result = updater.compare_file_hashes()
         
@@ -17800,17 +16441,21 @@ async def get_file_changes(admin_user: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.post('/api/update/save-hashes')
-async def save_current_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def save_current_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    手动保存当前文件的哈希清单（仅管理员）
+    手动保存当前文件的哈希清单
     
     用于记录当前状态，以便以后比较
     """
     try:
+        # 只允许管理员执行
+        if current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以保存哈希清单")
+        
         updater = get_updater()
         updater.save_file_hashes(updater.current_version)
         
-        log_with_user('info', "手动保存文件哈希清单", admin_user)
+        log_with_user('info', "手动保存文件哈希清单", current_user)
         
         return {
             "success": True,
@@ -17828,11 +16473,15 @@ async def save_current_hashes(admin_user: Dict[str, Any] = Depends(require_admin
 
 
 @app.get('/api/update/saved-hashes')
-async def get_saved_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def get_saved_hashes(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    获取上次保存的文件哈希清单（仅管理员）
+    获取上次保存的文件哈希清单
     """
     try:
+        # 只允许管理员查看
+        if current_user.get('username') != 'admin':
+            raise HTTPException(status_code=403, detail="只有管理员可以查看哈希清单")
+        
         updater = get_updater()
         saved_hashes = updater.load_file_hashes()
         
@@ -17865,20 +16514,18 @@ async def get_saved_hashes(admin_user: Dict[str, Any] = Depends(require_admin)):
 
 
 @app.post('/api/update/restart')
-async def restart_application(admin_user: Dict[str, Any] = Depends(require_admin)):
+async def restart_application(current_user: Dict[str, Any] = Depends(get_current_user)):
     """
-    重启应用（用于更新后重启；仅管理员，Docker 环境下默认禁用）
+    重启应用（用于更新后重启）
     
     注意：此操作会重启整个应用
     """
     try:
-        if is_docker_hot_update_blocked():
-            raise HTTPException(
-                status_code=403,
-                detail="Docker 容器环境默认禁用应用内自重启，请通过容器编排重启（如需放开请显式设置 ALLOW_DOCKER_HOT_UPDATE=true）",
-            )
+        # 只允许管理员执行
+        if not current_user.get('is_admin'):
+            raise HTTPException(status_code=403, detail="只有管理员可以重启应用")
         
-        log_with_user('info', "用户请求重启应用", admin_user)
+        log_with_user('info', "用户请求重启应用", current_user)
         
         import subprocess
         import sys

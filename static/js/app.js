@@ -3,53 +3,6 @@
 // 全局变量和配置
 // ================================
 const apiBase = location.origin;
-
-// 统一 HTML 转义函数（覆盖 5 个高危字符，防止属性与文本注入）
-function escapeHtml(text) {
-    if (text === null || text === undefined) return '';
-    return String(text).replace(/[&<>"']/g, (ch) => ({
-        '&': '&amp;',
-        '<': '&lt;',
-        '>': '&gt;',
-        '"': '&quot;',
-        "'": '&#39;'
-    }[ch]));
-}
-
-// 统一外部链接 / 媒体地址协议校验（仅允许 http / https 及安全相对路径，拒绝 javascript:/data:/vbscript:）
-function sanitizeExternalUrl(raw) {
-    const value = String(raw || '').trim();
-    if (!value || value === '#' || value.startsWith('#')) return '';
-    if (/[\u0000-\u001f\u007f]/.test(value)) return '';
-    const isHttp = /^https?:\/\//i.test(value);
-    const isProtocolRelative = /^\/\/[^/\s]/.test(value);
-    const isRootRelative = /^\/(?!\/)/.test(value);
-    if (!isHttp && !isProtocolRelative && !isRootRelative) return '';
-    try {
-        const base = (typeof window !== 'undefined' && window.location && window.location.origin)
-            ? window.location.origin
-            : 'https://localhost';
-        const parsed = new URL(value, base);
-        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
-            return parsed.href;
-        }
-    } catch (error) {
-        return '';
-    }
-    return '';
-}
-
-if (typeof document !== 'undefined' && !window.__xianyuSafeOpenUrlBound) {
-    window.__xianyuSafeOpenUrlBound = true;
-    document.addEventListener('click', (event) => {
-        const trigger = event.target && event.target.closest ? event.target.closest('[data-open-url]') : null;
-        if (!trigger) return;
-        const safeUrl = sanitizeExternalUrl(trigger.getAttribute('data-open-url'));
-        if (!safeUrl) return;
-        event.preventDefault();
-        window.open(safeUrl, '_blank', 'noopener,noreferrer');
-    });
-}
 let keywordsData = {};
 let currentCookieId = '';
 let editCookieId = '';
@@ -225,8 +178,6 @@ function showSection(sectionName) {
         break;
     case 'auto-delivery':   // 【自动发货菜单】
         loadDeliveryRules();
-        loadExternalApiTokens();
-        loadExternalDeliveryRequests();
         break;
     case 'notification-channels':  // 【通知渠道菜单】
         loadNotificationChannels();
@@ -238,7 +189,7 @@ function showSection(sectionName) {
     case 'system-settings':    // 【系统设置菜单】
         loadSystemSettings();
         initMenuManagement();
-        loadExternalApiTokens();
+        loadApiToken();
         break;
     case 'logs':            // 【日志管理菜单】
         // 自动加载系统日志
@@ -384,9 +335,6 @@ function applyDarkMode(mode) {
     }
 
     updateDarkModeIcon(mode);
-    if (typeof refreshPublishManageChartsTheme === 'function') {
-        refreshPublishManageChartsTheme();
-    }
 }
 
 // 切换暗色模式（三态切换：light → dark → auto）
@@ -1099,8 +1047,8 @@ function buildManualInterventionAlert(statusNote, runtimeStatus, options = {}) {
                 <div class="manual-intervention-alert-title">${escapeHtml(alert.title)}</div>
                 <div class="manual-intervention-alert-detail">${escapeHtml(alert.detail)}</div>
             </div>
-            ${alert.vncAvailable && sanitizeExternalUrl(alert.vncUrl) ? `
-                <a class="manual-intervention-alert-action" href="${escapeHtml(sanitizeExternalUrl(alert.vncUrl))}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">
+            ${alert.vncAvailable ? `
+                <a class="manual-intervention-alert-action" href="${escapeHtml(alert.vncUrl)}" target="_blank" rel="noopener" onclick="event.stopPropagation();">
                     <i class="bi bi-display"></i>
                     打开远程桌面
                 </a>
@@ -2245,18 +2193,11 @@ function renderDashboardDeliveryLogs(logs) {
         const normalizedStatus = String(log.status || '').toLowerCase();
         const isSuccess = normalizedStatus === 'success';
         const isSkipped = normalizedStatus === 'skipped';
-        const isPending = normalizedStatus === 'pending';
-        const isUnknown = normalizedStatus === 'unknown';
-        let statusBadge = '<span class="badge bg-danger">失败</span>';
-        if (isSuccess) {
-            statusBadge = '<span class="badge bg-success">成功</span>';
-        } else if (isPending) {
-            statusBadge = '<span class="badge bg-info text-dark">等待中</span>';
-        } else if (isUnknown) {
-            statusBadge = '<span class="badge bg-warning text-dark">待核查</span>';
-        } else if (isSkipped) {
-            statusBadge = '<span class="badge bg-secondary">已跳过</span>';
-        }
+        const statusBadge = isSuccess
+            ? '<span class="badge bg-success">成功</span>'
+            : (isSkipped
+                ? '<span class="badge bg-secondary">已跳过</span>'
+                : '<span class="badge bg-danger">失败</span>');
 
         const matchModeLabelMap = {
             no_spec_match: '无规格',
@@ -2266,15 +2207,7 @@ function renderDashboardDeliveryLogs(logs) {
             blocked_no_rule: '无规则',
             blocked_no_spec_parsed: '缺少规格',
             blocked_multiple_no_spec_rules: '多规则阻断',
-            blocked_rule_mode_mismatch: '模式不一致',
-            deferred_external_only: '待外部授权',
-            deferred_manual_only: '仅手动跳过',
-            blocked_external_only_manual: '仅外部拦截',
-            blocked_manual_only_external: '仅手动拦截',
-            blocked_external_multi_quantity: '多件拦截',
-            blocked_order_status: '状态不可发',
-            blocked_needs_manual_review: '待核查锁定',
-            blacklist: '黑名单拦截'
+            blocked_rule_mode_mismatch: '模式不一致'
         };
 
         const specModeLabelMap = {
@@ -2329,21 +2262,13 @@ function renderDashboardDeliveryLogs(logs) {
             ? `<div class="dashboard-delivery-rule" title="${escapeHtml(log.rule_keyword)}">${escapeHtml(log.rule_keyword)}</div>`
             : '<span class="text-muted">未命中规则</span>';
 
-        const channelText = log.channel === 'manual'
-            ? '手动'
-            : (log.channel === 'external' ? '外部授权' : '自动');
-        const channelBadgeClass = log.channel === 'manual'
-            ? 'dashboard-delivery-channel-manual'
-            : (log.channel === 'external' ? 'dashboard-delivery-channel-external' : 'dashboard-delivery-channel-auto');
+        const channelText = log.channel === 'manual' ? '手动' : '自动';
+        const channelBadgeClass = log.channel === 'manual' ? 'dashboard-delivery-channel-manual' : 'dashboard-delivery-channel-auto';
         const reasonText = isSuccess
             ? (log.reason || '发货成功')
-            : (isPending
-                ? (log.reason || '交付内容准备中，等待后续触发')
-                : (isUnknown
-                    ? (log.reason || '结果不确定，请先核对上游发卡状态')
-                    : (isSkipped
-                        ? (log.reason || '已跳过发货')
-                        : (log.reason || '未知失败原因'))));
+            : (isSkipped
+                ? (log.reason || '已跳过重复发货')
+                : (log.reason || '未知失败原因'));
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -4576,11 +4501,10 @@ function buildAboutVncAccessPanel(runtimeStatus) {
                 </div>
                 <div class="account-diagnostics-vnc-url">${escapeHtml(vncUrl)}</div>
             </div>
-            ${sanitizeExternalUrl(vncUrl) ? `
-            <a class="account-diagnostics-vnc-button" href="${escapeHtml(sanitizeExternalUrl(vncUrl))}" target="_blank" rel="noopener noreferrer">
+            <a class="account-diagnostics-vnc-button" href="${escapeHtml(vncUrl)}" target="_blank" rel="noopener">
                 <i class="bi bi-box-arrow-up-right"></i>
                 打开远程桌面
-            </a>` : ''}
+            </a>
         </div>
     `;
 }
@@ -6309,9 +6233,9 @@ async function showCommentTemplates(accountId) {
                                 <p class="mb-0 text-muted small" style="white-space: pre-wrap; max-height: 60px; overflow: hidden;">${escapeHtml(template.content)}</p>
                             </div>
                             <div class="btn-group btn-group-sm ms-2">
-                                ${!template.is_active ? `<button class="btn btn-outline-success" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="activateCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
-                                <button class="btn btn-outline-primary" data-template-id="${escapeHtml(template.id)}" data-template-name="${escapeHtml(template.name)}" data-template-content="${escapeHtml(template.content)}" onclick="editCommentTemplate(Number(this.dataset.templateId), this.dataset.templateName, this.dataset.templateContent)" title="编辑"><i class="bi bi-pencil"></i></button>
-                                <button class="btn btn-outline-danger" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="deleteCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="删除"><i class="bi bi-trash"></i></button>
+                                ${!template.is_active ? `<button class="btn btn-outline-success" onclick="activateCommentTemplate('${accountId}', ${template.id})" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
+                                <button class="btn btn-outline-primary" onclick="editCommentTemplate(${template.id}, '${escapeHtml(template.name)}', '${escapeHtml(template.content)}')" title="编辑"><i class="bi bi-pencil"></i></button>
+                                <button class="btn btn-outline-danger" onclick="deleteCommentTemplate('${accountId}', ${template.id})" title="删除"><i class="bi bi-trash"></i></button>
                             </div>
                         </div>
                     </div>
@@ -6649,6 +6573,14 @@ async function activateCommentTemplate(accountId, templateId) {
         showToast('网络错误，请稍后重试', 'error');
     }
     toggleLoading(false);
+}
+
+// HTML转义函数
+function escapeHtml(text) {
+    if (!text) return '';
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
 }
 
 // 跳转到自动回复页面并选择指定账号
@@ -7140,50 +7072,6 @@ async function clearDefaultReplyRecords(accountId) {
 
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
-let _aiConfigInitialSnapshot = '';
-
-function _parseSafeInt(value, fallback) {
-    const parsed = parseInt(value, 10);
-    return Number.isFinite(parsed) ? parsed : fallback;
-}
-
-// 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
-function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
-    const modelSelect = document.getElementById('aiModelName');
-    const customModelInput = document.getElementById('customModelName');
-    let modelName = modelSelect.value;
-
-    if (modelName === 'custom') {
-        const customModelName = (customModelInput.value || '').trim();
-        if (validateCustomModel && !customModelName) {
-            showToast('请输入自定义模型名称', 'warning');
-            return null;
-        }
-        modelName = customModelName;
-    }
-
-    const promptsObj = {};
-    const priceVal = (document.getElementById('promptPrice').value || '').trim();
-    const techVal = (document.getElementById('promptTech').value || '').trim();
-    const defaultVal = (document.getElementById('promptDefault').value || '').trim();
-    if (priceVal) promptsObj.price = priceVal;
-    if (techVal) promptsObj.tech = techVal;
-    if (defaultVal) promptsObj.default = defaultVal;
-    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
-
-    return {
-        ai_enabled: enabled,
-        model_name: modelName,
-        api_key: document.getElementById('aiApiKey').value,
-        base_url: (document.getElementById('aiBaseUrl').value || '').trim(),
-        api_type: document.getElementById('aiApiType').value,
-        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent').value, 10),
-        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount').value, 100),
-        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds').value, 3),
-        custom_prompts: customPromptsJson
-    };
-}
 
 // 配置AI回复
 async function configAIReply(accountId) {
@@ -7234,14 +7122,6 @@ async function configAIReply(accountId) {
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
 
-    // 重置旧的测试结果区，避免串号显示
-    const testResult = document.getElementById('testResult');
-    if (testResult) testResult.style.display = 'none';
-
-    // 记录打开弹窗时的已保存配置快照，用于测试成功后提醒保存未落库修改
-    const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
-    _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
-
     // 切换设置显示状态
     toggleAIReplySettings();
     updateApiUrlPreview();
@@ -7258,64 +7138,42 @@ async function configAIReply(accountId) {
     }
 }
 
-// 更新API请求地址预览（与后端 URL 归一化规则保持一致）
+// 更新API请求地址预览
 function updateApiUrlPreview() {
-    const rawUrl = (document.getElementById('aiBaseUrl').value || '').trim();
+    const baseUrl = (document.getElementById('aiBaseUrl').value || '').replace(/\/+$/, '');
     const apiType = document.getElementById('aiApiType').value;
     const preview = document.getElementById('apiUrlPreview');
-    if (!preview || !rawUrl) {
+    if (!preview || !baseUrl) {
         if (preview) preview.textContent = '';
         return;
     }
 
-    const qIdx = rawUrl.indexOf('?');
-    const baseWithoutQuery = (qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl).replace(/\/+$/, '');
-    const querySuffix = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
-
-    // 自动识别 DashScope 应用模式（/apps/{app_id}）
-    if (!apiType && baseWithoutQuery.includes('dashscope.aliyuncs.com') && baseWithoutQuery.includes('/apps/')) {
-        const appId = baseWithoutQuery.split('/apps/').pop().split('/')[0];
-        if (appId) {
-            preview.textContent = `请求端点预览: https://dashscope.aliyuncs.com/api/v1/apps/${appId}/completion`;
-            return;
-        }
-    }
-
-    const suffixMap = {
-        'openai':           '/chat/completions',
-        'openai_responses': '/responses',
-        'anthropic':        '/messages',
+    const pathMap = {
+        'openai':           '/v1/chat/completions',
+        'openai_responses': '/v1/responses',
+        'anthropic':        '/v1/messages',
         'azure_openai':     '/chat/completions',
-        'ollama':           '/chat/completions',
+        'ollama':           '/v1/chat/completions',
         'gemini':           '',
     };
 
-    let suffix = suffixMap[apiType];
-    if (suffix === undefined) {
+    let path = pathMap[apiType];
+    if (path === undefined) {
         // 自动识别 — 默认 chat/completions
-        suffix = '/chat/completions';
+        path = '/v1/chat/completions';
     }
 
-    if (!suffix) {
+    if (!path) {
         // Gemini 地址格式特殊，不追加路径
-        preview.textContent = '请求端点预览: ' + rawUrl;
+        preview.textContent = '请求端点预览: ' + baseUrl;
     } else if (apiType === 'azure_openai') {
         // Azure 不自动加 /v1
-        const url = baseWithoutQuery.toLowerCase().includes('/chat/completions')
-            ? baseWithoutQuery + querySuffix
-            : baseWithoutQuery + suffix + querySuffix;
+        const url = baseUrl.includes('/chat/completions') ? baseUrl : baseUrl + path;
         preview.textContent = '请求端点预览: ' + url;
     } else {
-        const lowerBase = baseWithoutQuery.toLowerCase();
-        let finalBase;
-        if (lowerBase.endsWith(suffix)) {
-            finalBase = baseWithoutQuery;
-        } else if (/\/v\d+$/i.test(baseWithoutQuery)) {
-            finalBase = baseWithoutQuery + suffix;
-        } else {
-            finalBase = baseWithoutQuery + '/v1' + suffix;
-        }
-        preview.textContent = '请求端点预览: ' + finalBase + querySuffix;
+        const base = baseUrl.endsWith('/v1') ? baseUrl : baseUrl + '/v1';
+        const suffix = path.replace('/v1', '');
+        preview.textContent = '请求端点预览: ' + base + suffix;
     }
 }
 
@@ -7354,13 +7212,41 @@ async function saveAIReplyConfig() {
         return;
         }
     }
-    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
-    if (!settings) {
+// 获取模型名称
+    let modelName = document.getElementById('aiModelName').value;
+    if (modelName === 'custom') {
+        const customModelName = document.getElementById('customModelName').value.trim();
+        if (!customModelName) {
+        showToast('请输入自定义模型名称', 'warning');
         return;
+        }
+        modelName = customModelName;
     }
+    // 从三个文本框组装自定义提示词 JSON
+    const promptsObj = {};
+    const priceVal = document.getElementById('promptPrice').value.trim();
+    const techVal = document.getElementById('promptTech').value.trim();
+    const defaultVal = document.getElementById('promptDefault').value.trim();
+    if (priceVal) promptsObj.price = priceVal;
+    if (techVal) promptsObj.tech = techVal;
+    if (defaultVal) promptsObj.default = defaultVal;
+    const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
+
+    // 构建设置对象
+    const settings = {
+        ai_enabled: enabled,
+        model_name: modelName,
+        api_key: document.getElementById('aiApiKey').value,
+        base_url: document.getElementById('aiBaseUrl').value,
+        api_type: document.getElementById('aiApiType').value,
+        max_discount_percent: parseInt(document.getElementById('maxDiscountPercent').value),
+        max_discount_amount: parseInt(document.getElementById('maxDiscountAmount').value),
+        max_bargain_rounds: parseInt(document.getElementById('maxBargainRounds').value),
+        custom_prompts: customPromptsJson
+    };
 
     // 保存设置
-    const response = await fetch(`${apiBase}/ai-reply-settings/${encodeURIComponent(accountId)}`, {
+    const response = await fetch(`${apiBase}/ai-reply-settings/${accountId}`, {
         method: 'PUT',
         headers: {
         'Content-Type': 'application/json',
@@ -7370,7 +7256,6 @@ async function saveAIReplyConfig() {
     });
 
     if (response.ok) {
-        _aiConfigInitialSnapshot = JSON.stringify(settings);
         const pauseResponse = await fetch(`${apiBase}/cookies/${encodeURIComponent(accountId)}/ai-manual-pause`, {
             method:'PUT',headers:{'Content-Type':'application/json','Authorization':`Bearer ${authToken}`},
             body:JSON.stringify({enabled:document.getElementById('aiManualPauseEnabled').checked,minutes:Number(document.getElementById('aiManualPauseMinutes').value)})
@@ -7393,44 +7278,11 @@ async function saveAIReplyConfig() {
     }
 }
 
-// 从响应体中提取可读错误详情（兼容 FastAPI JSON detail 与纯文本）
-async function _extractErrorMessage(response) {
-    const rawText = await response.text();
-    if (!rawText) {
-        return `请求失败（HTTP ${response.status}）`;
-    }
-    try {
-        const parsed = JSON.parse(rawText);
-        if (parsed && typeof parsed.detail === 'string' && parsed.detail.trim()) {
-            return parsed.detail.trim();
-        }
-        if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
-            return parsed.message.trim();
-        }
-    } catch (_) {
-        // 非 JSON 响应直接退回原文
-    }
-    return rawText.trim();
-}
-
-// 测试AI回复（直接携带当前弹窗未保存表单参数进行内存态试跑）
+// 测试AI回复
 async function testAIReply() {
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
-    if (testBtn) {
-        testBtn.disabled = true;
-        testBtn.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>测试中...';
-    }
-
-    const testResult = document.getElementById('testResult');
-    const testResultAlert = document.getElementById('testResultAlert') || (testResult ? testResult.querySelector('.alert') : null);
-    const testReplyContent = document.getElementById('testReplyContent');
-
-    const setAlertVariant = (variant) => {
-        if (!testResultAlert) return;
-        testResultAlert.classList.remove('alert-info', 'alert-success', 'alert-danger');
-        testResultAlert.classList.add(variant);
-    };
+    if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中...'; }
 
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
@@ -7442,27 +7294,22 @@ async function testAIReply() {
         return;
     }
 
-    const currentSettings = collectAIReplyFormSettings({ validateCustomModel: true });
-    if (!currentSettings) {
-        return;
-    }
-
-    // 构建测试数据（携带当前弹窗表单配置）
+    // 构建测试数据
     const testData = {
         message: testMessage,
         item_title: '测试商品',
         item_price: parseFloat(testItemPrice) || 100,
-        item_desc: '这是一个用于测试AI回复功能的商品',
-        settings: currentSettings
+        item_desc: '这是一个用于测试AI回复功能的商品'
     };
 
     // 显示加载状态
-    setAlertVariant('alert-info');
+    const testResult = document.getElementById('testResult');
+    const testReplyContent = document.getElementById('testReplyContent');
     testResult.style.display = 'block';
-    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
+    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split"></i> 正在生成AI回复...';
 
     // 调用测试API
-    const response = await fetch(`${apiBase}/ai-reply-test/${encodeURIComponent(accountId)}`, {
+    const response = await fetch(`${apiBase}/ai-reply-test/${accountId}`, {
         method: 'POST',
         headers: {
         'Content-Type': 'application/json',
@@ -7473,50 +7320,21 @@ async function testAIReply() {
 
     if (response.ok) {
         const result = await response.json();
-        setAlertVariant('alert-success');
-        testReplyContent.textContent = '';
-
-        const replyNode = document.createElement('div');
-        replyNode.style.whiteSpace = 'pre-wrap';
-        replyNode.textContent = result.reply == null ? '' : String(result.reply);
-        testReplyContent.appendChild(replyNode);
-
-        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(currentSettings) !== _aiConfigInitialSnapshot;
-        if (hasUnsavedChanges) {
-            const unsavedHint = document.createElement('div');
-            unsavedHint.className = 'small text-muted mt-2 pt-2 border-top';
-            unsavedHint.textContent = '提示：当前表单有未保存修改，测试满意后请点击右下角「保存配置」生效。';
-            testReplyContent.appendChild(unsavedHint);
-        }
-        showToast(hasUnsavedChanges ? 'AI回复测试成功（别忘了点「保存配置」生效）' : 'AI回复测试成功', 'success');
+        testReplyContent.innerHTML = result.reply;
+        showToast('AI回复测试成功', 'success');
     } else {
-        const errorMessage = await _extractErrorMessage(response);
-        setAlertVariant('alert-danger');
-        testReplyContent.textContent = '';
-        const errSpan = document.createElement('span');
-        errSpan.className = 'text-danger';
-        errSpan.textContent = `测试失败：${errorMessage}`;
-        testReplyContent.appendChild(errSpan);
-        showToast(`测试失败：${errorMessage}`, 'danger');
+        const error = await response.text();
+        testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${error}</span>`;
+        showToast(`测试失败: ${error}`, 'danger');
     }
 
     } catch (error) {
     console.error('测试AI回复失败:', error);
-    setAlertVariant('alert-danger');
-    if (testResult) testResult.style.display = 'block';
-    if (testReplyContent) {
-        testReplyContent.textContent = '';
-        const errSpan = document.createElement('span');
-        errSpan.className = 'text-danger';
-        errSpan.textContent = `测试失败：${error.message || '网络请求异常'}`;
-        testReplyContent.appendChild(errSpan);
-    }
-    showToast(`测试AI回复失败：${error.message || '网络请求异常'}`, 'danger');
+    const testReplyContent = document.getElementById('testReplyContent');
+    testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${error.message}</span>`;
+    showToast('测试AI回复失败', 'danger');
     } finally {
-    if (testBtn) {
-        testBtn.disabled = false;
-        testBtn.innerHTML = '<i class="bi bi-play me-1"></i>测试AI回复';
-    }
+    if (testBtn) { testBtn.disabled = false; testBtn.textContent = '测试回复'; }
     }
 }
 
@@ -9521,7 +9339,6 @@ function clearAddCardForm() {
     setElementValue('apiHeaders', '');
     setElementValue('apiParams', '');
     setElementValue('apiTimeout', '10');
-    setElementValue('apiStrictResponse', false);
     setElementValue('yifanUserId', '');
     setElementValue('yifanUserKey', '');
     setElementValue('yifanGoodsId', '');
@@ -9616,8 +9433,7 @@ async function saveCard() {
             method: document.getElementById('apiMethod').value,
             timeout: parseInt(document.getElementById('apiTimeout').value),
             headers: headers,
-            params: params,
-            strict_response: Boolean(document.getElementById('apiStrictResponse')?.checked)
+            params: params
         };
         break;
         case 'yifan_api':
@@ -9755,7 +9571,7 @@ function renderDeliveryRulesList(rules) {
     if (rules.length === 0) {
     tbody.innerHTML = `
         <tr>
-        <td colspan="7" class="text-center py-4 text-muted">
+        <td colspan="8" class="text-center py-4 text-muted">
             <i class="bi bi-truck fs-1 d-block mb-3"></i>
             <h5>暂无发货规则</h5>
             <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -9774,15 +9590,6 @@ function renderDeliveryRulesList(rules) {
     const statusBadge = rule.enabled ?
         '<span class="badge bg-success">启用</span>' :
         '<span class="badge bg-secondary">禁用</span>';
-
-    // 触发模式标签
-    const triggerMode = String(rule.trigger_mode || 'auto').toLowerCase();
-    let triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-auto">自动发货</span>';
-    if (triggerMode === 'manual_only') {
-        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-manual">仅手动</span>';
-    } else if (triggerMode === 'external_only') {
-        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-external">仅外部授权</span>';
-    }
 
     // 卡券类型标签
     let cardTypeBadge = '<span class="badge bg-secondary">未知</span>';
@@ -9806,30 +9613,30 @@ function renderDeliveryRulesList(rules) {
         }
     }
 
-    const specDetailsHtml = (rule.is_multi_spec && rule.spec_name && rule.spec_value)
-        ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
-        : '';
-
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${escapeHtml(rule.keyword || '')}</div>
-        ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
+        <div class="fw-bold">${rule.keyword}</div>
+        ${rule.description ? `<small class="text-muted">${rule.description}</small>` : ''}
+        </td>
+        <td>
+        ${rule.item_title ? `<div class="text-truncate" style="max-width:180px" title="${escapeHtml(rule.item_id || '')}">${escapeHtml(rule.item_title)}</div>` : (rule.item_id ? `<span class="badge bg-light text-dark">${escapeHtml(rule.item_id)}</span>` : '<span class="text-muted">-</span>')}
         </td>
         <td>
         <div>
-            <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
-            ${specDetailsHtml}
+            <span class="badge bg-primary">${rule.card_name || '未知卡券'}</span>
+            ${rule.is_multi_spec && rule.spec_name && rule.spec_value ?
+            `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${rule.spec_name}: ${rule.spec_value}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${rule.spec_name_2}: ${rule.spec_value_2}` : ''}</small>` :
+            ''}
         </div>
         </td>
-        <td class="text-nowrap">${cardTypeBadge}</td>
-        <td class="text-nowrap">${triggerModeBadge}</td>
+        <td>${cardTypeBadge}</td>
         <!-- 隐藏发货数量列 -->
         <!-- <td><span class="badge bg-info">${rule.delivery_count || 1}</span></td> -->
-        <td class="text-nowrap">${statusBadge}</td>
-        <td class="text-nowrap">
+        <td>${statusBadge}</td>
+        <td>
         <span class="badge bg-warning">${rule.delivery_times || 0}</span>
         </td>
-        <td class="text-nowrap">
+        <td>
         <div class="btn-group" role="group">
             <button class="btn btn-sm btn-outline-primary" onclick="editDeliveryRule(${rule.id})" title="编辑">
             <i class="bi bi-pencil"></i>
@@ -9882,27 +9689,39 @@ async function refreshTodayDeliveryCount() {
     }
 }
 
-// 更新触发模式说明文案
-function updateDeliveryTriggerModeHint(selectId, hintId) {
-    const selectEl = document.getElementById(selectId);
-    const hintEl = document.getElementById(hintId);
-    if (!selectEl || !hintEl) return;
-    const mode = selectEl.value || 'auto';
-    if (mode === 'manual_only') {
-        hintEl.textContent = '付款事件命中后静默跳过（不调卡券、不记失败、不告警），仅允许在后台手动触发发货。';
-    } else if (mode === 'external_only') {
-        hintEl.textContent = '付款事件静默跳过并等待外部触发，同时严格拦截后台普通手动发货且不回退其他规则；第一期仅支持单件订单。';
-    } else {
-        hintEl.textContent = '付款成功后自动匹配并立即发货，也支持后台手动补发。';
+// 加载商品列表用于绑定下拉框
+async function loadItemsForSelect(selectId, selectedItemId) {
+    try {
+        const response = await fetch(`${apiBase}/items`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            const data = await response.json();
+            const items = Array.isArray(data.items) ? data.items : [];
+            const select = document.getElementById(selectId);
+            if (!select) return;
+            select.innerHTML = '<option value="">不绑定（按关键字匹配）</option>';
+            items.forEach(item => {
+                const itemId = String(item.item_id || '').trim();
+                const title = String(item.item_title || '').trim();
+                if (!itemId) return;
+                const opt = document.createElement('option');
+                opt.value = itemId;
+                opt.textContent = title ? `${title}（${itemId}）` : itemId;
+                select.appendChild(opt);
+            });
+            if (selectedItemId) {
+                select.value = String(selectedItemId);
+            }
+        }
+    } catch (e) {
+        console.error('加载商品列表失败:', e);
     }
 }
 
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
-    const modeEl = document.getElementById('ruleTriggerMode');
-    if (modeEl) modeEl.value = 'auto';
-    updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
     loadCardsForSelect(); // 加载卡券选项
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
@@ -9923,6 +9742,7 @@ async function loadCardsForSelect() {
 
         // 清空现有选项
         select.innerHTML = '<option value="">请选择卡券</option>';
+        loadItemsForSelect('boundItem', '');
 
         cards.forEach(card => {
         if (card.enabled) { // 只显示启用的卡券
@@ -9978,7 +9798,6 @@ async function saveDeliveryRule() {
     const cardId = document.getElementById('selectedCard').value;
     const deliveryCount = document.getElementById('deliveryCount').value || 1;
     const enabled = document.getElementById('ruleEnabled').checked;
-    const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
 
     if (!keyword || !cardId) {
@@ -9991,8 +9810,8 @@ async function saveDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
-        trigger_mode: triggerMode,
-        description: description
+        description: description,
+        item_id: document.getElementById('boundItem').value || null
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10066,8 +9885,6 @@ async function editCard(cardId) {
         document.getElementById('editApiTimeout').value = card.api_config.timeout || 10;
         document.getElementById('editApiHeaders').value = _fmtJsonField(card.api_config.headers);
         document.getElementById('editApiParams').value = _fmtJsonField(card.api_config.params);
-        const editStrictEl = document.getElementById('editApiStrictResponse');
-        if (editStrictEl) editStrictEl.checked = Boolean(card.api_config.strict_response);
         } else if (card.type === 'yifan_api' && card.api_config) {
         document.getElementById('editYifanUserId').value = card.api_config.user_id || '';
         document.getElementById('editYifanUserKey').value = card.api_config.user_key || '';
@@ -10248,8 +10065,7 @@ async function updateCard() {
             method: document.getElementById('editApiMethod').value,
             timeout: parseInt(document.getElementById('editApiTimeout').value) || 10,
             headers: headers,
-            params: params,
-            strict_response: Boolean(document.getElementById('editApiStrictResponse')?.checked)
+            params: params
         });
         break;
         case 'yifan_api':
@@ -10406,16 +10222,12 @@ async function editDeliveryRule(ruleId) {
         document.getElementById('editProductKeyword').value = rule.keyword;
         document.getElementById('editDeliveryCount').value = rule.delivery_count || 1;
         document.getElementById('editRuleEnabled').checked = rule.enabled;
-        const editModeEl = document.getElementById('editRuleTriggerMode');
-        if (editModeEl) {
-            editModeEl.value = rule.trigger_mode || 'auto';
-            updateDeliveryTriggerModeHint('editRuleTriggerMode', 'editRuleTriggerModeHint');
-        }
         document.getElementById('editRuleDescription').value = rule.description || '';
 
         // 加载卡券选项并设置当前选中的卡券
         await loadCardsForEditSelect();
         document.getElementById('editSelectedCard').value = rule.card_id;
+        document.getElementById('editBoundItem').value = rule.item_id || '';
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editDeliveryRuleModal'));
@@ -10444,6 +10256,7 @@ async function loadCardsForEditSelect() {
 
         // 清空现有选项
         select.innerHTML = '<option value="">请选择卡券</option>';
+        loadItemsForSelect('editBoundItem', '');
 
         cards.forEach(card => {
         if (card.enabled) { // 只显示启用的卡券
@@ -10500,7 +10313,6 @@ async function updateDeliveryRule() {
     const cardId = document.getElementById('editSelectedCard').value;
     const deliveryCount = document.getElementById('editDeliveryCount').value || 1;
     const enabled = document.getElementById('editRuleEnabled').checked;
-    const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
 
     if (!keyword || !cardId) {
@@ -10513,8 +10325,8 @@ async function updateDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
-        trigger_mode: triggerMode,
-        description: description
+        description: description,
+        item_id: document.getElementById('editBoundItem').value || null
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {
@@ -10567,301 +10379,6 @@ async function deleteDeliveryRule(ruleId) {
         console.error('删除发货规则失败:', error);
         showToast('删除发货规则失败', 'danger');
     }
-    }
-}
-
-// ================================
-// 【外部授权 API Token 与外部发货待核查管理】
-// ================================
-
-function _getExternalTokenTableBodies() {
-    return [
-        document.getElementById('externalApiTokensTableBody'),
-        document.getElementById('systemSettingsExternalTokensTableBody')
-    ].filter(Boolean);
-}
-
-async function loadExternalApiTokens() {
-    const tbodies = _getExternalTokenTableBodies();
-    if (!tbodies.length) return;
-    try {
-        const response = await fetch(`${apiBase}/api/external-tokens`, {
-            headers: { 'Authorization': `Bearer ${authToken}` }
-        });
-        if (!response.ok) {
-            tbodies.forEach(tb => {
-                tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
-            });
-            return;
-        }
-        const data = await response.json();
-        const tokens = Array.isArray(data.tokens) ? data.tokens : [];
-        renderExternalApiTokens(tokens);
-    } catch (error) {
-        console.error('加载外部 API Token 失败:', error);
-        tbodies.forEach(tb => {
-            tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
-        });
-    }
-}
-
-function renderExternalApiTokens(tokens) {
-    const tbodies = _getExternalTokenTableBodies();
-    if (!tbodies.length) return;
-    if (!tokens.length) {
-        const emptyHtml = '<tr><td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td></tr>';
-        tbodies.forEach(tb => { tb.innerHTML = emptyHtml; });
-        return;
-    }
-    const rowsHtml = tokens.map(token => {
-        const isActive = token.status === 'active';
-        const statusBadge = isActive
-            ? '<span class="badge bg-success">生效中</span>'
-            : '<span class="badge bg-secondary">已吊销</span>';
-        const scopesHtml = (token.scopes || []).map(scope =>
-            `<span class="badge external-scope-badge me-1 mb-1">${escapeHtml(scope)}</span>`
-        ).join('');
-        const lastUsed = token.last_used_at ? escapeHtml(formatDateTime(token.last_used_at)) : '<span class="text-muted">未使用</span>';
-        const actionsHtml = isActive
-            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="revokeExternalApiToken(${Number(token.id) || 0})" title="吊销后立即失效">吊销</button>`
-            : `<button class="btn btn-sm btn-outline-danger text-nowrap" onclick="deleteExternalApiToken(${Number(token.id) || 0})" title="删除记录">删除</button>`;
-        return `
-            <tr>
-                <td>
-                    <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
-                    <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
-                </td>
-                <td class="text-nowrap">${scopesHtml}</td>
-                <td class="text-nowrap">${statusBadge}</td>
-                <td class="text-nowrap"><small>${lastUsed}</small></td>
-                <td class="text-nowrap">${actionsHtml}</td>
-            </tr>
-        `;
-    }).join('');
-    tbodies.forEach(tb => { tb.innerHTML = rowsHtml; });
-}
-
-function showCreateExternalTokenModal(defaultScopes) {
-    const form = document.getElementById('createExternalTokenForm');
-    if (form) form.reset();
-    const selectedSet = new Set(
-        Array.isArray(defaultScopes) && defaultScopes.length
-            ? defaultScopes
-            : ['orders:deliver', 'orders:read']
-    );
-    const scopeCheckboxes = [
-        ['externalTokenScopeDeliver', 'orders:deliver'],
-        ['externalTokenScopeRead', 'orders:read'],
-        ['externalTokenScopePublish', 'products:publish'],
-        ['externalTokenScopeProductsRead', 'products:read']
-    ];
-    scopeCheckboxes.forEach(([elId, scopeVal]) => {
-        const el = document.getElementById(elId);
-        if (el) el.checked = selectedSet.has(scopeVal);
-    });
-    const createdBox = document.getElementById('createdExternalTokenBox');
-    if (createdBox) createdBox.style.display = 'none';
-    const createdVal = document.getElementById('createdExternalTokenValue');
-    if (createdVal) createdVal.value = '';
-    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
-    if (submitBtn) submitBtn.disabled = false;
-    const modal = new bootstrap.Modal(document.getElementById('createExternalTokenModal'));
-    modal.show();
-}
-
-async function createExternalApiToken() {
-    const nameInput = document.getElementById('externalTokenName');
-    const name = (nameInput?.value || '').trim();
-    if (!name) {
-        showToast('请输入 Token 名称', 'warning');
-        return;
-    }
-    const scopes = [];
-    if (document.getElementById('externalTokenScopeDeliver')?.checked) scopes.push('orders:deliver');
-    if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
-    if (document.getElementById('externalTokenScopePublish')?.checked) scopes.push('products:publish');
-    if (document.getElementById('externalTokenScopeProductsRead')?.checked) scopes.push('products:read');
-    if (!scopes.length) {
-        showToast('请至少勾选一项权限', 'warning');
-        return;
-    }
-
-    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
-    if (submitBtn) submitBtn.disabled = true;
-    try {
-        const response = await fetch(`${apiBase}/api/external-tokens`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ name, scopes })
-        });
-        const data = await response.json();
-        if (!response.ok) {
-            showToast(`创建失败: ${data.detail || '未知错误'}`, 'danger');
-            if (submitBtn) submitBtn.disabled = false;
-            return;
-        }
-        const tokenValue = data.token_info?.token || '';
-        const valEl = document.getElementById('createdExternalTokenValue');
-        const boxEl = document.getElementById('createdExternalTokenBox');
-        if (valEl) valEl.value = tokenValue;
-        if (boxEl) boxEl.style.display = 'block';
-        showToast('外部 API Token 已生成，请及时复制保存', 'success');
-        loadExternalApiTokens();
-    } catch (error) {
-        console.error('创建外部 API Token 失败:', error);
-        showToast(`创建失败: ${error.message}`, 'danger');
-        if (submitBtn) submitBtn.disabled = false;
-    }
-}
-
-async function copyCreatedExternalToken() {
-    const valEl = document.getElementById('createdExternalTokenValue');
-    const text = valEl?.value || '';
-    if (!text) return;
-    try {
-        await navigator.clipboard.writeText(text);
-        showToast('已复制到剪贴板', 'success');
-    } catch (e) {
-        valEl.select();
-        document.execCommand('copy');
-        showToast('已复制到剪贴板', 'success');
-    }
-}
-
-async function revokeExternalApiToken(tokenId) {
-    if (!confirm('确定要吊销该外部 API Token 吗？吊销后外部系统将立即无法使用它触发发货。')) {
-        return;
-    }
-    try {
-        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}/revoke`, {
-            method: 'POST',
-            headers: { 'Authorization': `Bearer ${authToken}` }
-        });
-        if (response.ok) {
-            showToast('外部 API Token 已吊销', 'success');
-            loadExternalApiTokens();
-        } else {
-            const err = await response.json().catch(() => ({}));
-            showToast(`吊销失败: ${err.detail || '未知错误'}`, 'danger');
-        }
-    } catch (error) {
-        showToast(`吊销失败: ${error.message}`, 'danger');
-    }
-}
-
-async function deleteExternalApiToken(tokenId) {
-    if (!confirm('确定删除这条已吊销的 Token 记录吗？')) {
-        return;
-    }
-    try {
-        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}`, {
-            method: 'DELETE',
-            headers: { 'Authorization': `Bearer ${authToken}` }
-        });
-        if (response.ok) {
-            showToast('Token 记录已删除', 'success');
-            loadExternalApiTokens();
-        } else {
-            const err = await response.json().catch(() => ({}));
-            showToast(`删除失败: ${err.detail || '未知错误'}`, 'danger');
-        }
-    } catch (error) {
-        showToast(`删除失败: ${error.message}`, 'danger');
-    }
-}
-
-async function loadExternalDeliveryRequests() {
-    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
-    if (!tbody) return;
-    const onlyReview = Boolean(document.getElementById('externalRequestsReviewOnly')?.checked);
-    try {
-        const response = await fetch(
-            `${apiBase}/api/external-delivery-requests?only_needs_review=${onlyReview ? 'true' : 'false'}&limit=20`,
-            { headers: { 'Authorization': `Bearer ${authToken}` } }
-        );
-        if (!response.ok) {
-            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
-            return;
-        }
-        const data = await response.json();
-        const requests = Array.isArray(data.requests) ? data.requests : [];
-        renderExternalDeliveryRequests(requests);
-    } catch (error) {
-        console.error('加载外部发货记录失败:', error);
-        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
-    }
-}
-
-function renderExternalDeliveryRequests(requests) {
-    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
-    if (!tbody) return;
-    if (!requests.length) {
-        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-3">暂无符合条件的外部发货记录</td></tr>';
-        return;
-    }
-    const statusMap = {
-        succeeded: { text: '已完成', cls: 'bg-success' },
-        pending: { text: '等待中', cls: 'bg-info text-dark' },
-        pending_finalize: { text: '待补确认', cls: 'bg-warning text-dark' },
-        unknown: { text: '待核查', cls: 'bg-warning text-dark' },
-        processing: { text: '处理中', cls: 'bg-primary' },
-        failed: { text: '已失败', cls: 'bg-danger' }
-    };
-    tbody.innerHTML = requests.map(item => {
-        const st = statusMap[item.status] || { text: item.status || '未知', cls: 'bg-secondary' };
-        const needsAction = Boolean(item.requires_manual_review) || item.status === 'processing';
-        const resolvedHint = (!needsAction && item.review_resolved_at)
-            ? `<div class="small text-success mt-1">已放行</div>`
-            : '';
-        const actionHtml = needsAction
-            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="resolveExternalDeliveryReview(${item.id}, '${escapeHtml(item.order_id || '')}')">核查放行</button>`
-            : '<span class="text-muted small">-</span>';
-        const msgText = item.message || item.error_code || '-';
-        return `
-            <tr>
-                <td>
-                    <div class="fw-semibold font-monospace small text-nowrap">${escapeHtml(item.order_id || '-')}</div>
-                    <div class="text-muted small font-monospace text-nowrap" title="request_id / idempotency_key">${escapeHtml(item.delivery_request_id || '')}</div>
-                </td>
-                <td class="text-nowrap">
-                    <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
-                    ${resolvedHint}
-                </td>
-                <td class="small external-request-msg-cell" title="${escapeHtml(msgText)}">
-                    <div class="text-truncate">${escapeHtml(msgText)}</div>
-                    <div class="text-muted text-nowrap" style="font-size: 11px;">${escapeHtml(formatDateTime(item.updated_at || item.created_at || ''))}</div>
-                </td>
-                <td class="text-nowrap">${actionHtml}</td>
-            </tr>
-        `;
-    }).join('');
-}
-
-async function resolveExternalDeliveryReview(recordId, orderId) {
-    if (!confirm(`确认已完成上游核对并放行订单 ${orderId} 吗？\n\n放行后将解除该订单的待核查锁定，允许外部系统使用新的 idempotency_key 重新发起发货。`)) {
-        return;
-    }
-    try {
-        const response = await fetch(`${apiBase}/api/external-delivery-requests/${recordId}/resolve-review`, {
-            method: 'POST',
-            headers: {
-                'Authorization': `Bearer ${authToken}`,
-                'Content-Type': 'application/json'
-            },
-            body: JSON.stringify({ note: '管理员在后台核对上游状态后放行' })
-        });
-        const data = await response.json();
-        if (response.ok && data.success) {
-            showToast(data.message || '已解除待核查锁定', 'success');
-            loadExternalDeliveryRequests();
-        } else {
-            showToast(`放行失败: ${data.detail || data.message || '未知错误'}`, 'danger');
-        }
-    } catch (error) {
-        showToast(`放行失败: ${error.message}`, 'danger');
     }
 }
 
@@ -13111,11 +12628,9 @@ function renderItemPublishLogs() {
     }
 
     container.innerHTML = itemPublishLogs.map(log => {
-        const rawTime = log.updated_at || log.created_at || '';
-        const timeText = rawTime ? pmFormatTime(rawTime) : '-';
-        const safeItemUrl = sanitizeExternalUrl(log.item_url);
-        const itemLink = safeItemUrl
-            ? `<a href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">查看商品</a>`
+        const timeText = log.updated_at || log.created_at || '';
+        const itemLink = log.item_url
+            ? `<a href="${escapeHtml(log.item_url)}" target="_blank" rel="noopener">查看商品</a>`
             : (log.item_id ? `商品ID: ${escapeHtml(log.item_id)}` : '暂无商品链接');
         const detail = log.error_message || log.sync_message || '';
         return `
@@ -13541,16 +13056,16 @@ function displayCurrentPageItems() {
             <td>${formatDateTime(item.updated_at)}</td>
             <td>
                 <div class="btn-group" role="group">
-                <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItem(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
+                <button class="btn btn-sm btn-outline-primary" onclick="editItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
                     <i class="bi bi-pencil"></i>
                 </button>
-                <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItem(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
+                <button class="btn btn-sm btn-outline-danger" onclick="deleteItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
                     <i class="bi bi-trash"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiSpec}" onclick="toggleItemMultiSpec(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
+                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiSpec('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiSpec})" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
                     <i class="bi ${isMultiSpec ? 'bi-toggle-on' : 'bi-toggle-off'}"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiQuantityDelivery}" onclick="toggleItemMultiQuantityDelivery(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
+                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiQuantityDelivery('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiQuantityDelivery})" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
                     <i class="bi ${isMultiQuantityDelivery ? 'bi-box-arrow-down' : 'bi-box-arrow-up'}"></i>
                 </button>
                 <button class="btn btn-sm btn-outline-info" data-relist-account="${escapeHtml(item.cookie_id)}" data-relist-item="${escapeHtml(item.item_id)}" title="自动续售">
@@ -14267,6 +13782,14 @@ function formatDateTime(dateString) {
     return date ? date.toLocaleString('zh-CN') : '未知';
 }
 
+// HTML转义函数
+function escapeHtml(text) {
+    if (!text) return '';
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
 // ================================
 // 【商品回复管理菜单】相关功能
 // ================================
@@ -14487,10 +14010,10 @@ function displayItemReplays(items) {
         <td>${formatDateTime(item.updated_at)}</td>
         <td>
             <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItemReply(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
+            <button class="btn btn-sm btn-outline-primary" onclick="editItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
                 <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItemReply(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
+            <button class="btn btn-sm btn-outline-danger" onclick="deleteItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
                 <i class="bi bi-trash"></i>
             </button>
             </div>
@@ -19498,12 +19021,6 @@ async function manualDeliverOrder(orderId) {
                 showToast(`发货成功！\n${result.message}`, 'success');
                 // 刷新今日发货统计
                 refreshTodayDeliveryCount();
-            } else if (result.blocked) {
-                showToast(`已按规则拦截：${result.message}`, 'warning');
-            } else if (result.pending) {
-                showToast(`等待上游就绪：${result.message}`, 'info');
-            } else if (result.requires_manual_review) {
-                showToast(`结果不确定，请先核对上游状态：${result.message}`, 'warning');
             } else {
                 showToast(`发货失败: ${result.message}`, 'warning');
             }
@@ -20190,6 +19707,13 @@ function displayTableData(data, columns) {
     }).join('');
 }
 
+// HTML转义函数
+function escapeHtml(text) {
+    const div = document.createElement('div');
+    div.textContent = text;
+    return div.innerHTML;
+}
+
 // 更新表格信息
 function updateTableInfo(tableName, recordCount) {
     const description = tableDescriptions[tableName] || tableName;
@@ -20335,11 +19859,7 @@ function deleteRecord(record, index) {
 
     Object.keys(record).forEach(key => {
         const div = document.createElement('div');
-        const strong = document.createElement('strong');
-        strong.textContent = `${key}:`;
-        div.appendChild(strong);
-        const value = record[key];
-        div.appendChild(document.createTextNode(` ${value === null || value === undefined || value === '' ? '-' : String(value)}`));
+        div.innerHTML = `<strong>${key}:</strong> ${record[key] || '-'}`;
         deleteRecordInfo.appendChild(div);
     });
 
@@ -23725,9 +23245,8 @@ function renderChatSessions(sessions) {
         const priceMeta = session.item_price ? `<span class="chat-session-price">￥${escapeHtml(String(session.item_price))}</span>` : '';
         const unread = Number(session.unread_count || 0);
         const sourceTag = session.source === 'remote_im' ? '<span class="chat-session-source">IM</span>' : '';
-        const safeAvatarUrl = avatar.type === 'image' ? sanitizeExternalUrl(avatar.value) : '';
         div.innerHTML = `
-            <div class="chat-session-avatar">${safeAvatarUrl ? `<img src="${escapeHtml(safeAvatarUrl)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.type === 'image' ? (displayName || '?').slice(0, 1) : avatar.value)}</div>
+            <div class="chat-session-avatar">${avatar.type === 'image' ? `<img src="${escapeHtml(avatar.value)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.value)}</div>
             <div class="chat-session-info">
                 <div class="chat-session-title-row">
                     <div class="chat-session-name">${escapeHtml(displayName)}</div>
@@ -23963,34 +23482,25 @@ function renderChatMessages(messages) {
         })();
         const itemShare = extra?.item_share || null;
         if (message.content_type === 2 && message.image_url) {
-            const safeImageUrl = sanitizeExternalUrl(message.image_url);
-            if (safeImageUrl) {
-                contentHtml = `<img src="${escapeHtml(safeImageUrl)}" class="chat-msg-image" data-open-url="${escapeHtml(safeImageUrl)}">`;
-            } else {
-                contentHtml = `<div>${escapeHtml(message.content || '[图片]')}</div>`;
-            }
-            if (safeImageUrl && message.content && message.content !== '[图片]') {
+            contentHtml = `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image" onclick="window.open(this.src, '_blank')">`;
+            if (message.content && message.content !== '[图片]') {
                 contentHtml += `<div class="mt-1">${escapeHtml(message.content)}</div>`;
             }
         } else if (message.content_type === 3) {
-            const safePosterUrl = sanitizeExternalUrl(message.image_url);
-            const safeMediaUrl = sanitizeExternalUrl(message.media_url);
-            const safeOpenUrl = safeMediaUrl || safePosterUrl;
-            const poster = safePosterUrl ? `<img src="${escapeHtml(safePosterUrl)}" class="chat-msg-image mb-2"${safeOpenUrl ? ` data-open-url="${escapeHtml(safeOpenUrl)}"` : ''}>` : '';
-            const link = safeMediaUrl ? `<a href="${escapeHtml(safeMediaUrl)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
+            const poster = message.image_url ? `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(message.media_url || message.image_url)}', '_blank')">` : '';
+            const link = message.media_url ? `<a href="${escapeHtml(message.media_url)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
             contentHtml = `<div class="chat-rich-card">${poster}<div class="chat-rich-title">${escapeHtml(message.content || '[视频]')}</div>${link}</div>`;
         } else if (message.content_type === 4) {
-            const safeLinkTarget = sanitizeExternalUrl(message.link_url || extra?.payload?.targetUrl || '');
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div>${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a>` : ''}</div>`;
+            const linkTarget = message.link_url || extra?.payload?.targetUrl || '#';
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div><a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a></div>`;
         } else if (message.content_type === 5) {
-            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
-            const safeImage = sanitizeExternalUrl(itemShare?.image_url || message.image_url || '');
-            const safeImageOpenUrl = safeLinkTarget || safeImage;
-            contentHtml = `<div class="chat-rich-card chat-item-share-card">${safeImage ? `<img src="${escapeHtml(safeImage)}" class="chat-msg-image mb-2"${safeImageOpenUrl ? ` data-open-url="${escapeHtml(safeImageOpenUrl)}"` : ''}>` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
+            const linkTarget = message.link_url || '#';
+            const image = itemShare?.image_url || message.image_url;
+            contentHtml = `<div class="chat-rich-card chat-item-share-card">${image ? `<img src="${escapeHtml(image)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(linkTarget === '#' ? image : linkTarget)}', '_blank')">` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
         } else if (message.content_type === 6) {
             const buttonText = extra?.button_text;
-            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
+            const linkTarget = message.link_url || '#';
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
         } else {
             const normalizedContent = String(message.content || '').trim() || '[空消息]';
             contentHtml = escapeHtml(normalizedContent).replace(/\n/g, '<br>');
@@ -24608,47 +24118,34 @@ async function savePolishSchedule() {
         console.error('保存定时擦亮设置失败:', error);
     }
 }
+
+
+// ==================== 发布管理页面 ====================
 let pmPage = 1;
 let pmTotalPages = 1;
 let pmAccountChart = null;
 let pmStatusChart = null;
 let pmTrendChart = null;
-let _lastPmStatsData = null;
 
 function pmStatusText(status) {
     return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中', pending_retry: '等待重试' }[status] || (status || '-');
 }
 
 function pmStatusBadge(status) {
-    if (status === 'publishing') {
-        return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
-    }
-    const map = { success: 'success', failed: 'danger', pending: 'secondary', pending_retry: 'info' };
+    const map = { success: 'success', failed: 'danger', pending: 'secondary', publishing: 'warning', pending_retry: 'info' };
     const cls = map[status] || 'secondary';
-    return `<span class="badge bg-${cls}">${escapeHtml(pmStatusText(status))}</span>`;
+    return `<span class="badge bg-${cls}">${pmStatusText(status)}</span>`;
 }
 
 function pmFormatTime(utcStr) {
     if (!utcStr) return '-';
-    const s = String(utcStr).trim();
-    const normalized = s.includes('T') ? s : s.replace(' ', 'T');
-    const isoCandidate = /Z$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
-    const d = new Date(isoCandidate);
+    const s = String(utcStr);
+    const d = new Date(s.replace(' ', 'T') + 'Z');
     if (isNaN(d.getTime())) return s.slice(0, 16);
-    // 后端存 UTC，统一转北京时间（UTC+8）展示
+    // 后端存 UTC，转北京时间（UTC+8）
     const local = new Date(d.getTime() + 8 * 3600 * 1000);
     const pad = (n) => String(n).padStart(2, '0');
     return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}`;
-}
-
-function pmFormatItemIdCell(log) {
-    const itemId = String(log?.item_id || '').trim();
-    if (!itemId) return '<span class="text-muted">-</span>';
-    const safeUrl = sanitizeExternalUrl(log?.item_url || '');
-    if (safeUrl) {
-        return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="font-monospace text-decoration-none">${escapeHtml(itemId)}</a>`;
-    }
-    return `<span class="font-monospace">${escapeHtml(itemId)}</span>`;
 }
 
 function updatePmPageButtons() {
@@ -24659,87 +24156,60 @@ function updatePmPageButtons() {
 }
 
 async function loadPublishManage(page) {
-    if (!page || page < 1) page = 1;
+    if (page < 1) page = 1;
     pmPage = page;
+    // 填充账号下拉（首次）
     await ensurePmAccountOptions();
-    const accountEl = document.getElementById('pmAccountFilter');
-    const statusEl = document.getElementById('pmStatusFilter');
-    const accountId = accountEl ? (accountEl.value || '') : '';
-    const status = statusEl ? (statusEl.value || '') : '';
-    const params = new URLSearchParams({ page: String(page), page_size: '20' });
+    const accountId = document.getElementById('pmAccountFilter').value || '';
+    const status = document.getElementById('pmStatusFilter').value || '';
+    const params = new URLSearchParams({ page: page, page_size: 20 });
     if (accountId) params.set('account_id', accountId);
     if (status) params.set('status', status);
     try {
         const data = await requestItemPublishJson('/publish-logs?' + params.toString());
-        const logs = Array.isArray(data.list) ? data.list : [];
-        const totalPages = Number(data.total_pages) || 0;
+        const logs = data.list || [];
+        const totalPages = data.total_pages || 0;
         pmTotalPages = totalPages || 1;
+        // 页码超出范围（如筛选后总页数变少），钳制到最后一页
         if (page > pmTotalPages) {
             return loadPublishManage(pmTotalPages);
         }
-        const pageInfo = document.getElementById('pmPageInfo');
-        if (pageInfo) {
-            pageInfo.textContent = `第 ${page} / ${pmTotalPages} 页 · 共 ${data.total || 0} 条`;
-        }
+        document.getElementById('pmPageInfo').textContent = `第 ${page} / ${pmTotalPages} 页 · 共 ${data.total || 0} 条`;
         const tbody = document.getElementById('pmLogTable');
-        if (tbody) {
-            if (!logs.length) {
-                tbody.innerHTML = '<tr><td colspan="6" class="text-muted text-center py-4">暂无发布记录</td></tr>';
-            } else {
-                tbody.innerHTML = logs.map(l => `
-                    <tr>
-                        <td class="text-nowrap">${escapeHtml(l.account_id || '-')}</td>
-                        <td title="${escapeHtml(l.title || '')}">${escapeHtml((l.title || '未命名').slice(0, 32))}</td>
-                        <td class="text-nowrap">${pmStatusBadge(l.status)}</td>
-                        <td class="text-nowrap">${escapeHtml(pmFormatTime(l.updated_at || l.created_at))}</td>
-                        <td class="text-nowrap">${pmFormatItemIdCell(l)}</td>
-                        <td class="small text-danger text-start" title="${escapeHtml(l.error_message || '')}">${escapeHtml((l.error_message || '').slice(0, 48))}</td>
-                    </tr>`).join('');
-            }
+        if (!logs.length) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-muted text-center">暂无发布记录</td></tr>';
+        } else {
+            tbody.innerHTML = logs.map(l => `
+                <tr>
+                    <td>${escapeHtml(l.account_id || '-')}</td>
+                    <td title="${escapeHtml(l.title || '')}">${escapeHtml((l.title || '未命名').slice(0, 30))}</td>
+                    <td>${pmStatusBadge(l.status)}</td>
+                    <td class="text-nowrap">${escapeHtml(pmFormatTime(l.updated_at || l.created_at))}</td>
+                    <td>${escapeHtml(l.item_id || '-')}</td>
+                    <td class="small text-danger" title="${escapeHtml(l.error_message || '')}">${escapeHtml((l.error_message || '').slice(0, 40))}</td>
+                </tr>`).join('');
         }
         await loadPublishManageStats(accountId);
         updatePmPageButtons();
     } catch (e) {
         console.error('加载发布记录失败:', e);
-        const tbody = document.getElementById('pmLogTable');
-        if (tbody) {
-            tbody.innerHTML = '<tr><td colspan="6" class="text-danger text-center py-4">加载失败</td></tr>';
-        }
-    }
-}
-
-let _knownPmAccountIds = new Set();
-
-function _syncPmAccountSelectOptions(extraIds) {
-    const sel = document.getElementById('pmAccountFilter');
-    if (!sel) return;
-    if (Array.isArray(extraIds)) {
-        extraIds.forEach(raw => {
-            const cid = String(raw || '').trim();
-            if (cid) _knownPmAccountIds.add(cid);
-        });
-    }
-    const prevValue = sel.value || '';
-    const sortedIds = Array.from(_knownPmAccountIds).sort();
-    sel.innerHTML = '<option value="">所有账号</option>';
-    sortedIds.forEach(cid => {
-        const opt = document.createElement('option');
-        opt.value = cid;
-        opt.textContent = cid;
-        sel.appendChild(opt);
-    });
-    if (prevValue && sortedIds.includes(prevValue)) {
-        sel.value = prevValue;
+        document.getElementById('pmLogTable').innerHTML = '<tr><td colspan="6" class="text-danger text-center">加载失败</td></tr>';
     }
 }
 
 async function ensurePmAccountOptions() {
     const sel = document.getElementById('pmAccountFilter');
-    if (!sel) return;
+    if (!sel || sel.dataset.loaded) return;
+    sel.dataset.loaded = '1';
     try {
         const cookies = await requestItemPublishJson('/cookies/details');
         if (Array.isArray(cookies)) {
-            _syncPmAccountSelectOptions(cookies.map(c => c?.id));
+            cookies.forEach(c => {
+                const opt = document.createElement('option');
+                opt.value = c.id || '';
+                opt.textContent = c.id || '';
+                sel.appendChild(opt);
+            });
         }
     } catch (e) {
         console.error('加载账号列表失败:', e);
@@ -24748,85 +24218,42 @@ async function ensurePmAccountOptions() {
 
 async function loadPublishManageStats(accountId) {
     try {
-        const params = new URLSearchParams({ days: '7' });
+        const params = new URLSearchParams({ days: 7 });
         if (accountId) params.set('account_id', accountId);
         const data = await requestItemPublishJson('/publish-logs/stats?' + params.toString());
-        if (Array.isArray(data.account_ids)) {
-            _syncPmAccountSelectOptions(data.account_ids);
-        } else if (Array.isArray(data.by_account)) {
-            _syncPmAccountSelectOptions(data.by_account.map(x => x?.account_id));
-        }
-        _lastPmStatsData = data;
         renderPmCharts(data);
     } catch (e) {
-        console.error('加载发布统计失败:', e);
-    }
-}
-
-function refreshPublishManageChartsTheme() {
-    const section = document.getElementById('publish-manage-section');
-    if (section && section.classList.contains('active') && _lastPmStatsData) {
-        renderPmCharts(_lastPmStatsData);
+        console.error('加载统计失败:', e);
     }
 }
 
 function renderPmCharts(data) {
-    if (!data) return;
     const hasData = (data.by_account && data.by_account.length) || (data.by_status && data.by_status.length) || (data.by_date && data.by_date.length);
     const chartsArea = document.getElementById('pmChartsArea');
     const emptyHint = document.getElementById('pmChartsEmpty');
     if (!hasData) {
         if (chartsArea) chartsArea.style.display = 'none';
-        if (emptyHint) {
-            emptyHint.innerHTML = '<i class="bi bi-inbox me-1"></i>暂无统计数据';
-            emptyHint.style.display = 'block';
-        }
-        return;
-    }
-    if (typeof Chart === 'undefined') {
-        if (chartsArea) chartsArea.style.display = 'none';
-        if (emptyHint) {
-            emptyHint.innerHTML = '<i class="bi bi-bar-chart me-1"></i>图表组件未就绪，下方发布记录列表仍可正常查看与筛选';
-            emptyHint.style.display = 'block';
-        }
+        if (emptyHint) emptyHint.style.display = 'block';
         return;
     }
     if (chartsArea) chartsArea.style.display = '';
     if (emptyHint) emptyHint.style.display = 'none';
-
-    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
-    const axisTextColor = isDark ? '#cbd5e1' : '#475569';
-    const gridColor = isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(148, 163, 184, 0.22)';
-
-    const labels = (data.by_account || []).map(x => x.account_id || '-');
-    const counts = (data.by_account || []).map(x => Number(x.count) || 0);
+    const labels = (data.by_account || []).map(x => x.account_id);
+    const counts = (data.by_account || []).map(x => x.count);
     const statusLabels = (data.by_status || []).map(x => pmStatusText(x.status));
-    const statusColorMap = {
-        success: '#198754',
-        failed: '#dc3545',
-        pending: '#6c757d',
-        publishing: '#f59e0b',
-        pending_retry: '#0dcaf0'
-    };
-    const statusColors = (data.by_status || []).map(x => statusColorMap[x.status] || '#64748b');
-    const statusCounts = (data.by_status || []).map(x => Number(x.count) || 0);
+    const statusCounts = (data.by_status || []).map(x => x.count);
     const dateLabels = (data.by_date || []).map(x => x.date);
-    const dateCounts = (data.by_date || []).map(x => Number(x.count) || 0);
-
-    const cartesianScales = {
-        x: { ticks: { color: axisTextColor }, grid: { color: gridColor } },
-        y: { beginAtZero: true, ticks: { color: axisTextColor, precision: 0 }, grid: { color: gridColor } }
-    };
+    const dateCounts = (data.by_date || []).map(x => x.count);
 
     const accountStatus = data.by_account_status || {};
     const accountIds = Object.keys(accountStatus);
     const accountLabels = accountIds.length ? accountIds : labels;
-    const statusOrder = ['pending', 'publishing', 'success', 'failed', 'pending_retry'];
+    const statusOrder = ['pending', 'publishing', 'success', 'failed'];
+    const statusColors = { pending: '#6c757d', publishing: '#ffc107', success: '#198754', failed: '#dc3545', pending_retry: '#0dcaf0' };
     const accountStatusDatasets = statusOrder.map(s => ({
         label: pmStatusText(s),
-        data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
-        backgroundColor: statusColorMap[s] || '#64748b',
-        borderRadius: 4,
+        data: accountLabels.map(id => (accountStatus[id] || {})[s] || 0),
+        backgroundColor: statusColors[s],
     }));
 
     if (pmAccountChart) pmAccountChart.destroy();
@@ -24835,12 +24262,7 @@ function renderPmCharts(data) {
         pmAccountChart = new Chart(acEl, {
             type: 'bar',
             data: { labels: accountLabels, datasets: accountStatusDatasets },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                scales: cartesianScales,
-                plugins: { legend: { labels: { color: axisTextColor } } }
-            }
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true } }, scales: { x: { stacked: false }, y: { beginAtZero: true } } },
         });
     }
     if (pmStatusChart) pmStatusChart.destroy();
@@ -24848,12 +24270,8 @@ function renderPmCharts(data) {
     if (stEl) {
         pmStatusChart = new Chart(stEl, {
             type: 'doughnut',
-            data: { labels: statusLabels, datasets: [{ data: statusCounts, backgroundColor: statusColors, borderWidth: isDark ? 0 : 1 }] },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                plugins: { legend: { labels: { color: axisTextColor } } }
-            }
+            data: { labels: statusLabels, datasets: [{ data: statusCounts, backgroundColor: (data.by_status || []).map(x => statusColors[x.status] || '#6c757d') }] },
+            options: { responsive: true, maintainAspectRatio: false },
         });
     }
     const accountDate = data.by_account_date || {};
@@ -24862,15 +24280,14 @@ function renderPmCharts(data) {
     Object.values(accountDate).forEach(days => Object.keys(days).forEach(day => dateSet.add(day)));
     (data.by_date || []).forEach(x => dateSet.add(x.date));
     const allDates = Array.from(dateSet).sort();
-    const linePalette = ['#4f46e5', '#0d9488', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#65a30d', '#db2777', '#2563eb', '#ca8a04'];
+    const linePalette = ['#007bff', '#6f42c1', '#20c997', '#fd7e14', '#e83e8c', '#17a2b8', '#28a745', '#ffc107', '#dc3545', '#6610f2'];
     const accountDateDatasets = trendAccountIds.map((id, i) => ({
         label: id,
-        data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
+        data: allDates.map(d => (accountDate[id] || {})[d] || 0),
         borderColor: linePalette[i % linePalette.length],
         backgroundColor: linePalette[i % linePalette.length],
         fill: false,
-        tension: 0.25,
-        pointRadius: 2,
+        tension: 0.2,
     }));
 
     if (pmTrendChart) pmTrendChart.destroy();
@@ -24879,13 +24296,46 @@ function renderPmCharts(data) {
         pmTrendChart = new Chart(trEl, {
             type: 'line',
             data: { labels: allDates, datasets: accountDateDatasets },
-            options: {
-                responsive: true,
-                maintainAspectRatio: false,
-                scales: cartesianScales,
-                plugins: { legend: { labels: { color: axisTextColor } } }
-            }
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: true } }, scales: { y: { beginAtZero: true } } },
         });
     }
+}
+
+
+// ==================== API Token 管理 ====================
+async function loadApiToken() {
+    const el = document.getElementById('apiTokenDisplay');
+    if (!el) return;
+    try {
+        const data = await requestItemPublishJson('/api-token');
+        el.value = data.token || '';
+    } catch (e) {
+        console.error('加载 API Token 失败:', e);
+    }
+}
+
+async function generateApiToken() {
+    if (!confirm('生成新 Token 后，旧 Token 立即失效。确定继续？')) return;
+    try {
+        const data = await requestItemPublishJson('/api-token/generate', { method: 'POST' });
+        const el = document.getElementById('apiTokenDisplay');
+        if (el) el.value = data.token || '';
+        showToast('API Token 已生成', 'success');
+    } catch (e) {
+        console.error('生成 API Token 失败:', e);
+        showToast('生成失败', 'danger');
+    }
+}
+
+function copyApiToken() {
+    const el = document.getElementById('apiTokenDisplay');
+    if (!el || !el.value) { showToast('暂无 Token 可复制', 'warning'); return; }
+    navigator.clipboard.writeText(el.value).then(() => {
+        showToast('已复制到剪贴板', 'success');
+    }).catch(() => {
+        el.select();
+        document.execCommand('copy');
+        showToast('已复制到剪贴板', 'success');
+    });
 }
 

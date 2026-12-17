@@ -11645,6 +11645,14 @@ Cookie数量: {cookie_count}
                     tuple(params),
                 )
                 by_status = [{'status': r[0], 'count': r[1]} for r in cursor.fetchall()]
+                self._execute_sql(
+                    cursor,
+                    f"SELECT account_id, status, COUNT(*) FROM publish_logs {where} GROUP BY account_id, status",
+                    tuple(params),
+                )
+                by_account_status = {}
+                for account_id, status, cnt in cursor.fetchall():
+                    by_account_status.setdefault(account_id, {})[status] = cnt
                 safe_days = max(1, min(365, int(days or 7)))
                 date_conditions = [*conditions, "created_at >= datetime('now', ?)"]
                 date_where = f"WHERE {' AND '.join(date_conditions)}"
@@ -11654,22 +11662,42 @@ Cookie数量: {cookie_count}
                     tuple(params + [f'-{safe_days} days']),
                 )
                 by_date = [{'date': r[0], 'count': r[1]} for r in cursor.fetchall()]
-                return {'by_account': by_account, 'by_status': by_status, 'by_date': by_date}
+                self._execute_sql(
+                    cursor,
+                    f"SELECT account_id, substr(created_at, 1, 10) AS d, COUNT(*) FROM publish_logs {date_where} GROUP BY account_id, d ORDER BY d",
+                    tuple(params + [f'-{safe_days} days']),
+                )
+                by_account_date = {}
+                for account_id, d, cnt in cursor.fetchall():
+                    by_account_date.setdefault(account_id, {})[d] = cnt
+                return {
+                    'by_account': by_account,
+                    'by_status': by_status,
+                    'by_date': by_date,
+                    'by_account_status': by_account_status,
+                    'by_account_date': by_account_date,
+                }
             except Exception as e:
                 logger.error(f"查询发布日志统计失败: {e}")
-                return {'by_account': [], 'by_status': [], 'by_date': []}
+                return {
+                    'by_account': [],
+                    'by_status': [],
+                    'by_date': [],
+                    'by_account_status': {},
+                    'by_account_date': {},
+                }
 
     def get_publish_batch_status(self, batch_id: str, user_id: int) -> Dict[str, Any]:
         """查询批量发布状态。"""
         logs_data = self.list_publish_logs(user_id=user_id, batch_id=batch_id, page=1, page_size=100)
         logs = logs_data.get('list') or []
-        counts = {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0}
+        counts = {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'pending_retry': 0}
         account_map: Dict[str, Dict[str, int]] = {}
         for log in logs:
             status = log.get('status') or 'pending'
             counts[status] = counts.get(status, 0) + 1
             account_id = log.get('account_id') or ''
-            account_counts = account_map.setdefault(account_id, {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'total': 0})
+            account_counts = account_map.setdefault(account_id, {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'pending_retry': 0, 'total': 0})
             account_counts[status] = account_counts.get(status, 0) + 1
             account_counts['total'] += 1
         total = len(logs)
@@ -11680,7 +11708,8 @@ Cookie数量: {cookie_count}
             'failed': counts.get('failed', 0),
             'publishing': counts.get('publishing', 0),
             'pending': counts.get('pending', 0),
-            'finished': total > 0 and (counts.get('publishing', 0) + counts.get('pending', 0)) == 0,
+            'pending_retry': counts.get('pending_retry', 0),
+            'finished': total > 0 and (counts.get('publishing', 0) + counts.get('pending', 0) + counts.get('pending_retry', 0)) == 0,
             'account_statuses': [
                 {
                     'account_id': account_id,
@@ -11705,6 +11734,33 @@ Cookie数量: {cookie_count}
                 return deleted
             except Exception as e:
                 logger.error(f"清理商品发布日志失败: {e}")
+                self.conn.rollback()
+                return 0
+
+    def cleanup_orphaned_publish_logs(self) -> int:
+        """启动时清理遗留的待发布/发布中/待重试记录。
+
+        发布队列是内存态，进程重启后队列丢失，但数据库里这些状态还残留着，
+        会变成永远不会被处理的僵尸记录。启动时统一标记为失败，便于用户识别并手动重发。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    UPDATE publish_logs
+                    SET status = 'failed',
+                        error_message = CASE
+                            WHEN status = 'publishing' THEN '服务重启，发布中断，可能已发布，请核对商品是否在售'
+                            ELSE '服务重启，发布中断，未执行'
+                        END
+                    WHERE status IN ('pending', 'publishing', 'pending_retry')
+                    """
+                )
+                self.conn.commit()
+                return cursor.rowcount
+            except Exception as e:
+                logger.error(f"清理遗留发布记录失败: {e}")
                 self.conn.rollback()
                 return 0
 

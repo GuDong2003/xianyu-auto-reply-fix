@@ -6702,6 +6702,7 @@ async function checkAuth() {
     }
 
     // 检查是否为管理员，显示管理员菜单和功能
+    window._isAdminUser = result.is_admin === true;
     if (result.is_admin === true) {
         const adminMenuSection = document.getElementById('adminMenuSection');
         if (adminMenuSection) {
@@ -11809,6 +11810,7 @@ async function doRestartSystem() {
 async function loadItemPublish() {
     ensureItemPublishPageInitialized();
     handlePublishDeliveryChoiceChange();
+    loadPublishTunableSettings();
     await Promise.all([
         loadItemPublishAccounts(),
         loadItemPublishMaterials(),
@@ -13076,7 +13078,8 @@ function getItemPublishStatusBadge(status) {
         success: { text: '成功', cls: 'text-bg-success' },
         failed: { text: '失败', cls: 'text-bg-danger' },
         publishing: { text: '发布中', cls: 'text-bg-primary' },
-        pending: { text: '等待中', cls: 'text-bg-secondary' }
+        pending: { text: '等待中', cls: 'text-bg-secondary' },
+        pending_retry: { text: '等待重试', cls: 'text-bg-info' }
     };
     const item = statusMap[status] || { text: status || '未知', cls: 'text-bg-light text-dark border' };
     return `<span class="badge ${item.cls}">${escapeHtml(item.text)}</span>`;
@@ -17362,6 +17365,89 @@ async function loadSystemSettings() {
         if (dashboardHotUpdateGroup) {
             dashboardHotUpdateGroup.style.display = 'none';
         }
+    }
+}
+
+// 加载商品发布参数设置（仅管理员可见并加载，避免普通用户触发 403）
+async function loadPublishTunableSettings() {
+    const card = document.getElementById('publishTunableSettingsCard');
+    try {
+        let isAdmin = window._isAdminUser === true;
+        if (typeof window._isAdminUser !== 'boolean') {
+            const verifyRes = await fetch(`${apiBase}/verify`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (verifyRes.ok) {
+                const verifyData = await verifyRes.json();
+                isAdmin = verifyData.is_admin === true;
+                window._isAdminUser = isAdmin;
+            }
+        }
+        if (!isAdmin) {
+            if (card) card.style.display = 'none';
+            return;
+        }
+        if (card) card.style.display = 'block';
+
+        const response = await fetch(`${apiBase}/system-settings`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('加载商品发布参数失败');
+        const settings = await response.json();
+        const intervalInput = document.getElementById('accountPublishInterval');
+        const idleInput = document.getElementById('accountPublishIdleTimeout');
+        const retryInput = document.getElementById('accountPublishMaxReloginRetry');
+        const backoffInput = document.getElementById('accountPublishReloginBackoff');
+        if (intervalInput) intervalInput.value = settings.account_publish_interval || '8';
+        if (idleInput) idleInput.value = settings.account_publish_idle_timeout || '120';
+        if (retryInput) retryInput.value = settings.account_publish_max_relogin_retry || '2';
+        if (backoffInput) backoffInput.value = settings.account_publish_relogin_backoff || '5';
+    } catch (e) {
+        console.error('加载商品发布参数失败:', e);
+    }
+}
+
+async function savePublishTunableSettings() {
+    if (window._isAdminUser !== true) {
+        showToast('仅管理员可修改发布队列参数', 'warning');
+        return;
+    }
+    const statusBox = document.getElementById('publishTunableSettingsStatus');
+    const payloads = [
+        { key: 'account_publish_interval', input: 'accountPublishInterval', desc: '同账号发布间隔（秒）' },
+        { key: 'account_publish_idle_timeout', input: 'accountPublishIdleTimeout', desc: '队列空闲回收（秒）' },
+        { key: 'account_publish_max_relogin_retry', input: 'accountPublishMaxReloginRetry', desc: '登录态失效重试次数' },
+        { key: 'account_publish_relogin_backoff', input: 'accountPublishReloginBackoff', desc: '重试退避（秒）' },
+    ];
+    try {
+        for (const p of payloads) {
+            const el = document.getElementById(p.input);
+            if (!el) continue;
+            const value = String(el.value).trim();
+            if (value === '') {
+                showToast(`${p.desc} 不能为空`, 'warning');
+                return;
+            }
+            const response = await fetch(`${apiBase}/system-settings/${p.key}`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${authToken}`
+                },
+                body: JSON.stringify({ value: value, description: p.desc }),
+            });
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.detail || `${p.desc} 保存失败`);
+            }
+        }
+        if (statusBox) {
+            statusBox.classList.remove('d-none');
+            statusBox.textContent = '商品发布参数已保存，下次发布立即生效';
+        }
+        showToast('商品发布参数已保存', 'success');
+    } catch (e) {
+        showToast(e.message || '保存失败', 'danger');
     }
 }
 
@@ -24529,12 +24615,15 @@ let pmTrendChart = null;
 let _lastPmStatsData = null;
 
 function pmStatusText(status) {
-    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中' }[status] || (status || '-');
+    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中', pending_retry: '等待重试' }[status] || (status || '-');
 }
 
 function pmStatusBadge(status) {
     if (status === 'publishing') {
         return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
+    }
+    if (status === 'pending_retry') {
+        return `<span class="badge bg-info text-dark">${escapeHtml(pmStatusText(status))}</span>`;
     }
     const map = { success: 'success', failed: 'danger', pending: 'secondary' };
     const cls = map[status] || 'secondary';
@@ -24718,7 +24807,8 @@ function renderPmCharts(data) {
         success: '#198754',
         failed: '#dc3545',
         pending: '#6c757d',
-        publishing: '#f59e0b'
+        publishing: '#f59e0b',
+        pending_retry: '#0dcaf0'
     };
     const statusColors = (data.by_status || []).map(x => statusColorMap[x.status] || '#64748b');
     const statusCounts = (data.by_status || []).map(x => Number(x.count) || 0);
@@ -24730,13 +24820,34 @@ function renderPmCharts(data) {
         y: { beginAtZero: true, ticks: { color: axisTextColor, precision: 0 }, grid: { color: gridColor } }
     };
 
+    const accountStatus = data.by_account_status || {};
+    const accountIds = Object.keys(accountStatus);
+    const accountLabels = accountIds.length ? accountIds : labels;
+    const hasPendingRetry = accountLabels.some(id => Number((accountStatus[id] || {}).pending_retry) > 0);
+    const statusOrder = hasPendingRetry
+        ? ['success', 'failed', 'publishing', 'pending', 'pending_retry']
+        : ['success', 'failed', 'publishing', 'pending'];
+    const accountStatusDatasets = accountIds.length
+        ? statusOrder.map(s => ({
+            label: pmStatusText(s),
+            data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
+            backgroundColor: statusColorMap[s] || '#64748b',
+            borderRadius: 4,
+        }))
+        : [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }];
+
     if (pmAccountChart) pmAccountChart.destroy();
     const acEl = document.getElementById('pmAccountChart');
     if (acEl) {
         pmAccountChart = new Chart(acEl, {
             type: 'bar',
-            data: { labels: labels, datasets: [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }] },
-            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+            data: { labels: accountLabels, datasets: accountStatusDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
         });
     }
     if (pmStatusChart) pmStatusChart.destroy();
@@ -24752,13 +24863,44 @@ function renderPmCharts(data) {
             }
         });
     }
+    const accountDate = data.by_account_date || {};
+    const trendAccountIds = Array.from(new Set([...accountIds, ...Object.keys(accountDate)]));
+    const dateSet = new Set();
+    Object.values(accountDate).forEach(days => Object.keys(days).forEach(day => dateSet.add(day)));
+    (data.by_date || []).forEach(x => dateSet.add(x.date));
+    const allDates = Array.from(dateSet).sort();
+    const linePalette = ['#4f46e5', '#0d9488', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#65a30d', '#db2777', '#2563eb', '#ca8a04'];
+    const accountDateDatasets = trendAccountIds.length
+        ? trendAccountIds.map((id, i) => ({
+            label: id,
+            data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
+            borderColor: linePalette[i % linePalette.length],
+            backgroundColor: linePalette[i % linePalette.length],
+            fill: false,
+            tension: 0.25,
+            pointRadius: 2,
+        }))
+        : [{
+            label: '发布量',
+            data: dateCounts,
+            borderColor: '#4f46e5',
+            backgroundColor: 'rgba(79, 70, 229, 0.14)',
+            fill: true,
+            tension: 0.25,
+        }];
+
     if (pmTrendChart) pmTrendChart.destroy();
     const trEl = document.getElementById('pmTrendChart');
     if (trEl) {
         pmTrendChart = new Chart(trEl, {
             type: 'line',
-            data: { labels: dateLabels, datasets: [{ label: '发布量', data: dateCounts, borderColor: '#4f46e5', backgroundColor: 'rgba(79, 70, 229, 0.14)', fill: true, tension: 0.25 }] },
-            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+            data: { labels: allDates, datasets: accountDateDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
         });
     }
 }

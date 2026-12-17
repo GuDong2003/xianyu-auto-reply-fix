@@ -94,7 +94,10 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         """get_publish_logs_stats 在无筛选条件与带账号条件下均正常聚合，不产生 SQL WHERE 拼接错误，且严格按用户隔离。"""
         # 空库 & 无 user_id 参数直调（验证原先无 WHERE 时拼出 FROM publish_logs AND ... 的 SQL Bug 已修复）
         empty_stats = self.db.get_publish_logs_stats(user_id=None, account_id=None, days=7)
-        self.assertEqual(empty_stats, {'by_account': [], 'by_status': [], 'by_date': []})
+        self.assertEqual(
+            empty_stats,
+            {'by_account': [], 'by_status': [], 'by_date': [], 'by_account_status': {}, 'by_account_date': {}},
+        )
 
         l1 = self.db.add_publish_log(self.luna['id'], 'luna_acc_1', '测试商品A', price='19.9', status='pending')
         self.db.update_publish_log(l1, status='success', item_id='88001')

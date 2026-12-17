@@ -13,6 +13,7 @@ from loguru import logger
 
 from utils.xianyu_utils import generate_sign, trans_cookies
 from utils.product_sku import build_sku_payload_fields, normalize_sku_config
+from utils.network_utils import detect_aiohttp_family
 
 
 # 发布时的单品库存。
@@ -79,6 +80,14 @@ def format_publish_error(exc: BaseException, step: Optional[str] = None) -> str:
     if clean_step and clean_step not in raw_message:
         return f"[{clean_step}] {raw_message}"
     return raw_message
+
+
+class PublishLoginExpired(RuntimeError):
+    """账号登录态失效：发布接口被重定向到闲鱼登录页。"""
+
+
+class PublishRiskControl(RuntimeError):
+    """触发闲鱼风控/滑块验证。"""
 
 
 class ItemPublisher:
@@ -158,6 +167,9 @@ class ItemPublisher:
         session_kwargs: Dict[str, Any] = {}
         if connector is not None:
             session_kwargs["connector"] = connector
+        else:
+            # 动态探测 IPv6 出网能力，无 IPv6 则强制 IPv4，避免 IPv6 连接超时
+            session_kwargs["connector"] = aiohttp.TCPConnector(family=await detect_aiohttp_family())
 
         self.session = aiohttp.ClientSession(
             timeout=aiohttp.ClientTimeout(
@@ -228,6 +240,37 @@ class ItemPublisher:
         return any(str(item).startswith("SUCCESS::") for item in ret_values)
 
     @staticmethod
+    def is_token_expired_response(payload: Dict[str, Any]) -> bool:
+        """判断 JSON 响应是否为 token/会话过期（FAIL_SYS_TOKEN_EXOIRED::令牌过期 等）。
+
+        这类错误和 HTML 登录页重定向是同一类问题（会话失效），只是以 JSON
+        形式返回，所以同样归类为登录态失效，触发重新登录后重试。
+        """
+        if not isinstance(payload, dict):
+            return False
+        ret_values = payload.get("ret")
+        if not isinstance(ret_values, list):
+            ret_values = [ret_values]
+        for item in ret_values:
+            text = str(item or "")
+            upper = text.upper()
+            if (
+                "令牌过期" in text
+                or "TOKEN_EXOIRED" in upper
+                or "TOKEN_EXPIRED" in upper
+                or "SESSION_EXPIRED" in upper
+                or "FAIL_SYS_TOKEN_EX" in upper
+            ):
+                return True
+        for field in ("message", "errorMsg", "msg"):
+            value = payload.get(field)
+            if value:
+                upper = str(value).upper()
+                if "令牌过期" in str(value) or "TOKEN_EXPIRED" in upper or "SESSION_EXPIRED" in upper:
+                    return True
+        return False
+
+    @staticmethod
     def extract_error_message(payload: Dict[str, Any]) -> str:
         if not isinstance(payload, dict):
             return "响应格式异常"
@@ -246,6 +289,90 @@ class ItemPublisher:
                 return str(value)
 
         return "请求失败"
+
+    @staticmethod
+    def _classify_html_response(response_text: str, final_url: str = "") -> Tuple[str, str]:
+        """把接口返回的 HTML 页面分类并翻译成中文。
+
+        返回 (类别, 中文提示)。类别：login_expired / risk_control / html。
+        闲鱼接口在账号登录态失效或被风控拦截时不会返回 JSON，而是把请求
+        重定向到登录页/验证页，返回整页 HTML。这里识别这种页面，让调用方
+        能按类别对症处理（重登录 / 过滑块 / 报错），而不是抛一整段 HTML。
+        """
+        text = response_text or ""
+        head = text[:4000]
+        lowered_head = head.lower()
+        final_url_lower = (final_url or "").lower()
+        combined = f"{final_url_lower} {lowered_head}"
+
+        # 优先区分明确的风控/滑块页与明确的登录页，避免淘宝滑块验证页导航栏含“登录”字样导致误判为登录失效
+        is_explicit_risk = (
+            "punish" in combined
+            or "captcha" in combined
+            or "baxia" in combined
+            or "滑块" in head
+            or "滑动验证" in head
+            or "安全验证" in head
+            or "验证拦截" in head
+        )
+        is_explicit_login = (
+            "mini-login" in combined
+            or "havana-login" in combined
+            or "fish-pc/login" in combined
+            or "/login" in final_url_lower
+            or "login.taobao.com" in final_url_lower
+            or "login.m.taobao.com" in final_url_lower
+        )
+        is_generic_login = "login" in final_url_lower or "登录" in head
+        is_generic_risk = "验证" in head or "滑动" in head or "拦截" in head or "risk" in final_url_lower
+
+        if is_explicit_risk and not is_explicit_login:
+            return (
+                "risk_control",
+                "触发了闲鱼风控/滑块验证，接口返回了验证页面。"
+                "请先完成滑块验证，或更换账号/代理后重试。",
+            )
+        if is_explicit_login or is_generic_login:
+            return (
+                "login_expired",
+                "账号登录态已失效，接口被重定向到闲鱼登录页（返回 HTML 而非 JSON）。"
+                "请重新登录该账号获取有效 Cookie 后再试。",
+            )
+        if is_generic_risk:
+            return (
+                "risk_control",
+                "触发了闲鱼风控/滑块验证，接口返回了验证页面。"
+                "请先完成滑块验证，或更换账号/代理后重试。",
+            )
+
+        is_html_doc = any(tag in lowered_head for tag in ("<!doctype", "<html", "<head", "<body", "<title"))
+        title = ""
+        start = lowered_head.find("<title>")
+        if start != -1:
+            start += len("<title>")
+            end = lowered_head.find("</title>", start)
+            if end != -1:
+                title = head[start:end].strip()
+
+        if title:
+            return (
+                "html",
+                "接口返回了 HTML 页面而非 JSON（可能是登录态失效或被风控拦截），"
+                f"页面标题：{title}",
+            )
+        if is_html_doc:
+            return ("html", "接口返回了 HTML 页面而非 JSON（可能是登录态失效或被风控拦截）。")
+        snippet = head.strip()[:160]
+        return ("html", f"接口返回非 JSON 响应：{snippet}" if snippet else "接口返回空响应")
+
+    @staticmethod
+    def _build_html_publish_error(category: str, message: str) -> RuntimeError:
+        """按 HTML 分类构造对应的类型化异常，供发布侧按类型处理。"""
+        if category == "login_expired":
+            return PublishLoginExpired(message)
+        if category == "risk_control":
+            return PublishRiskControl(message)
+        return RuntimeError(message)
 
     @classmethod
     def is_category_path_error(cls, payload: Dict[str, Any]) -> bool:
@@ -772,12 +899,14 @@ class ItemPublisher:
             **self._build_request_kwargs(),
         ) as response:
             self._update_cookies_from_response(response)
+            final_url = str(response.url)
             response_text = await response.text()
 
         try:
             payload = json.loads(response_text)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"图片上传返回异常响应: {response_text[:200]}") from exc
+            category, message = self._classify_html_response(response_text, final_url)
+            raise self._build_html_publish_error(category, f"图片上传失败：{message}") from exc
 
         image_object = payload.get("object") or payload.get("data") or payload.get("result") or {}
         image_url = image_object.get("url") or payload.get("url")
@@ -1130,12 +1259,21 @@ class ItemPublisher:
             **self._build_request_kwargs(),
         ) as response:
             self._update_cookies_from_response(response)
+            final_url = str(response.url)
             response_text = await response.text()
 
         try:
-            return json.loads(response_text)
+            payload = json.loads(response_text)
         except json.JSONDecodeError as exc:
-            raise RuntimeError(f"{api_name} 返回非 JSON 响应: {response_text[:200]}") from exc
+            category, message = self._classify_html_response(response_text, final_url)
+            raise self._build_html_publish_error(category, f"{api_name} 调用失败：{message}") from exc
+
+        if self.is_token_expired_response(payload):
+            raise PublishLoginExpired(
+                f"{api_name} 调用失败：账号 token/会话已过期（{self.extract_error_message(payload)}），需要重新登录"
+            )
+
+        return payload
 
     def _build_request_kwargs(self) -> Dict[str, Any]:
         if not self._http_proxy_url:

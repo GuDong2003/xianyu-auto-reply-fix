@@ -2131,12 +2131,18 @@ class XianyuLive:
         self.browser_cookie_refreshed = False  # 标记_refresh_cookies_via_browser是否成功更新过数据库
         self.restarted_in_browser_refresh = False  # 刷新流程内部是否已触发重启（用于去重）
 
-        # 商品详情抓取复用的浏览器（懒加载 + 空闲关闭，避免每个商品起一个 Chromium）
+        # 商品详情抓取复用的浏览器（懒加载 + 并发安全引用计数 + 空闲自动回收）
         self._detail_playwright = None
         self._detail_browser = None
         self._detail_context = None
         self._detail_browser_last_used = 0.0
         self._detail_context_uses = 0
+        self._detail_browser_lock = None
+        self._detail_active_pages = 0
+        self._detail_browser_needs_reset = False
+        self._detail_browser_idle_task = None
+        self._detail_browser_idle_timeout = 600
+        self._detail_browser_max_uses = 10
 
         # 滑块验证相关
         self.captcha_verification_count = 0  # 滑块验证次数计数器
@@ -9750,28 +9756,149 @@ class XianyuLive:
             # 如果被取消，确保锁能正确释放
             raise
 
-    async def _get_detail_browser(self):
-        """获取复用的详情抓取浏览器（懒加载 + 崩溃恢复 + 空闲关闭）。"""
+    def _get_detail_browser_lock(self):
+        """惰性获取绑定到当前事件循环的详情浏览器锁。"""
+        lock = getattr(self, '_detail_browser_lock', None)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._detail_browser_lock = lock
+        return lock
+
+    def _cancel_detail_browser_idle_task_unlocked(self):
+        """取消空闲回收定时任务（调用方需持有 _detail_browser_lock 或在关闭路径中）。"""
+        idle_task = getattr(self, '_detail_browser_idle_task', None)
+        self._detail_browser_idle_task = None
+        if idle_task is None or idle_task.done():
+            return
+        try:
+            current_task = asyncio.current_task()
+        except RuntimeError:
+            current_task = None
+        if idle_task is not current_task:
+            idle_task.cancel()
+
+    def _schedule_detail_browser_idle_close_unlocked(self):
+        """当无活跃页面时安排空闲超时自动关闭浏览器，避免同步结束后 Chromium 长期驻留内存。"""
+        self._cancel_detail_browser_idle_task_unlocked()
+        if getattr(self, '_detail_browser', None) is None:
+            return
+        idle_timeout = getattr(self, '_detail_browser_idle_timeout', 600)
+        if idle_timeout <= 0:
+            return
+
+        async def _idle_closer():
+            try:
+                await asyncio.sleep(idle_timeout)
+                lock = self._get_detail_browser_lock()
+                async with lock:
+                    if getattr(self, '_detail_browser', None) is None:
+                        return
+                    if getattr(self, '_detail_active_pages', 0) > 0:
+                        return
+                    elapsed = time.time() - getattr(self, '_detail_browser_last_used', 0.0)
+                    if elapsed >= idle_timeout:
+                        logger.info(f"【{getattr(self, 'cookie_id', 'unknown')}】详情浏览器空闲超时({idle_timeout}s)，自动关闭释放内存")
+                        await self._close_detail_browser_unlocked()
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.debug(f"详情浏览器空闲关闭任务异常（已忽略）: {self._safe_str(exc)}")
+            finally:
+                try:
+                    if getattr(self, '_detail_browser_idle_task', None) is asyncio.current_task():
+                        self._detail_browser_idle_task = None
+                except RuntimeError:
+                    pass
+
+        try:
+            self._detail_browser_idle_task = asyncio.create_task(_idle_closer())
+        except RuntimeError:
+            self._detail_browser_idle_task = None
+
+    def _build_detail_browser_cookies(self):
+        """解析账号 Cookie 供详情抓取上下文使用。"""
+        cookies = []
+        cookies_str = getattr(self, 'cookies_str', '') or ''
+        for pair in cookies_str.split(';'):
+            pair = pair.strip()
+            if '=' not in pair:
+                continue
+            name, value = pair.split('=', 1)
+            name = name.strip()
+            if not name:
+                continue
+            cookies.append({
+                'name': name,
+                'value': value.strip(),
+                'domain': '.goofish.com',
+                'path': '/',
+            })
+        return cookies
+
+    async def _close_detail_browser_unlocked(self):
+        """实际关闭详情抓取浏览器与 Playwright 实例（调用方需持有锁）。"""
+        context = getattr(self, '_detail_context', None)
+        browser = getattr(self, '_detail_browser', None)
+        playwright = getattr(self, '_detail_playwright', None)
+        self._detail_context = None
+        self._detail_browser = None
+        self._detail_playwright = None
+        self._detail_context_uses = 0
+        self._detail_browser_needs_reset = False
+
+        try:
+            if context is not None:
+                await context.close()
+        except Exception:
+            pass
+        try:
+            if browser is not None:
+                await browser.close()
+        except Exception:
+            pass
+        try:
+            if playwright is not None:
+                await playwright.stop()
+        except Exception:
+            pass
+
+    async def _ensure_detail_browser_unlocked(self):
+        """在持锁状态下获取/按需启动或安全重建复用浏览器。"""
         from playwright.async_api import async_playwright
 
         now = time.time()
-        idle_timeout = 600  # 空闲 10 分钟关闭，释放内存
+        idle_timeout = getattr(self, '_detail_browser_idle_timeout', 600)
+        max_uses = getattr(self, '_detail_browser_max_uses', 10)
+        active_pages = getattr(self, '_detail_active_pages', 0)
 
-        # 共享 context 跑久了会退化渲染空页面，达到使用上限就重建
-        if self._detail_context_uses >= 10:
-            logger.info(f"【{self.cookie_id}】详情浏览器使用达上限，重建上下文")
-            await self._close_detail_browser()
-            self._detail_context_uses = 0
+        # 仅当无其他并发页面正在使用当前 context 时才执行关闭/重建，避免把并发协程的页面关崩
+        if getattr(self, '_detail_browser', None) is not None:
+            is_disconnected = False
+            try:
+                is_disconnected = not self._detail_browser.is_connected()
+            except Exception:
+                is_disconnected = True
 
-        if self._detail_browser is not None:
-            if now - self._detail_browser_last_used > idle_timeout:
-                logger.info(f"【{self.cookie_id}】详情浏览器空闲超时，关闭以释放内存")
-                await self._close_detail_browser()
-            elif not self._detail_browser.is_connected():
-                logger.warning(f"【{self.cookie_id}】详情浏览器已断开，重新启动")
-                await self._close_detail_browser()
+            reached_max_uses = getattr(self, '_detail_context_uses', 0) >= max_uses
+            idle_expired = (now - getattr(self, '_detail_browser_last_used', 0.0)) > idle_timeout
+            needs_reset = getattr(self, '_detail_browser_needs_reset', False)
 
-        if self._detail_browser is None:
+            if is_disconnected:
+                logger.warning(f"【{getattr(self, 'cookie_id', 'unknown')}】详情浏览器已断开，重新启动")
+                await self._close_detail_browser_unlocked()
+            elif active_pages == 0 and (needs_reset or reached_max_uses or idle_expired):
+                if reached_max_uses:
+                    logger.info(f"【{getattr(self, 'cookie_id', 'unknown')}】详情浏览器使用达上限({max_uses})，重建上下文")
+                elif idle_expired:
+                    logger.info(f"【{getattr(self, 'cookie_id', 'unknown')}】详情浏览器空闲超时，重建上下文")
+                else:
+                    logger.info(f"【{getattr(self, 'cookie_id', 'unknown')}】详情浏览器待重置，重建上下文")
+                await self._close_detail_browser_unlocked()
+            elif reached_max_uses:
+                # 还有并发页面在抓，先打标记，等最后一个活跃页面释放后再安全重建
+                self._detail_browser_needs_reset = True
+
+        if getattr(self, '_detail_browser', None) is None:
             browser_args = [
                 '--no-sandbox', '--disable-setuid-sandbox', '--disable-dev-shm-usage',
                 '--disable-accelerated-2d-canvas', '--no-first-run', '--no-zygote',
@@ -9790,61 +9917,117 @@ class XianyuLive:
                     '--safebrowsing-disable-auto-update', '--enable-automation',
                     '--password-store=basic', '--use-mock-keychain',
                 ])
-            self._detail_playwright = await async_playwright().start()
-            self._detail_browser = await self._detail_playwright.chromium.launch(
-                headless=True,
-                args=browser_args,
-            )
-            self._detail_context = await self._detail_browser.new_context(
-                viewport={'width': 375, 'height': 812},
-                user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AliApp(TB/11.15.0)',
-                device_scale_factor=3,
-                is_mobile=True,
-                has_touch=True,
-            )
-            # 设置 Cookie
-            cookies = []
-            for cookie_pair in self.cookies_str.split('; '):
-                if '=' in cookie_pair:
-                    name, value = cookie_pair.split('=', 1)
-                    cookies.append({'name': name.strip(), 'value': value.strip(), 'domain': '.goofish.com', 'path': '/'})
-            await self._detail_context.add_cookies(cookies)
-            logger.info(f"【{self.cookie_id}】详情抓取浏览器已启动（复用模式）")
+            try:
+                self._detail_playwright = await async_playwright().start()
+                self._detail_browser = await self._detail_playwright.chromium.launch(
+                    headless=True,
+                    args=browser_args,
+                )
+                self._detail_context = await self._detail_browser.new_context(
+                    viewport={'width': 375, 'height': 812},
+                    user_agent='Mozilla/5.0 (iPhone; CPU iPhone OS 16_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Mobile/15E148 AliApp(TB/11.15.0)',
+                    device_scale_factor=3,
+                    is_mobile=True,
+                    has_touch=True,
+                )
+                self._detail_context_uses = 0
+                self._detail_browser_needs_reset = False
+                logger.info(f"【{getattr(self, 'cookie_id', 'unknown')}】详情抓取浏览器已启动（复用模式）")
+            except Exception:
+                await self._close_detail_browser_unlocked()
+                raise
 
-        self._detail_context_uses += 1
-        self._detail_browser_last_used = now
         return self._detail_browser, self._detail_context
 
+    async def _acquire_detail_page(self):
+        """并发安全地借出一个新的详情抓取页面并递增活跃页面计数。"""
+        lock = self._get_detail_browser_lock()
+        async with lock:
+            self._cancel_detail_browser_idle_task_unlocked()
+            _browser, context = await self._ensure_detail_browser_unlocked()
+            # 每次抓取前刷新 Cookie（账号 token 可能已刷新，共享 context 里的 cookie 可能过期）
+            cookies = self._build_detail_browser_cookies()
+            if cookies:
+                try:
+                    await context.add_cookies(cookies)
+                except Exception:
+                    pass
+            try:
+                page = await context.new_page()
+            except Exception:
+                if getattr(self, '_detail_active_pages', 0) == 0:
+                    await self._close_detail_browser_unlocked()
+                else:
+                    self._detail_browser_needs_reset = True
+                raise
+
+            self._detail_active_pages = getattr(self, '_detail_active_pages', 0) + 1
+            self._detail_context_uses = getattr(self, '_detail_context_uses', 0) + 1
+            self._detail_browser_last_used = time.time()
+            if self._detail_context_uses >= getattr(self, '_detail_browser_max_uses', 10):
+                self._detail_browser_needs_reset = True
+            return page
+
+    async def _release_detail_page(self, page, *, force_reset: bool = False):
+        """归还并关闭详情页面；若无其他并发页面且满足重置条件则立即释放浏览器，否则挂载空闲回收。"""
+        if page is not None:
+            try:
+                await page.close()
+            except Exception:
+                pass
+
+        lock = self._get_detail_browser_lock()
+        async with lock:
+            self._detail_active_pages = max(0, getattr(self, '_detail_active_pages', 1) - 1)
+            self._detail_browser_last_used = time.time()
+            if force_reset:
+                self._detail_browser_needs_reset = True
+
+            if self._detail_active_pages == 0:
+                browser = getattr(self, '_detail_browser', None)
+                is_disconnected = False
+                if browser is not None:
+                    try:
+                        is_disconnected = not browser.is_connected()
+                    except Exception:
+                        is_disconnected = True
+                if getattr(self, '_detail_browser_needs_reset', False) or is_disconnected:
+                    await self._close_detail_browser_unlocked()
+                elif browser is not None:
+                    self._schedule_detail_browser_idle_close_unlocked()
+
+    async def _get_detail_browser(self):
+        """兼容入口：并发安全地获取复用浏览器与上下文。"""
+        lock = self._get_detail_browser_lock()
+        async with lock:
+            self._cancel_detail_browser_idle_task_unlocked()
+            browser, context = await self._ensure_detail_browser_unlocked()
+            self._detail_browser_last_used = time.time()
+            return browser, context
+
     async def _close_detail_browser(self):
-        """关闭复用的详情抓取浏览器。"""
-        try:
-            if self._detail_context is not None:
-                await self._detail_context.close()
-        except Exception:
-            pass
-        try:
-            if self._detail_browser is not None:
-                await self._detail_browser.close()
-        except Exception:
-            pass
-        try:
-            if self._detail_playwright is not None:
-                await self._detail_playwright.stop()
-        except Exception:
-            pass
-        self._detail_playwright = None
-        self._detail_browser = None
-        self._detail_context = None
+        """关闭复用的详情抓取浏览器并取消空闲回收任务。"""
+        lock = self._get_detail_browser_lock()
+        async with lock:
+            self._cancel_detail_browser_idle_task_unlocked()
+            await self._close_detail_browser_unlocked()
 
     async def _click_expand_full_text(self, page):
-        """尝试点击「展开全文/查看全文/展开」等按钮，触发详情全文展开。"""
-        expand_texts = ['展开查看全部', '展开全文', '查看全文', '展开全部', '查看全部', '展开', '查看更多', '更多']
+        """尝试精确点击可见的「展开全文/查看全文」等按钮，避免误点无关导航链接。"""
+        expand_texts = ['展开查看全部', '展开全文', '查看全文', '展开全部', '查看全部', '查看更多', '展开']
         for text in expand_texts:
-            loc = page.locator(f"text={text}").first
+            # Playwright 中 text="..."（带双引号）为精确文案匹配，避免 text=更多 误命中“更多商品/发现更多”等链接
+            loc = page.locator(f'text="{text}"').first
             try:
                 c = await loc.count()
                 if c == 0:
                     continue
+                if hasattr(loc, 'is_visible'):
+                    try:
+                        if not await loc.is_visible():
+                            continue
+                    except Exception:
+                        continue
                 logger.info(f"定位到展开按钮候选: 「{text}」 count={c}")
                 try:
                     await loc.click(timeout=1500)
@@ -9879,19 +10062,11 @@ class XianyuLive:
     async def _fetch_item_detail_from_browser(self, item_id: str) -> str:
         """使用浏览器获取商品详情（复用浏览器 + domcontentloaded + 滚动懒加载 + 展开全文 + 兜底）"""
         page = None
+        acquired = False
+        force_reset = False
         try:
-            _browser, context = await self._get_detail_browser()
-            # 每次抓取前刷新 Cookie（账号 token 可能已刷新，共享 context 里的 cookie 可能过期）
-            try:
-                _cookies = []
-                for _pair in self.cookies_str.split('; '):
-                    if '=' in _pair:
-                        _name, _value = _pair.split('=', 1)
-                        _cookies.append({'name': _name.strip(), 'value': _value.strip(), 'domain': '.goofish.com', 'path': '/'})
-                await context.add_cookies(_cookies)
-            except Exception:
-                pass
-            page = await context.new_page()
+            page = await self._acquire_detail_page()
+            acquired = True
 
             item_url = f"https://h5.m.goofish.com/item?id={item_id}"
             logger.info(f"访问移动版商品页面: {item_url}")
@@ -9961,18 +10136,23 @@ class XianyuLive:
                     logger.info(f"获取到页面整体内容: {item_id}, 长度: {len(body_text)}")
                     return body_text.strip()
                 else:
-                    logger.warning(f"未找到商品详情元素: {item_id}, body片段: {(body_text or '')[:150]!r}")
+                    logger.warning(f"未找到商品详情元素（页面疑似白屏或未渲染完成）: {item_id}, body片段: {(body_text or '')[:150]!r}")
             except Exception as e:
                 logger.warning(f"获取页面整体内容失败: {item_id}, 错误: {self._safe_str(e)}")
 
-            # 页面有「网页加载失败/商品异常」等提示时会走上面的 body 兜底原样返回；
-            # 走到这里说明 body 也没内容，直接标「无详情」，不再当作失败重试
-            return "无详情"
+            # 白屏或未渲染出有效内容时返回空串，避免把失败当成“无详情”覆写数据库并跳过重试；同时标记重置上下文
+            force_reset = True
+            return ""
+        except asyncio.CancelledError:
+            raise
         except Exception as e:
+            force_reset = True
             logger.error(f"浏览器获取商品详情异常: {item_id}, 错误: {self._safe_str(e)}")
             return ""
         finally:
-            if page is not None:
+            if acquired:
+                await self._release_detail_page(page, force_reset=force_reset)
+            elif page is not None:
                 try:
                     await page.close()
                 except Exception:
@@ -16458,10 +16638,11 @@ class XianyuLive:
             self._http_proxy_url = proxy_url if proxy_url and self.proxy_config.get('proxy_type') in ['http', 'https'] else None
 
     async def close_session(self):
-        """关闭aiohttp session"""
+        """关闭aiohttp session及复用的详情抓取浏览器"""
         if self.session:
             await self.session.close()
             self.session = None
+        await self._close_detail_browser()
 
     def _get_mtop_token(self) -> str:
         token_value = trans_cookies(self.cookies_str).get('_m_h5_tk', '')

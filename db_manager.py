@@ -11088,6 +11088,33 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return 0
 
+    def cleanup_orphaned_publish_logs(self) -> int:
+        """启动时清理遗留的待发布/发布中/待重试记录。
+
+        发布队列是内存态，进程重启后队列丢失，但数据库里这些状态还残留着，
+        会变成永远不会被处理的僵尸记录。启动时统一标记为失败，便于用户识别并手动重发。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    UPDATE publish_logs
+                    SET status = 'failed',
+                        error_message = CASE
+                            WHEN status = 'publishing' THEN '服务重启，发布中断，可能已发布，请核对商品是否在售'
+                            ELSE '服务重启，发布中断，未执行'
+                        END
+                    WHERE status IN ('pending', 'publishing', 'pending_retry')
+                    """
+                )
+                self.conn.commit()
+                return cursor.rowcount
+            except Exception as e:
+                logger.error(f"清理遗留发布记录失败: {e}")
+                self.conn.rollback()
+                return 0
+
     # ==================== 聊天消息 ====================
 
     def save_chat_message(self, cookie_id: str, chat_id: str, sender_id: str,

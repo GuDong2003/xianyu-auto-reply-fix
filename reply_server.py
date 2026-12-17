@@ -1360,6 +1360,13 @@ logger.info("Web服务器启动，文件日志收集器已初始化")
 @app.on_event("startup")
 async def start_scheduled_task_checker():
     """应用启动时开启定时任务检查协程"""
+    # 发布队列是内存态，进程重启后队列丢失；把残留的待发布/发布中/待重试记录标记为失败，避免僵尸记录
+    try:
+        orphaned = db_manager.cleanup_orphaned_publish_logs()
+        if orphaned:
+            logger.warning(f"已清理 {orphaned} 条因重启中断的发布记录（标记为失败）")
+    except Exception as cleanup_exc:
+        logger.error(f"清理遗留发布记录失败: {cleanup_exc}")
     asyncio.create_task(scheduled_task_checker())
     from auto_relist_task import auto_relist_task_loop
     asyncio.create_task(auto_relist_task_loop())

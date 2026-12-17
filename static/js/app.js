@@ -183,6 +183,9 @@ function showSection(sectionName) {
     case 'item-publish':    // 【商品发布菜单】
         loadItemPublish();
         break;
+    case 'publish-manage':  // 【发布管理菜单】
+        loadPublishManage(1);
+        break;
     case 'items':           // 【商品管理菜单】
         loadItems();
         initItemsSearch(); // 确保搜索功能已初始化
@@ -217,6 +220,7 @@ function showSection(sectionName) {
     case 'system-settings':    // 【系统设置菜单】
         loadSystemSettings();
         initMenuManagement();
+        loadExternalApiTokens();
         break;
     case 'logs':            // 【日志管理菜单】
         // 自动加载系统日志
@@ -362,6 +366,9 @@ function applyDarkMode(mode) {
     }
 
     updateDarkModeIcon(mode);
+    if (typeof refreshPublishManageChartsTheme === 'function') {
+        refreshPublishManageChartsTheme();
+    }
 }
 
 // 切换暗色模式（三态切换：light → dark → auto）
@@ -10549,15 +10556,24 @@ async function deleteDeliveryRule(ruleId) {
 // 【外部授权 API Token 与外部发货待核查管理】
 // ================================
 
+function _getExternalTokenTableBodies() {
+    return [
+        document.getElementById('externalApiTokensTableBody'),
+        document.getElementById('systemSettingsExternalTokensTableBody')
+    ].filter(Boolean);
+}
+
 async function loadExternalApiTokens() {
-    const tbody = document.getElementById('externalApiTokensTableBody');
-    if (!tbody) return;
+    const tbodies = _getExternalTokenTableBodies();
+    if (!tbodies.length) return;
     try {
         const response = await fetch(`${apiBase}/api/external-tokens`, {
             headers: { 'Authorization': `Bearer ${authToken}` }
         });
         if (!response.ok) {
-            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+            tbodies.forEach(tb => {
+                tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+            });
             return;
         }
         const data = await response.json();
@@ -10565,18 +10581,21 @@ async function loadExternalApiTokens() {
         renderExternalApiTokens(tokens);
     } catch (error) {
         console.error('加载外部 API Token 失败:', error);
-        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+        tbodies.forEach(tb => {
+            tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+        });
     }
 }
 
 function renderExternalApiTokens(tokens) {
-    const tbody = document.getElementById('externalApiTokensTableBody');
-    if (!tbody) return;
+    const tbodies = _getExternalTokenTableBodies();
+    if (!tbodies.length) return;
     if (!tokens.length) {
-        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td></tr>';
+        const emptyHtml = '<tr><td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td></tr>';
+        tbodies.forEach(tb => { tb.innerHTML = emptyHtml; });
         return;
     }
-    tbody.innerHTML = tokens.map(token => {
+    const rowsHtml = tokens.map(token => {
         const isActive = token.status === 'active';
         const statusBadge = isActive
             ? '<span class="badge bg-success">生效中</span>'
@@ -10586,8 +10605,8 @@ function renderExternalApiTokens(tokens) {
         ).join('');
         const lastUsed = token.last_used_at ? escapeHtml(formatDateTime(token.last_used_at)) : '<span class="text-muted">未使用</span>';
         const actionsHtml = isActive
-            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="revokeExternalApiToken(${token.id})" title="吊销后立即失效">吊销</button>`
-            : `<button class="btn btn-sm btn-outline-danger text-nowrap" onclick="deleteExternalApiToken(${token.id})" title="删除记录">删除</button>`;
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="revokeExternalApiToken(${Number(token.id) || 0})" title="吊销后立即失效">吊销</button>`
+            : `<button class="btn btn-sm btn-outline-danger text-nowrap" onclick="deleteExternalApiToken(${Number(token.id) || 0})" title="删除记录">删除</button>`;
         return `
             <tr>
                 <td>
@@ -10601,15 +10620,27 @@ function renderExternalApiTokens(tokens) {
             </tr>
         `;
     }).join('');
+    tbodies.forEach(tb => { tb.innerHTML = rowsHtml; });
 }
 
-function showCreateExternalTokenModal() {
+function showCreateExternalTokenModal(defaultScopes) {
     const form = document.getElementById('createExternalTokenForm');
     if (form) form.reset();
-    const deliverEl = document.getElementById('externalTokenScopeDeliver');
-    const readEl = document.getElementById('externalTokenScopeRead');
-    if (deliverEl) deliverEl.checked = true;
-    if (readEl) readEl.checked = true;
+    const selectedSet = new Set(
+        Array.isArray(defaultScopes) && defaultScopes.length
+            ? defaultScopes
+            : ['orders:deliver', 'orders:read']
+    );
+    const scopeCheckboxes = [
+        ['externalTokenScopeDeliver', 'orders:deliver'],
+        ['externalTokenScopeRead', 'orders:read'],
+        ['externalTokenScopePublish', 'products:publish'],
+        ['externalTokenScopeProductsRead', 'products:read']
+    ];
+    scopeCheckboxes.forEach(([elId, scopeVal]) => {
+        const el = document.getElementById(elId);
+        if (el) el.checked = selectedSet.has(scopeVal);
+    });
     const createdBox = document.getElementById('createdExternalTokenBox');
     if (createdBox) createdBox.style.display = 'none';
     const createdVal = document.getElementById('createdExternalTokenValue');
@@ -10630,6 +10661,8 @@ async function createExternalApiToken() {
     const scopes = [];
     if (document.getElementById('externalTokenScopeDeliver')?.checked) scopes.push('orders:deliver');
     if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
+    if (document.getElementById('externalTokenScopePublish')?.checked) scopes.push('products:publish');
+    if (document.getElementById('externalTokenScopeProductsRead')?.checked) scopes.push('products:read');
     if (!scopes.length) {
         showToast('请至少勾选一项权限', 'warning');
         return;
@@ -10900,6 +10933,7 @@ const DEFAULT_MENU_ITEMS = [
     { id: 'dashboard', name: '仪表盘', icon: 'bi-speedometer2', required: true },
     { id: 'accounts', name: '账号管理', icon: 'bi-person-circle', required: false },
     { id: 'item-publish', name: '商品发布', icon: 'bi-bag-plus', required: false },
+    { id: 'publish-manage', name: '发布管理', icon: 'bi-clipboard-data', required: false },
     { id: 'items', name: '商品管理', icon: 'bi-box-seam', required: false },
     { id: 'orders', name: '订单管理', icon: 'bi-receipt-cutoff', required: false },
     { id: 'auto-reply', name: '自动回复', icon: 'bi-chat-left-text', required: false },
@@ -13011,7 +13045,8 @@ function renderItemPublishLogs() {
     }
 
     container.innerHTML = itemPublishLogs.map(log => {
-        const timeText = log.updated_at || log.created_at || '';
+        const rawTime = log.updated_at || log.created_at || '';
+        const timeText = rawTime ? pmFormatTime(rawTime) : '-';
         const safeItemUrl = sanitizeExternalUrl(log.item_url);
         const itemLink = safeItemUrl
             ? `<a href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">查看商品</a>`
@@ -24422,3 +24457,245 @@ async function savePolishSchedule() {
         console.error('保存定时擦亮设置失败:', error);
     }
 }
+let pmPage = 1;
+let pmTotalPages = 1;
+let pmAccountChart = null;
+let pmStatusChart = null;
+let pmTrendChart = null;
+let _lastPmStatsData = null;
+
+function pmStatusText(status) {
+    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中' }[status] || (status || '-');
+}
+
+function pmStatusBadge(status) {
+    if (status === 'publishing') {
+        return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
+    }
+    const map = { success: 'success', failed: 'danger', pending: 'secondary' };
+    const cls = map[status] || 'secondary';
+    return `<span class="badge bg-${cls}">${escapeHtml(pmStatusText(status))}</span>`;
+}
+
+function pmFormatTime(utcStr) {
+    if (!utcStr) return '-';
+    const s = String(utcStr).trim();
+    const normalized = s.includes('T') ? s : s.replace(' ', 'T');
+    const isoCandidate = /Z$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
+    const d = new Date(isoCandidate);
+    if (isNaN(d.getTime())) return s.slice(0, 16);
+    // 后端存 UTC，统一转北京时间（UTC+8）展示
+    const local = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}`;
+}
+
+function pmFormatItemIdCell(log) {
+    const itemId = String(log?.item_id || '').trim();
+    if (!itemId) return '<span class="text-muted">-</span>';
+    const safeUrl = sanitizeExternalUrl(log?.item_url || '');
+    if (safeUrl) {
+        return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="font-monospace text-decoration-none">${escapeHtml(itemId)}</a>`;
+    }
+    return `<span class="font-monospace">${escapeHtml(itemId)}</span>`;
+}
+
+function updatePmPageButtons() {
+    const prev = document.getElementById('pmPrevBtn');
+    const next = document.getElementById('pmNextBtn');
+    if (prev) prev.disabled = pmPage <= 1;
+    if (next) next.disabled = pmPage >= pmTotalPages;
+}
+
+async function loadPublishManage(page) {
+    if (!page || page < 1) page = 1;
+    pmPage = page;
+    await ensurePmAccountOptions();
+    const accountEl = document.getElementById('pmAccountFilter');
+    const statusEl = document.getElementById('pmStatusFilter');
+    const accountId = accountEl ? (accountEl.value || '') : '';
+    const status = statusEl ? (statusEl.value || '') : '';
+    const params = new URLSearchParams({ page: String(page), page_size: '20' });
+    if (accountId) params.set('account_id', accountId);
+    if (status) params.set('status', status);
+    try {
+        const data = await requestItemPublishJson('/publish-logs?' + params.toString());
+        const logs = Array.isArray(data.list) ? data.list : [];
+        const totalPages = Number(data.total_pages) || 0;
+        pmTotalPages = totalPages || 1;
+        if (page > pmTotalPages) {
+            return loadPublishManage(pmTotalPages);
+        }
+        const pageInfo = document.getElementById('pmPageInfo');
+        if (pageInfo) {
+            pageInfo.textContent = `第 ${page} / ${pmTotalPages} 页 · 共 ${data.total || 0} 条`;
+        }
+        const tbody = document.getElementById('pmLogTable');
+        if (tbody) {
+            if (!logs.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-muted text-center py-4">暂无发布记录</td></tr>';
+            } else {
+                tbody.innerHTML = logs.map(l => `
+                    <tr>
+                        <td class="text-nowrap">${escapeHtml(l.account_id || '-')}</td>
+                        <td title="${escapeHtml(l.title || '')}">${escapeHtml((l.title || '未命名').slice(0, 32))}</td>
+                        <td class="text-nowrap">${pmStatusBadge(l.status)}</td>
+                        <td class="text-nowrap">${escapeHtml(pmFormatTime(l.updated_at || l.created_at))}</td>
+                        <td class="text-nowrap">${pmFormatItemIdCell(l)}</td>
+                        <td class="small text-danger text-start" title="${escapeHtml(l.error_message || '')}">${escapeHtml((l.error_message || '').slice(0, 48))}</td>
+                    </tr>`).join('');
+            }
+        }
+        await loadPublishManageStats(accountId);
+        updatePmPageButtons();
+    } catch (e) {
+        console.error('加载发布记录失败:', e);
+        const tbody = document.getElementById('pmLogTable');
+        if (tbody) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-danger text-center py-4">加载失败</td></tr>';
+        }
+    }
+}
+
+let _knownPmAccountIds = new Set();
+
+function _syncPmAccountSelectOptions(extraIds) {
+    const sel = document.getElementById('pmAccountFilter');
+    if (!sel) return;
+    if (Array.isArray(extraIds)) {
+        extraIds.forEach(raw => {
+            const cid = String(raw || '').trim();
+            if (cid) _knownPmAccountIds.add(cid);
+        });
+    }
+    const prevValue = sel.value || '';
+    const sortedIds = Array.from(_knownPmAccountIds).sort();
+    sel.innerHTML = '<option value="">所有账号</option>';
+    sortedIds.forEach(cid => {
+        const opt = document.createElement('option');
+        opt.value = cid;
+        opt.textContent = cid;
+        sel.appendChild(opt);
+    });
+    if (prevValue && sortedIds.includes(prevValue)) {
+        sel.value = prevValue;
+    }
+}
+
+async function ensurePmAccountOptions() {
+    const sel = document.getElementById('pmAccountFilter');
+    if (!sel) return;
+    try {
+        const cookies = await requestItemPublishJson('/cookies/details');
+        if (Array.isArray(cookies)) {
+            _syncPmAccountSelectOptions(cookies.map(c => c?.id));
+        }
+    } catch (e) {
+        console.error('加载账号列表失败:', e);
+    }
+}
+
+async function loadPublishManageStats(accountId) {
+    try {
+        const params = new URLSearchParams({ days: '7' });
+        if (accountId) params.set('account_id', accountId);
+        const data = await requestItemPublishJson('/publish-logs/stats?' + params.toString());
+        if (Array.isArray(data.account_ids)) {
+            _syncPmAccountSelectOptions(data.account_ids);
+        } else if (Array.isArray(data.by_account)) {
+            _syncPmAccountSelectOptions(data.by_account.map(x => x?.account_id));
+        }
+        _lastPmStatsData = data;
+        renderPmCharts(data);
+    } catch (e) {
+        console.error('加载发布统计失败:', e);
+    }
+}
+
+function refreshPublishManageChartsTheme() {
+    const section = document.getElementById('publish-manage-section');
+    if (section && section.classList.contains('active') && _lastPmStatsData) {
+        renderPmCharts(_lastPmStatsData);
+    }
+}
+
+function renderPmCharts(data) {
+    if (!data) return;
+    const hasData = (data.by_account && data.by_account.length) || (data.by_status && data.by_status.length) || (data.by_date && data.by_date.length);
+    const chartsArea = document.getElementById('pmChartsArea');
+    const emptyHint = document.getElementById('pmChartsEmpty');
+    if (!hasData) {
+        if (chartsArea) chartsArea.style.display = 'none';
+        if (emptyHint) {
+            emptyHint.innerHTML = '<i class="bi bi-inbox me-1"></i>暂无统计数据';
+            emptyHint.style.display = 'block';
+        }
+        return;
+    }
+    if (typeof Chart === 'undefined') {
+        if (chartsArea) chartsArea.style.display = 'none';
+        if (emptyHint) {
+            emptyHint.innerHTML = '<i class="bi bi-bar-chart me-1"></i>图表组件未就绪，下方发布记录列表仍可正常查看与筛选';
+            emptyHint.style.display = 'block';
+        }
+        return;
+    }
+    if (chartsArea) chartsArea.style.display = '';
+    if (emptyHint) emptyHint.style.display = 'none';
+
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const axisTextColor = isDark ? '#cbd5e1' : '#475569';
+    const gridColor = isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(148, 163, 184, 0.22)';
+
+    const labels = (data.by_account || []).map(x => x.account_id || '-');
+    const counts = (data.by_account || []).map(x => Number(x.count) || 0);
+    const statusLabels = (data.by_status || []).map(x => pmStatusText(x.status));
+    const statusColorMap = {
+        success: '#198754',
+        failed: '#dc3545',
+        pending: '#6c757d',
+        publishing: '#f59e0b'
+    };
+    const statusColors = (data.by_status || []).map(x => statusColorMap[x.status] || '#64748b');
+    const statusCounts = (data.by_status || []).map(x => Number(x.count) || 0);
+    const dateLabels = (data.by_date || []).map(x => x.date);
+    const dateCounts = (data.by_date || []).map(x => Number(x.count) || 0);
+
+    const cartesianScales = {
+        x: { ticks: { color: axisTextColor }, grid: { color: gridColor } },
+        y: { beginAtZero: true, ticks: { color: axisTextColor, precision: 0 }, grid: { color: gridColor } }
+    };
+
+    if (pmAccountChart) pmAccountChart.destroy();
+    const acEl = document.getElementById('pmAccountChart');
+    if (acEl) {
+        pmAccountChart = new Chart(acEl, {
+            type: 'bar',
+            data: { labels: labels, datasets: [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }] },
+            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+        });
+    }
+    if (pmStatusChart) pmStatusChart.destroy();
+    const stEl = document.getElementById('pmStatusChart');
+    if (stEl) {
+        pmStatusChart = new Chart(stEl, {
+            type: 'doughnut',
+            data: { labels: statusLabels, datasets: [{ data: statusCounts, backgroundColor: statusColors, borderWidth: isDark ? 0 : 1 }] },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
+        });
+    }
+    if (pmTrendChart) pmTrendChart.destroy();
+    const trEl = document.getElementById('pmTrendChart');
+    if (trEl) {
+        pmTrendChart = new Chart(trEl, {
+            type: 'line',
+            data: { labels: dateLabels, datasets: [{ label: '发布量', data: dateCounts, borderColor: '#4f46e5', backgroundColor: 'rgba(79, 70, 229, 0.14)', fill: true, tension: 0.25 }] },
+            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+        });
+    }
+}
+

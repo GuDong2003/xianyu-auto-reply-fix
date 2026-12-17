@@ -1,0 +1,341 @@
+"""PR #155 改造回归测试：发布管理统计接口、UTC+8/XSS 前端渲染辅助函数与 xyext_ 外部 Token 商品发布最小权限隔离。"""
+
+from contextlib import ExitStack, chdir
+import importlib
+import io
+import os
+from pathlib import Path
+import secrets
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from unittest import mock
+
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from loguru import logger
+
+
+class PublishManageAndExternalScopesTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.stack = ExitStack()
+        cls.addClassCleanup(cls.stack.close)
+        cls.repo_root = Path(__file__).resolve().parents[1]
+        cache_dir = cls.repo_root / '.agent-cache' / 'test'
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        cls.temp_dir = cls.stack.enter_context(tempfile.TemporaryDirectory(dir=str(cache_dir)))
+
+        cls.stack.enter_context(mock.patch.object(sys, 'path', [str(cls.repo_root), *sys.path]))
+        cls.stack.enter_context(chdir(cls.temp_dir))
+        cls.stack.enter_context(mock.patch.dict(os.environ, {
+            'DB_PATH': str(Path(cls.temp_dir) / 'init-pr155.db'),
+            'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode('ascii'),
+            'SQL_LOG_ENABLED': 'false',
+        }, clear=False))
+        cls.stack.enter_context(mock.patch.object(logger, '_log'))
+        cls.stack.enter_context(mock.patch('file_log_collector.setup_file_logging'))
+        cls.stack.enter_context(mock.patch('utils.node_runtime.configure_playwright_node'))
+
+        cls.db_module = importlib.import_module('db_manager')
+        cls.server = importlib.import_module('reply_server')
+
+    def setUp(self):
+        self.db_path = str(Path(self.temp_dir) / f'pr155-{secrets.token_hex(6)}.db')
+        self.db = self.db_module.DBManager(self.db_path)
+        self.addCleanup(self.db.close)
+        self.enterContext(mock.patch.object(self.db_module, 'db_manager', self.db))
+        self.enterContext(mock.patch.object(self.server, 'db_manager', self.db))
+
+        self.client = TestClient(self.server.app)
+        self.addCleanup(self.client.close)
+
+        self.admin = self.db.get_user_by_username('admin')
+        self.db.create_user('luna_user', 'luna@example.invalid', 'LunaPass123!')
+        self.db.create_user('other_seller', 'other@example.invalid', 'OtherPass123!')
+        self.luna = self.db.get_user_by_username('luna_user')
+        self.other = self.db.get_user_by_username('other_seller')
+
+        self.admin_session = 'sess-admin-155'
+        self.luna_session = 'sess-luna-155'
+        self.other_session = 'sess-other-155'
+        self.enterContext(mock.patch.object(self.server, 'SESSION_TOKENS', {
+            self.admin_session: {
+                'user_id': self.admin['id'],
+                'username': 'admin',
+                'is_admin': True,
+                'timestamp': time.time(),
+            },
+            self.luna_session: {
+                'user_id': self.luna['id'],
+                'username': 'luna_user',
+                'is_admin': False,
+                'timestamp': time.time(),
+            },
+            self.other_session: {
+                'user_id': self.other['id'],
+                'username': 'other_seller',
+                'is_admin': False,
+                'timestamp': time.time(),
+            },
+        }))
+
+        self.db.save_cookie('admin_acc_1', 'unb=1001; _m_h5_tk=adm_secret', user_id=self.admin['id'])
+        self.db.save_cookie('luna_acc_1', 'unb=2001; _m_h5_tk=luna_secret', user_id=self.luna['id'])
+        self.db.save_cookie('luna_acc_2', 'unb=2002; _m_h5_tk=luna_secret2', user_id=self.luna['id'])
+        self.db.save_cookie('other_acc_1', 'unb=3001; _m_h5_tk=other_secret', user_id=self.other['id'])
+
+    def _bearer(self, token: str) -> dict:
+        return {'Authorization': f'Bearer {token}'}
+
+    def test_publish_logs_stats_sql_empty_and_filtered_and_user_isolated(self):
+        """get_publish_logs_stats 在无筛选条件与带账号条件下均正常聚合，不产生 SQL WHERE 拼接错误，且严格按用户隔离。"""
+        # 空库 & 无 user_id 参数直调（验证原先无 WHERE 时拼出 FROM publish_logs AND ... 的 SQL Bug 已修复）
+        empty_stats = self.db.get_publish_logs_stats(user_id=None, account_id=None, days=7)
+        self.assertEqual(empty_stats, {'by_account': [], 'by_status': [], 'by_date': []})
+
+        l1 = self.db.add_publish_log(self.luna['id'], 'luna_acc_1', '测试商品A', price='19.9', status='pending')
+        self.db.update_publish_log(l1, status='success', item_id='88001')
+        l2 = self.db.add_publish_log(self.luna['id'], 'luna_acc_1', '测试商品B', price='29.9', status='pending')
+        self.db.update_publish_log(l2, status='failed', error_message='分类不匹配')
+        l3 = self.db.add_publish_log(self.luna['id'], 'luna_acc_2', '测试商品C', price='39.9', status='publishing')
+        self.db.add_publish_log(self.other['id'], 'other_acc_1', '他人商品X', price='99.0', status='success')
+        self.assertIsNotNone(l3)
+
+        # 无条件全库聚合 SQL 也必须可执行
+        global_stats = self.db.get_publish_logs_stats(user_id=None, account_id=None, days=7)
+        self.assertEqual(sum(x['count'] for x in global_stats['by_account']), 4)
+        self.assertTrue(len(global_stats['by_date']) >= 1)
+
+        # HTTP 接口严格隔离到当前用户
+        resp_all = self.client.get('/publish-logs/stats?days=7', headers=self._bearer(self.luna_session))
+        self.assertEqual(resp_all.status_code, 200)
+        body = resp_all.json()
+        self.assertTrue(body['success'])
+        self.assertEqual(body['account_ids'], ['luna_acc_1', 'luna_acc_2'])
+        by_acc = {x['account_id']: x['count'] for x in body['by_account']}
+        self.assertEqual(by_acc, {'luna_acc_1': 2, 'luna_acc_2': 1})
+        by_st = {x['status']: x['count'] for x in body['by_status']}
+        self.assertEqual(by_st, {'success': 1, 'failed': 1, 'publishing': 1})
+
+        # 按单个账号过滤
+        resp_acc1 = self.client.get('/publish-logs/stats?account_id=luna_acc_1', headers=self._bearer(self.luna_session))
+        self.assertEqual(resp_acc1.status_code, 200)
+        self.assertEqual(resp_acc1.json()['by_account'], [{'account_id': 'luna_acc_1', 'count': 2}])
+
+        # 越权筛选他人账号被拒
+        resp_forbidden = self.client.get('/publish-logs/stats?account_id=other_acc_1', headers=self._bearer(self.luna_session))
+        self.assertIn(resp_forbidden.status_code, {403, 404})
+
+    def test_unified_external_token_product_scopes_least_privilege_and_isolation(self):
+        """统一 xyext_ 外部 Token 支持 products:publish / products:read，与高危管理接口严格隔离且不存明文表。"""
+        # 1) 确认未创建明文 api_tokens 表与旧 /api-token 接口
+        tables = {
+            r[0] for r in self.db.conn.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()
+        }
+        self.assertNotIn('api_tokens', tables)
+        self.assertEqual(self.client.get('/api-token', headers=self._bearer(self.admin_session)).status_code, 404)
+
+        # 2) 创建只读发品 Token（仅 products:read）与读写发品 Token（管理员创建，验证也不会泄露超管权限）
+        r_ro = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '只读发布统计脚本', 'scopes': ['products:read']},
+        )
+        self.assertEqual(r_ro.status_code, 200, r_ro.text)
+        ro_id = r_ro.json()['token_info']['id']
+        ro_token = r_ro.json()['token_info']['token']
+
+        r_rw = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.admin_session),
+            json={'name': '自动发品脚本', 'scopes': ['products:publish', 'products:read']},
+        )
+        self.assertEqual(r_rw.status_code, 200, r_rw.text)
+        rw_id = r_rw.json()['token_info']['id']
+        rw_token = r_rw.json()['token_info']['token']
+
+        # Token 自检接口
+        info_resp = self.client.get('/api/external/token-info', headers=self._bearer(rw_token))
+        self.assertEqual(info_resp.status_code, 200)
+        self.assertEqual(set(info_resp.json()['scopes']), {'products:publish', 'products:read'})
+        self.assertNotIn(rw_token, info_resp.text)
+
+        # 3) 只读 Token 可查统计、记录与账号 ID 列表，但写素材/发品/发货一律 403
+        with mock.patch.object(self.server.cookie_manager, 'manager', object()):
+            ck_resp = self.client.get('/cookies', headers=self._bearer(ro_token))
+            self.assertEqual(ck_resp.status_code, 200)
+            self.assertEqual(set(ck_resp.json()), {'luna_acc_1', 'luna_acc_2'})
+            self.assertNotIn('luna_secret', ck_resp.text)
+
+        self.assertEqual(self.client.get('/publish-logs/stats', headers=self._bearer(ro_token)).status_code, 200)
+        self.assertEqual(self.client.get('/publish-logs', headers=self._bearer(ro_token)).status_code, 200)
+        self.assertEqual(self.client.get('/product-materials', headers=self._bearer(ro_token)).status_code, 200)
+
+        self.assertEqual(
+            self.client.post(
+                '/product-materials',
+                headers=self._bearer(ro_token),
+                json={'title': '未授权写入', 'description': 'desc', 'price': '10.0', 'images': ['https://img.example.test/a.jpg']},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.delete('/publish-logs/old?days=30', headers=self._bearer(ro_token)).status_code,
+            403,
+        )
+
+        # 4) 管理员生成的 products:publish Token 可以正常管理本人素材、上传图片、触发发品，
+        #    但绝不能访问 /cookies/details（Cookie 明文）、/system-settings、/cards、/verify 或跨租户操作其他用户账号！
+        for forbidden_admin_path in ('/cookies/details', '/system-settings', '/cards', '/delivery-rules'):
+            with self.subTest(path=forbidden_admin_path):
+                self.assertEqual(
+                    self.client.get(forbidden_admin_path, headers=self._bearer(rw_token)).status_code,
+                    401,
+                )
+        verify_resp = self.client.get('/verify', headers=self._bearer(rw_token))
+        self.assertFalse(verify_resp.json().get('authenticated', False))
+
+        # 即使由 admin 创建，外部 Token 的 is_admin 也强制为 False，绝不能越权读取或发品到 luna_acc_1
+        self.assertIn(
+            self.client.get('/publish-logs?account_id=luna_acc_1', headers=self._bearer(rw_token)).status_code,
+            {403, 404},
+        )
+
+        # 正常创建素材 + 上传图片 + 调用单商品 JSON 发布接口
+        png_1x1 = (
+            b'\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x00\x00\x01\x00\x00\x00\x01'
+            b'\x08\x06\x00\x00\x00\x1f\x15\xc4\x89\x00\x00\x00\rIDATx\x9cc`\x00\x00'
+            b'\x00\x02\x00\x01\xe5\'\xde\xfc\x00\x00\x00\x00IEND\xaeB`\x82'
+        )
+        up_resp = self.client.post(
+            '/upload-image',
+            headers=self._bearer(rw_token),
+            files={'image': ('demo.png', io.BytesIO(png_1x1), 'image/png')},
+        )
+        self.assertEqual(up_resp.status_code, 200, up_resp.text)
+        img_url = up_resp.json()['image_url']
+
+        mat_resp = self.client.post(
+            '/product-materials',
+            headers=self._bearer(rw_token),
+            json={
+                'title': '外部脚本发布素材',
+                'description': '自动同步描述',
+                'price': '59.00',
+                'images': [img_url],
+                'delivery_method': '包邮',
+            },
+        )
+        self.assertEqual(mat_resp.status_code, 200, mat_resp.text)
+        mat_id = mat_resp.json()['material']['id']
+
+        with mock.patch.object(
+            self.server,
+            '_publish_product_to_account',
+            new=mock.AsyncMock(return_value={
+                'success': True,
+                'published_item_id': '99001122',
+                'item_url': 'https://www.goofish.com/item?id=99001122',
+                'log_id': 1,
+            }),
+        ) as mocked_pub:
+            pub_resp = self.client.post(
+                '/product-publish',
+                headers=self._bearer(rw_token),
+                json={
+                    'account_id': 'admin_acc_1',
+                    'title': '外部脚本发布商品',
+                    'description': '商品详情',
+                    'price': '59.00',
+                    'images': [img_url],
+                    'delivery_method': '包邮',
+                },
+            )
+            self.assertEqual(pub_resp.status_code, 200, pub_resp.text)
+            self.assertEqual(pub_resp.json()['published_item_id'], '99001122')
+            mocked_pub.assert_awaited_once()
+
+        self.assertEqual(
+            self.client.delete(f'/product-materials/{mat_id}', headers=self._bearer(rw_token)).status_code,
+            200,
+        )
+
+        # 5) 吊销后立即失效
+        self.assertEqual(
+            self.client.post(f'/api/external-tokens/{ro_id}/revoke', headers=self._bearer(self.luna_session)).status_code,
+            200,
+        )
+        self.assertEqual(
+            self.client.post(f'/api/external-tokens/{rw_id}/revoke', headers=self._bearer(self.admin_session)).status_code,
+            200,
+        )
+        self.assertEqual(self.client.get('/publish-logs/stats', headers=self._bearer(ro_token)).status_code, 401)
+        self.assertEqual(self.client.get('/api/external/token-info', headers=self._bearer(rw_token)).status_code, 401)
+
+    def test_frontend_publish_manage_helpers_xss_and_utc8_time(self):
+        """前端 pmStatusBadge、pmFormatTime 与 pmFormatItemIdCell 转义与 UTC+8 转换验证。"""
+        node_script = r"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync(process.argv[1], 'utf8');
+
+function extractFn(name) {
+  const start = src.indexOf(`function ${name}(`);
+  if (start < 0) throw new Error(`missing function ${name}`);
+  let i = src.indexOf('{', start);
+  let depth = 0;
+  for (; i < src.length; i++) {
+    if (src[i] === '{') depth++;
+    else if (src[i] === '}') {
+      depth--;
+      if (depth === 0) return src.slice(start, i + 1);
+    }
+  }
+  throw new Error(`unterminated function ${name}`);
+}
+
+const sandbox = { window: { location: { origin: 'https://panel.example.test' } }, URL };
+vm.createContext(sandbox);
+vm.runInContext(
+  extractFn('escapeHtml') + '\n' +
+  extractFn('sanitizeExternalUrl') + '\n' +
+  extractFn('pmStatusText') + '\n' +
+  extractFn('pmStatusBadge') + '\n' +
+  extractFn('pmFormatTime') + '\n' +
+  extractFn('pmFormatItemIdCell'),
+  sandbox
+);
+
+const xssBadge = sandbox.pmStatusBadge('<img src=x onerror=alert(1)>');
+if (xssBadge.includes('<img')) {
+  throw new Error('XSS leaked in pmStatusBadge: ' + xssBadge);
+}
+const bjTime = sandbox.pmFormatTime('2026-12-17 05:25:00');
+if (bjTime !== '2026-12-17 13:25') {
+  throw new Error('UTC+8 conversion mismatch: ' + bjTime);
+}
+const badLinkCell = sandbox.pmFormatItemIdCell({ item_id: '12345', item_url: 'javascript:alert(1)' });
+if (badLinkCell.includes('javascript:') || badLinkCell.includes('<a ')) {
+  throw new Error('unsafe item_url not blocked: ' + badLinkCell);
+}
+const okLinkCell = sandbox.pmFormatItemIdCell({ item_id: '12345', item_url: 'https://www.goofish.com/item?id=12345' });
+if (!okLinkCell.includes('href="https://www.goofish.com/item?id=12345"')) {
+  throw new Error('valid item_url not rendered: ' + okLinkCell);
+}
+console.log('PM_FRONTEND_OK');
+"""
+        proc = subprocess.run(
+            ['node', '-e', node_script, str(self.repo_root / 'static' / 'js' / 'app.js')],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
+        self.assertIn('PM_FRONTEND_OK', proc.stdout)
+
+
+if __name__ == '__main__':
+    unittest.main()

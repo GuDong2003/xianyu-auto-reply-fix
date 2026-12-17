@@ -799,6 +799,7 @@
   border-radius: 8px;
   cursor: default;
   transition: all 0.2s ease;
+  flex-shrink: 0;
 }
 
 .menu-sort-item:hover {

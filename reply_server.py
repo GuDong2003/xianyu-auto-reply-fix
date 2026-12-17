@@ -1096,22 +1096,37 @@ def generate_token() -> str:
 
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
-    """验证token并返回用户信息"""
+    """验证token并返回用户信息（兼容会话 token 与长期 API Token）"""
     if not credentials:
         return None
 
     token = credentials.credentials
-    if token not in SESSION_TOKENS:
-        return None
+    if token in SESSION_TOKENS:
+        token_data = SESSION_TOKENS[token]
 
-    token_data = SESSION_TOKENS[token]
+        # 检查token是否过期
+        if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
+            del SESSION_TOKENS[token]
+            return None
 
-    # 检查token是否过期
-    if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
-        del SESSION_TOKENS[token]
-        return None
+        return token_data
 
-    return token_data
+    # 长期 API Token（api_tokens 表，绑定生成它的用户，角色随该用户）
+    try:
+        api_user_id = db_manager.get_user_id_by_api_token(token)
+        if api_user_id is not None:
+            user = db_manager.get_user_by_id(api_user_id)
+            if user:
+                return {
+                    'user_id': user['id'],
+                    'username': user['username'],
+                    'is_admin': bool(user.get('is_admin')),
+                    'timestamp': time.time(),
+                }
+    except Exception as e:
+        logger.warning(f"API Token 校验失败: {e}")
+
+    return None
 
 
 def verify_admin_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Dict[str, Any]:
@@ -1988,6 +2003,19 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
                              current_user:Dict[str,Any]=Depends(get_current_user)):
     from utils.login_audit import LoginAuditStore
     return LoginAuditStore(db_manager).list_accounts(current_user['user_id'],page,page_size,success,keyword)
+
+
+# API Token 查询/生成（当前登录用户，角色随用户）
+@app.get('/api-token')
+def get_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
+    token = db_manager.get_api_token_by_user(current_user['user_id']) or ''
+    return {"success": True, "token": token, "configured": bool(token)}
+
+
+@app.post('/api-token/generate')
+def generate_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
+    token = db_manager.create_api_token(current_user['user_id'])
+    return {"success": True, "token": token}
 
 
 # 验证token接口
@@ -11393,6 +11421,25 @@ def delete_product_material(
     if not db_manager.delete_product_material(material_id, current_user['user_id']):
         raise HTTPException(status_code=404, detail="商品素材不存在")
     return {"success": True, "message": "商品素材删除成功"}
+
+
+@app.get("/publish-logs/stats")
+def get_publish_logs_stats(
+    account_id: Optional[str] = None,
+    days: int = 7,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """发布记录统计：按账号/状态/日期聚合。"""
+    if account_id:
+        _ensure_cookie_access(account_id, current_user)
+    return {
+        "success": True,
+        **db_manager.get_publish_logs_stats(
+            user_id=current_user['user_id'],
+            account_id=account_id,
+            days=days,
+        ),
+    }
 
 
 @app.get("/publish-logs")

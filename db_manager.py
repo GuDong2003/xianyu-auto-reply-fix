@@ -316,6 +316,15 @@ class DBManager:
             )
             ''')
 
+            # 创建 API Token 表（每个用户一个长期 token，第三方程序调用用）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+
             # 创建图形验证码表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS captcha_codes (
@@ -8044,6 +8053,46 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取所有用户失败: {e}")
                 return []
 
+    def create_api_token(self, user_id: int) -> Optional[str]:
+        """为用户生成/重置 API Token（每个用户一个），返回 token。"""
+        import secrets
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
+                cursor.execute("INSERT INTO api_tokens (token, user_id) VALUES (?, ?)", (token, user_id))
+                self.conn.commit()
+                return token
+            except Exception as e:
+                logger.error(f"生成 API Token 失败: {e}")
+                self.conn.rollback()
+                return None
+
+    def get_api_token_by_user(self, user_id: int) -> Optional[str]:
+        """查询用户的 API Token。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "SELECT token FROM api_tokens WHERE user_id = ?", (user_id,))
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"查询 API Token 失败: {e}")
+                return None
+
+    def get_user_id_by_api_token(self, token: str) -> Optional[int]:
+        """根据 API Token 查 user_id。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "SELECT user_id FROM api_tokens WHERE token = ?", (token,))
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"校验 API Token 失败: {e}")
+                return None
+
     def get_user_by_id(self, user_id: int):
         """根据ID获取用户信息"""
         with self.lock:
@@ -11477,6 +11526,34 @@ Cookie数量: {cookie_count}
             except Exception as e:
                 logger.error(f"查询商品发布日志失败: {e}")
                 return {'list': [], 'total': 0, 'page': page, 'page_size': page_size, 'total_pages': 0}
+
+    def get_publish_logs_stats(self, user_id: int = None, account_id: str = None, days: int = 7) -> Dict[str, Any]:
+        """发布记录统计：按账号/状态/日期聚合。"""
+        with self.lock:
+            try:
+                conditions = []
+                params = []
+                if user_id is not None:
+                    conditions.append('user_id = ?')
+                    params.append(user_id)
+                if account_id:
+                    conditions.append('account_id = ?')
+                    params.append(account_id)
+                where = f"WHERE {' AND '.join(conditions)}" if conditions else ''
+                cursor = self.conn.cursor()
+                cursor.execute(f"SELECT account_id, COUNT(*) FROM publish_logs {where} GROUP BY account_id", tuple(params))
+                by_account = [{'account_id': r[0], 'count': r[1]} for r in cursor.fetchall()]
+                cursor.execute(f"SELECT status, COUNT(*) FROM publish_logs {where} GROUP BY status", tuple(params))
+                by_status = [{'status': r[0], 'count': r[1]} for r in cursor.fetchall()]
+                safe_days = max(1, int(days or 7))
+                cursor.execute(
+                    f"SELECT substr(created_at,1,10) d, COUNT(*) FROM publish_logs {where} AND created_at >= datetime('now', ?) GROUP BY d ORDER BY d",
+                    tuple(params + [f'-{safe_days} days']))
+                by_date = [{'date': r[0], 'count': r[1]} for r in cursor.fetchall()]
+                return {'by_account': by_account, 'by_status': by_status, 'by_date': by_date}
+            except Exception as e:
+                logger.error(f"查询发布日志统计失败: {e}")
+                return {'by_account': [], 'by_status': [], 'by_date': []}
 
     def get_publish_batch_status(self, batch_id: str, user_id: int) -> Dict[str, Any]:
         """查询批量发布状态。"""

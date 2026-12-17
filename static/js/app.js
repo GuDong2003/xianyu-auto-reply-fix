@@ -183,6 +183,9 @@ function showSection(sectionName) {
     case 'item-publish':    // 【商品发布菜单】
         loadItemPublish();
         break;
+    case 'publish-manage':  // 【发布管理菜单】
+        loadPublishManage(1);
+        break;
     case 'items':           // 【商品管理菜单】
         loadItems();
         initItemsSearch(); // 确保搜索功能已初始化
@@ -217,6 +220,7 @@ function showSection(sectionName) {
     case 'system-settings':    // 【系统设置菜单】
         loadSystemSettings();
         initMenuManagement();
+        loadApiToken();
         break;
     case 'logs':            // 【日志管理菜单】
         // 自动加载系统日志
@@ -10900,6 +10904,7 @@ const DEFAULT_MENU_ITEMS = [
     { id: 'dashboard', name: '仪表盘', icon: 'bi-speedometer2', required: true },
     { id: 'accounts', name: '账号管理', icon: 'bi-person-circle', required: false },
     { id: 'item-publish', name: '商品发布', icon: 'bi-bag-plus', required: false },
+    { id: 'publish-manage', name: '发布管理', icon: 'bi-clipboard-data', required: false },
     { id: 'items', name: '商品管理', icon: 'bi-box-seam', required: false },
     { id: 'orders', name: '订单管理', icon: 'bi-receipt-cutoff', required: false },
     { id: 'auto-reply', name: '自动回复', icon: 'bi-chat-left-text', required: false },
@@ -24422,3 +24427,194 @@ async function savePolishSchedule() {
         console.error('保存定时擦亮设置失败:', error);
     }
 }
+let pmPage = 1;
+let pmTotalPages = 1;
+let pmAccountChart = null;
+let pmStatusChart = null;
+let pmTrendChart = null;
+
+function pmStatusText(status) {
+    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中' }[status] || (status || '-');
+}
+
+function pmStatusBadge(status) {
+    const map = { success: 'success', failed: 'danger', pending: 'secondary', publishing: 'warning' };
+    const cls = map[status] || 'secondary';
+    return `<span class="badge bg-${cls}">${pmStatusText(status)}</span>`;
+}
+
+function pmFormatTime(utcStr) {
+    if (!utcStr) return '-';
+    const s = String(utcStr);
+    const d = new Date(s.replace(' ', 'T') + 'Z');
+    if (isNaN(d.getTime())) return s.slice(0, 16);
+    // 后端存 UTC，转北京时间（UTC+8）
+    const local = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}`;
+}
+
+function updatePmPageButtons() {
+    const prev = document.getElementById('pmPrevBtn');
+    const next = document.getElementById('pmNextBtn');
+    if (prev) prev.disabled = pmPage <= 1;
+    if (next) next.disabled = pmPage >= pmTotalPages;
+}
+
+async function loadPublishManage(page) {
+    if (page < 1) page = 1;
+    pmPage = page;
+    // 填充账号下拉（首次）
+    await ensurePmAccountOptions();
+    const accountId = document.getElementById('pmAccountFilter').value || '';
+    const status = document.getElementById('pmStatusFilter').value || '';
+    const params = new URLSearchParams({ page: page, page_size: 20 });
+    if (accountId) params.set('account_id', accountId);
+    if (status) params.set('status', status);
+    try {
+        const data = await requestItemPublishJson('/publish-logs?' + params.toString());
+        const logs = data.list || [];
+        const totalPages = data.total_pages || 0;
+        pmTotalPages = totalPages || 1;
+        // 页码超出范围（如筛选后总页数变少），钳制到最后一页
+        if (page > pmTotalPages) {
+            return loadPublishManage(pmTotalPages);
+        }
+        document.getElementById('pmPageInfo').textContent = `第 ${page} / ${pmTotalPages} 页 · 共 ${data.total || 0} 条`;
+        const tbody = document.getElementById('pmLogTable');
+        if (!logs.length) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-muted text-center">暂无发布记录</td></tr>';
+        } else {
+            tbody.innerHTML = logs.map(l => `
+                <tr>
+                    <td>${escapeHtml(l.account_id || '-')}</td>
+                    <td title="${escapeHtml(l.title || '')}">${escapeHtml((l.title || '未命名').slice(0, 30))}</td>
+                    <td>${pmStatusBadge(l.status)}</td>
+                    <td class="text-nowrap">${escapeHtml(pmFormatTime(l.updated_at || l.created_at))}</td>
+                    <td>${escapeHtml(l.item_id || '-')}</td>
+                    <td class="small text-danger" title="${escapeHtml(l.error_message || '')}">${escapeHtml((l.error_message || '').slice(0, 40))}</td>
+                </tr>`).join('');
+        }
+        await loadPublishManageStats(accountId);
+        updatePmPageButtons();
+    } catch (e) {
+        console.error('加载发布记录失败:', e);
+        document.getElementById('pmLogTable').innerHTML = '<tr><td colspan="6" class="text-danger text-center">加载失败</td></tr>';
+    }
+}
+
+async function ensurePmAccountOptions() {
+    const sel = document.getElementById('pmAccountFilter');
+    if (!sel || sel.dataset.loaded) return;
+    sel.dataset.loaded = '1';
+    try {
+        const cookies = await requestItemPublishJson('/cookies/details');
+        if (Array.isArray(cookies)) {
+            cookies.forEach(c => {
+                const opt = document.createElement('option');
+                opt.value = c.id || '';
+                opt.textContent = c.id || '';
+                sel.appendChild(opt);
+            });
+        }
+    } catch (e) {
+        console.error('加载账号列表失败:', e);
+    }
+}
+
+async function loadPublishManageStats(accountId) {
+    try {
+        const params = new URLSearchParams({ days: 7 });
+        if (accountId) params.set('account_id', accountId);
+        const data = await requestItemPublishJson('/publish-logs/stats?' + params.toString());
+        renderPmCharts(data);
+    } catch (e) {
+        console.error('加载统计失败:', e);
+    }
+}
+
+function renderPmCharts(data) {
+    const hasData = (data.by_account && data.by_account.length) || (data.by_status && data.by_status.length) || (data.by_date && data.by_date.length);
+    const chartsArea = document.getElementById('pmChartsArea');
+    const emptyHint = document.getElementById('pmChartsEmpty');
+    if (!hasData) {
+        if (chartsArea) chartsArea.style.display = 'none';
+        if (emptyHint) emptyHint.style.display = 'block';
+        return;
+    }
+    if (chartsArea) chartsArea.style.display = '';
+    if (emptyHint) emptyHint.style.display = 'none';
+    const labels = (data.by_account || []).map(x => x.account_id);
+    const counts = (data.by_account || []).map(x => x.count);
+    const statusLabels = (data.by_status || []).map(x => pmStatusText(x.status));
+    const statusCounts = (data.by_status || []).map(x => x.count);
+    const dateLabels = (data.by_date || []).map(x => x.date);
+    const dateCounts = (data.by_date || []).map(x => x.count);
+
+    if (pmAccountChart) pmAccountChart.destroy();
+    const acEl = document.getElementById('pmAccountChart');
+    if (acEl) {
+        pmAccountChart = new Chart(acEl, {
+            type: 'bar',
+            data: { labels: labels, datasets: [{ label: '发布量', data: counts, backgroundColor: 'rgba(0,123,255,0.65)' }] },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } },
+        });
+    }
+    if (pmStatusChart) pmStatusChart.destroy();
+    const stEl = document.getElementById('pmStatusChart');
+    if (stEl) {
+        pmStatusChart = new Chart(stEl, {
+            type: 'doughnut',
+            data: { labels: statusLabels, datasets: [{ data: statusCounts, backgroundColor: ['#198754', '#dc3545', '#6c757d', '#ffc107'] }] },
+            options: { responsive: true, maintainAspectRatio: false },
+        });
+    }
+    if (pmTrendChart) pmTrendChart.destroy();
+    const trEl = document.getElementById('pmTrendChart');
+    if (trEl) {
+        pmTrendChart = new Chart(trEl, {
+            type: 'line',
+            data: { labels: dateLabels, datasets: [{ label: '发布量', data: dateCounts, borderColor: '#007bff', fill: false, tension: 0.2 }] },
+            options: { responsive: true, maintainAspectRatio: false, plugins: { legend: { display: false } } },
+        });
+    }
+}
+
+
+// ==================== API Token 管理 ====================
+async function loadApiToken() {
+    const el = document.getElementById('apiTokenDisplay');
+    if (!el) return;
+    try {
+        const data = await requestItemPublishJson('/api-token');
+        el.value = data.token || '';
+    } catch (e) {
+        console.error('加载 API Token 失败:', e);
+    }
+}
+
+async function generateApiToken() {
+    if (!confirm('生成新 Token 后，旧 Token 立即失效。确定继续？')) return;
+    try {
+        const data = await requestItemPublishJson('/api-token/generate', { method: 'POST' });
+        const el = document.getElementById('apiTokenDisplay');
+        if (el) el.value = data.token || '';
+        showToast('API Token 已生成', 'success');
+    } catch (e) {
+        console.error('生成 API Token 失败:', e);
+        showToast('生成失败', 'danger');
+    }
+}
+
+function copyApiToken() {
+    const el = document.getElementById('apiTokenDisplay');
+    if (!el || !el.value) { showToast('暂无 Token 可复制', 'warning'); return; }
+    navigator.clipboard.writeText(el.value).then(() => {
+        showToast('已复制到剪贴板', 'success');
+    }).catch(() => {
+        el.select();
+        document.execCommand('copy');
+        showToast('已复制到剪贴板', 'success');
+    });
+}
+

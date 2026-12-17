@@ -1150,6 +1150,56 @@ def require_admin(current_user: Dict[str, Any] = Depends(get_current_user)) -> D
     return current_user
 
 
+class CreateExternalTokenRequest(BaseModel):
+    name: str
+    scopes: Optional[List[str]] = None
+
+
+class ExternalDeliverOrderRequest(BaseModel):
+    idempotency_key: str
+    delivery_request_id: Optional[str] = None
+    delivery_token: Optional[str] = None
+
+
+class ResolveExternalReviewRequest(BaseModel):
+    note: Optional[str] = None
+
+
+def _extract_raw_external_token(request: Request, credentials: Optional[HTTPAuthorizationCredentials]) -> Optional[str]:
+    header_token = (request.headers.get('X-API-Token') or '').strip()
+    if header_token:
+        return header_token
+    if credentials and credentials.credentials:
+        return credentials.credentials.strip()
+    return None
+
+
+def require_external_token(required_scope: str):
+    """独立外部 API Token 鉴权依赖（与 Web 登录会话 SESSION_TOKENS 完全隔离，强制最小权限）。"""
+    def _dependency(
+        request: Request,
+        credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    ) -> Dict[str, Any]:
+        from db_manager import db_manager
+        from utils.external_delivery import token_has_scope
+
+        raw_token = _extract_raw_external_token(request, credentials)
+        if not raw_token:
+            raise HTTPException(status_code=401, detail="缺少外部授权 API Token")
+
+        client_ip = request.client.host if request.client else None
+        token_info = db_manager.verify_external_api_token(raw_token, client_ip=client_ip)
+        if not token_info:
+            raise HTTPException(status_code=401, detail="外部授权 API Token 无效或已吊销")
+
+        if not token_has_scope(token_info, required_scope):
+            raise HTTPException(status_code=403, detail=f"外部授权 API Token 缺少所需权限: {required_scope}")
+
+        return token_info
+
+    return _dependency
+
+
 def log_with_user(level: str, message: str, user_info: Dict[str, Any] = None):
     """带用户信息的日志记录"""
     prefix = get_user_log_prefix(user_info)
@@ -1376,12 +1426,16 @@ async def log_requests(request, call_next):
         # 从请求头中获取Authorization
         auth_header = request.headers.get("Authorization")
         if auth_header and auth_header.startswith("Bearer "):
-            token = auth_header.split(" ")[1]
+            token = auth_header.split(" ", 1)[1].strip()
             if token in SESSION_TOKENS:
                 token_data = SESSION_TOKENS[token]
                 # 检查token是否过期
                 if time.time() - token_data['timestamp'] <= TOKEN_EXPIRE_TIME:
                     user_info = f"【{token_data['username']}#{token_data['user_id']}】"
+            elif token.startswith("xyext_"):
+                user_info = "【外部Token】"
+        elif request.headers.get("X-API-Token"):
+            user_info = "【外部Token】"
     except Exception:
         pass
 
@@ -10268,9 +10322,12 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
-            user_id=user_id
+            user_id=user_id,
+            trigger_mode=rule_data.get('trigger_mode', 'auto'),
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -10312,12 +10369,15 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
-            user_id=user_id
+            user_id=user_id,
+            trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
         )
         if success:
             return {"message": "发货规则更新成功"}
         else:
             raise HTTPException(status_code=404, detail="发货规则不存在")
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
     except HTTPException:
         raise
     except Exception as e:
@@ -15446,13 +15506,17 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         order_id=order_id,
                         send_user_id=buyer_id,
                         include_meta=True,
-                        delivery_unit_index=unit_index
+                        delivery_unit_index=unit_index,
+                        delivery_trigger='manual',
+                        expected_quantity=expected_quantity,
                     )
 
                     if isinstance(delivery_result, dict):
                         delivery_content = delivery_result.get('content')
                         delivery_steps = delivery_result.get('delivery_steps') or []
                         delivery_success = bool(delivery_result.get('success') and delivery_content)
+                        delivery_outcome = delivery_result.get('outcome')
+                        delivery_error_code = delivery_result.get('error_code')
                         rule_id = delivery_result.get('rule_id')
                         rule_keyword = delivery_result.get('rule_keyword')
                         card_type = delivery_result.get('card_type')
@@ -15470,6 +15534,8 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         delivery_content = delivery_result
                         delivery_steps = []
                         delivery_success = bool(delivery_content)
+                        delivery_outcome = 'ok' if delivery_success else 'failed'
+                        delivery_error_code = None
                         rule_id = None
                         rule_keyword = None
                         card_type = None
@@ -15534,6 +15600,14 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                         })
                     else:
                         fail_reason = failure_reason or f"第 {unit_index} 个发货单元未匹配到发货规则，请检查卡券和发货规则配置"
+                        if delivery_outcome == 'blocked_trigger':
+                            log_status = 'skipped'
+                        elif delivery_outcome == 'pending':
+                            log_status = 'pending'
+                        elif delivery_outcome == 'unknown':
+                            log_status = 'unknown'
+                        else:
+                            log_status = 'failed'
                         db_manager.create_delivery_log(
                             user_id=user_id,
                             cookie_id=cookie_id,
@@ -15546,10 +15620,17 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
                             card_type=card_type,
                             match_mode=match_mode,
                             channel='manual',
-                            status='failed',
+                            status=log_status,
                             reason=format_delivery_reason(fail_reason, order_spec_mode, rule_spec_mode, item_config_mode)
                         )
-                        unit_results.append({'unit_index': unit_index, 'status': 'failed', 'error': fail_reason})
+                        unit_results.append({
+                            'unit_index': unit_index,
+                            'status': delivery_outcome or 'failed',
+                            'error_code': delivery_error_code,
+                            'error': fail_reason,
+                        })
+                        if delivery_outcome in {'blocked_trigger', 'pending', 'unknown'}:
+                            break
 
                 ws = getattr(xianyu_instance, 'ws', None)
                 if ws is not None and getattr(ws, 'closed', False):
@@ -15755,7 +15836,38 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
 
                 finalized_now = [r for r in unit_results if r.get('status') == 'finalized']
                 pending_finalize_now = [r for r in unit_results if r.get('status') == 'pending_finalize']
+                blocked_now = [r for r in unit_results if r.get('status') == 'blocked_trigger']
+                pending_now = [r for r in unit_results if r.get('status') == 'pending']
+                unknown_now = [r for r in unit_results if r.get('status') == 'unknown']
                 failed_now = [r for r in unit_results if r.get('status') == 'failed']
+
+                if not finalized_now and finalize_completed_units == 0 and not pending_finalize_now:
+                    if blocked_now:
+                        return {
+                            "success": False,
+                            "delivered": False,
+                            "blocked": True,
+                            "error_code": blocked_now[0].get('error_code') or 'TRIGGER_NOT_ALLOWED',
+                            "message": blocked_now[0].get('error') or "当前发货规则不允许后台手动发货",
+                        }
+                    if pending_now:
+                        return {
+                            "success": False,
+                            "delivered": False,
+                            "pending": True,
+                            "error_code": pending_now[0].get('error_code') or 'DELIVERY_PENDING',
+                            "message": pending_now[0].get('error') or "上游返回等待状态，尚未发货",
+                        }
+                    if unknown_now:
+                        first_unknown_code = unknown_now[0].get('error_code') or 'API_RESULT_UNKNOWN'
+                        return {
+                            "success": False,
+                            "delivered": False,
+                            "blocked": first_unknown_code == 'ORDER_NEEDS_REVIEW',
+                            "requires_manual_review": True,
+                            "error_code": first_unknown_code,
+                            "message": unknown_now[0].get('error') or "第三方卡券接口结果不确定，请先核对上游发卡状态",
+                        }
 
                 message_parts = []
                 if finalize_completed_units > 0:
@@ -15812,6 +15924,1046 @@ async def manual_deliver_order(order_id: str, current_user: Dict[str, Any] = Dep
         import traceback
         logger.error(f"手动发货异常堆栈: {traceback.format_exc()}")
         return {"success": False, "delivered": False, "message": f"发货失败: {str(e)}"}
+
+
+# ==================== 独立外部授权 API Token 管理接口（后台登录态） ====================
+
+
+@app.get('/api/external-tokens')
+def list_external_tokens(current_user: Dict[str, Any] = Depends(get_current_user)):
+    """获取当前用户的外部授权 API Token 列表（不含明文与哈希）。"""
+    from db_manager import db_manager
+    tokens = db_manager.list_external_api_tokens(current_user['user_id'])
+    return {"tokens": tokens}
+
+
+@app.post('/api/external-tokens')
+def create_external_token(
+    payload: CreateExternalTokenRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """创建新的独立外部授权 API Token（明文仅本次响应返回一次）。"""
+    from db_manager import db_manager
+    try:
+        created = db_manager.create_external_api_token(
+            user_id=current_user['user_id'],
+            name=payload.name,
+            scopes=payload.scopes,
+        )
+        return {
+            "success": True,
+            "message": "外部 API Token 创建成功，请立即复制保存，页面关闭后将无法再次查看明文",
+            "token_info": created,
+        }
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"创建外部 API Token 失败: {str(e)}")
+
+
+@app.post('/api/external-tokens/{token_id}/revoke')
+def revoke_external_token(token_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """吊销外部授权 API Token（立即生效）。"""
+    from db_manager import db_manager
+    ok = db_manager.revoke_external_api_token(token_id=token_id, user_id=current_user['user_id'])
+    if not ok:
+        raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    return {"success": True, "message": "外部 API Token 已吊销"}
+
+
+@app.delete('/api/external-tokens/{token_id}')
+def delete_external_token(token_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """删除外部授权 API Token 记录。"""
+    from db_manager import db_manager
+    ok = db_manager.delete_external_api_token(token_id=token_id, user_id=current_user['user_id'])
+    if not ok:
+        raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    return {"success": True, "message": "外部 API Token 已删除"}
+
+
+@app.get('/api/external-delivery-requests')
+def list_external_delivery_requests_admin(
+    order_id: Optional[str] = None,
+    status: Optional[str] = None,
+    only_needs_review: bool = False,
+    limit: int = 50,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """后台查看外部授权发货请求与待核查记录。"""
+    from db_manager import db_manager
+    records = db_manager.list_external_delivery_requests(
+        user_id=current_user['user_id'],
+        order_id=order_id,
+        status=status,
+        only_needs_review=only_needs_review,
+        limit=limit,
+    )
+    return {"requests": records}
+
+
+@app.post('/api/external-delivery-requests/{record_id}/resolve-review')
+def resolve_external_delivery_review_admin(
+    record_id: int,
+    payload: Optional[ResolveExternalReviewRequest] = None,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """管理员核对上游发卡状态后，解除订单的 unknown 待核查锁定。"""
+    from db_manager import db_manager
+    note = payload.note if payload else None
+    updated = db_manager.resolve_external_delivery_review(
+        record_id=record_id,
+        user_id=current_user['user_id'],
+        note=note,
+    )
+    if not updated:
+        raise HTTPException(status_code=404, detail="未找到需要核查放行的外部发货记录")
+    log_with_user(
+        'info',
+        f"已解除外部发货待核查锁定: record_id={record_id}, order_id={updated.get('order_id')}, request_id={updated.get('delivery_request_id')}",
+        current_user,
+    )
+    return {
+        "success": True,
+        "message": "已解除待核查锁定，允许外部系统使用新的 idempotency_key 重新发起发货",
+        "request": updated,
+    }
+
+
+# ==================== 独立外部授权发货与状态查询接口（外部 API Token） ====================
+
+
+def _build_external_delivery_response_payload(
+    record: Dict[str, Any],
+    *,
+    idempotent_replay: bool = False,
+    order_status: Optional[str] = None,
+    delivery_progress: Optional[Dict[str, Any]] = None,
+) -> Dict[str, Any]:
+    status_val = record.get('status') or 'failed'
+    snapshot = record.get('response_snapshot') if isinstance(record.get('response_snapshot'), dict) else {}
+    return {
+        "success": status_val == 'succeeded',
+        "status": status_val,
+        "delivered": bool(record.get('delivered')),
+        "pending": status_val == 'pending',
+        "requires_manual_review": bool(record.get('requires_manual_review')),
+        "idempotent_replay": bool(idempotent_replay),
+        "order_id": record.get('order_id'),
+        "delivery_request_id": record.get('delivery_request_id'),
+        "idempotency_key": record.get('idempotency_key'),
+        "rule_id": record.get('rule_id'),
+        "error_code": record.get('error_code'),
+        "message": record.get('message') or snapshot.get('message') or '',
+        "order_status": order_status if order_status is not None else snapshot.get('order_status'),
+        "delivery_progress": delivery_progress if delivery_progress is not None else snapshot.get('delivery_progress'),
+        "created_at": record.get('created_at'),
+        "updated_at": record.get('updated_at'),
+        "review_resolved_at": record.get('review_resolved_at'),
+    }
+
+
+@app.post('/api/external/orders/{order_id}/deliver')
+async def external_deliver_order(
+    order_id: str,
+    payload: ExternalDeliverOrderRequest,
+    external_auth: Dict[str, Any] = Depends(require_external_token('orders:deliver')),
+):
+    """独立外部授权发货入口：服务端可信标识 external，本地持久化幂等防重与不确定结果保护。"""
+    from db_manager import db_manager
+    import cookie_manager
+    from utils.external_delivery import has_crlf, redact_secret
+
+    user_id = external_auth['user_id']
+    token_id = external_auth['token_id']
+    auth_log_user = {'user_id': user_id, 'username': f"ext:{external_auth['username']}#{token_id}"}
+
+    idempotency_key = str(payload.idempotency_key or '').strip()
+    if not idempotency_key or len(idempotency_key) > 128 or has_crlf(idempotency_key):
+        raise HTTPException(status_code=400, detail="idempotency_key 必填、长度不超过 128 且不可包含换行符")
+
+    delivery_request_id = str(payload.delivery_request_id or '').strip()
+    if not delivery_request_id:
+        delivery_request_id = f"extreq_{secrets.token_hex(12)}"
+    elif len(delivery_request_id) > 128 or has_crlf(delivery_request_id):
+        raise HTTPException(status_code=400, detail="delivery_request_id 长度不超过 128 且不可包含换行符")
+
+    # delivery_token 仅保存在当前请求内存中用于白名单模板透传，绝不落库、绝不入日志
+    delivery_token = payload.delivery_token if payload.delivery_token is not None else None
+    if delivery_token is not None:
+        delivery_token = str(delivery_token).strip()
+        if len(delivery_token) > 4096 or has_crlf(delivery_token):
+            raise HTTPException(status_code=400, detail="delivery_token 格式无效")
+
+    # 1) 本地幂等重放检查（同 idempotency_key 直接返回已有状态，不重复调上游或发消息）
+    existing_by_idem = db_manager.get_external_delivery_request_by_idempotency_key(user_id, idempotency_key)
+    if existing_by_idem:
+        if existing_by_idem.get('order_id') != order_id:
+            return JSONResponse(
+                status_code=409,
+                content={
+                    "success": False,
+                    "status": "failed",
+                    "delivered": False,
+                    "error_code": "IDEMPOTENCY_KEY_ORDER_MISMATCH",
+                    "message": "该 idempotency_key 已绑定到其他订单，请勿跨订单复用",
+                    "idempotency_key": idempotency_key,
+                    "existing_order_id": existing_by_idem.get('order_id'),
+                },
+            )
+        order_now = db_manager.get_order_by_id(order_id) or {}
+        try:
+            qty_now = max(1, int(order_now.get('quantity') or 1))
+        except (TypeError, ValueError):
+            qty_now = 1
+        progress_now = db_manager.get_delivery_progress_summary(order_id, expected_quantity=qty_now)
+        return _build_external_delivery_response_payload(
+            existing_by_idem,
+            idempotent_replay=True,
+            order_status=order_now.get('order_status'),
+            delivery_progress=progress_now,
+        )
+
+    existing_by_req_id = db_manager.get_external_delivery_request_by_request_id(user_id, delivery_request_id)
+    if existing_by_req_id:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "success": False,
+                "status": "failed",
+                "delivered": False,
+                "error_code": "DELIVERY_REQUEST_ID_CONFLICT",
+                "message": "该 delivery_request_id 已被其他幂等请求使用",
+                "delivery_request_id": delivery_request_id,
+            },
+        )
+
+    # 2) 校验订单归属、在线状态与必要字段
+    order = db_manager.get_order_by_id(order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="订单不存在")
+
+    cookie_id = order.get('cookie_id')
+    if not cookie_id:
+        raise HTTPException(status_code=400, detail="订单缺少账号信息")
+
+    cookie_info = db_manager.get_cookie_details(cookie_id)
+    if not cookie_info or cookie_info.get('user_id') != user_id:
+        raise HTTPException(status_code=403, detail="无权操作此订单")
+
+    # 3) 不确定结果（unknown 待核查）保护与并发处理中拦截（换新 idempotency_key 也绝不盲目重领）
+    review_blocker = db_manager.get_unresolved_external_delivery_review(user_id, order_id)
+    if review_blocker:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "success": False,
+                "status": "unknown",
+                "delivered": False,
+                "pending": False,
+                "requires_manual_review": True,
+                "idempotent_replay": False,
+                "order_id": order_id,
+                "delivery_request_id": delivery_request_id,
+                "idempotency_key": idempotency_key,
+                "blocking_request_id": review_blocker.get('delivery_request_id'),
+                "blocking_record_id": review_blocker.get('id'),
+                "error_code": "ORDER_NEEDS_REVIEW",
+                "message": "该订单存在尚未核查放行的不确定结果请求，已阻断重新领卡；请在后台核对上游发卡状态并放行后再试",
+            },
+        )
+
+    processing_blocker = db_manager.get_processing_external_delivery_request(user_id, order_id)
+    if processing_blocker:
+        return JSONResponse(
+            status_code=409,
+            content={
+                "success": False,
+                "status": "processing",
+                "delivered": False,
+                "pending": False,
+                "requires_manual_review": False,
+                "idempotent_replay": False,
+                "order_id": order_id,
+                "delivery_request_id": processing_blocker.get('delivery_request_id'),
+                "idempotency_key": processing_blocker.get('idempotency_key'),
+                "error_code": "ORDER_DELIVERY_IN_PROGRESS",
+                "message": "该订单正在执行外部授权发货中，请稍后通过状态查询接口核对结果",
+            },
+        )
+
+    xianyu_instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None
+    if not xianyu_instance:
+        return JSONResponse(
+            status_code=503,
+            content={
+                "success": False,
+                "status": "failed",
+                "delivered": False,
+                "error_code": "ACCOUNT_OFFLINE",
+                "message": f"账号 {cookie_id} 未运行，请先启动账号后重试",
+                "order_id": order_id,
+            },
+        )
+
+    item_id = order.get('item_id')
+    buyer_id = order.get('buyer_id')
+    if not item_id:
+        raise HTTPException(status_code=400, detail="订单缺少商品信息")
+    if not buyer_id:
+        raise HTTPException(status_code=400, detail="订单缺少买家信息，无法发送消息")
+
+    try:
+        expected_quantity = max(1, int(order.get('quantity') or 1))
+    except (TypeError, ValueError):
+        expected_quantity = 1
+
+    # 4) 原子占坑本地幂等记录（状态 processing）
+    claim = db_manager.create_external_delivery_request(
+        user_id=user_id,
+        order_id=order_id,
+        delivery_request_id=delivery_request_id,
+        idempotency_key=idempotency_key,
+        token_id=token_id,
+        cookie_id=cookie_id,
+        status='processing',
+        message='外部授权发货处理中',
+    )
+    if not claim.get('created'):
+        conflict_record = claim.get('record')
+        if claim.get('conflict_field') == 'idempotency_key' and conflict_record and conflict_record.get('order_id') == order_id:
+            return _build_external_delivery_response_payload(conflict_record, idempotent_replay=True)
+        return JSONResponse(
+            status_code=409,
+            content={
+                "success": False,
+                "status": "failed",
+                "delivered": False,
+                "error_code": "EXTERNAL_REQUEST_CONFLICT",
+                "message": "幂等标识或请求标识冲突，请先查询原请求状态",
+                "order_id": order_id,
+                "idempotency_key": idempotency_key,
+                "delivery_request_id": delivery_request_id,
+            },
+        )
+
+    record_id = claim['record']['id']
+
+    def _finish_request(
+        *,
+        status_val: str,
+        delivered_val: bool,
+        requires_review: bool,
+        error_code: Optional[str],
+        message: str,
+        rule_id_val: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        safe_message = redact_secret(message, delivery_token)
+        order_latest = db_manager.get_order_by_id(order_id) or {}
+        try:
+            qty_latest = max(1, int(order_latest.get('quantity') or expected_quantity))
+        except (TypeError, ValueError):
+            qty_latest = expected_quantity
+        progress_latest = db_manager.get_delivery_progress_summary(order_id, expected_quantity=qty_latest)
+        snapshot = {
+            "order_status": order_latest.get('order_status'),
+            "delivery_progress": progress_latest,
+            "message": safe_message,
+        }
+        updated_record = db_manager.update_external_delivery_request(
+            record_id=record_id,
+            user_id=user_id,
+            status=status_val,
+            cookie_id=cookie_id,
+            rule_id=rule_id_val,
+            error_code=error_code,
+            message=safe_message,
+            delivered=delivered_val,
+            requires_manual_review=requires_review,
+            response_snapshot=snapshot,
+        )
+        return _build_external_delivery_response_payload(
+            updated_record,
+            idempotent_replay=False,
+            order_status=order_latest.get('order_status'),
+            delivery_progress=progress_latest,
+        )
+
+    try:
+        # 黑名单检查
+        blacklist_hit = blacklist_service.is_buyer_blacklisted(
+            user_id=user_id,
+            buyer_id=buyer_id,
+            cookie_id=cookie_id,
+            item_id=item_id,
+        )
+        if blacklist_hit:
+            block_message = _format_blacklist_block_message(blacklist_hit)
+            db_manager.create_delivery_log(
+                user_id=user_id,
+                cookie_id=cookie_id,
+                order_id=order_id,
+                item_id=item_id,
+                buyer_id=buyer_id,
+                buyer_nick=order.get('buyer_nick'),
+                rule_id=None,
+                rule_keyword=None,
+                card_type=None,
+                match_mode='blacklist',
+                channel='external',
+                status='skipped',
+                reason=block_message,
+            )
+            return _finish_request(
+                status_val='failed',
+                delivered_val=False,
+                requires_review=False,
+                error_code='BUYER_BLACKLISTED',
+                message=block_message,
+            )
+
+        item_info = db_manager.get_item_info(cookie_id, item_id)
+        item_title = item_info.get('item_title', '') if item_info else ''
+
+        log_with_user(
+            'info',
+            f"外部授权发货请求开始: order_id={order_id}, request_id={delivery_request_id}, idempotency_key={idempotency_key}",
+            auth_log_user,
+        )
+
+        async def _execute_external_delivery_on_manager_loop():
+            async def _run_locked_external_delivery():
+                from utils.external_delivery import (
+                    EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES,
+                    EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES,
+                )
+
+                # 在订单锁内再次核查是否存在未解除的 unknown 待核查记录，并重新读取最新订单状态
+                locked_review_blocker = db_manager.get_unresolved_external_delivery_review(user_id, order_id)
+                if locked_review_blocker:
+                    finished_payload = _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='ORDER_NEEDS_REVIEW',
+                        message='该订单存在尚未核查放行的不确定结果请求，已阻断重新领卡；请在后台核对上游发卡状态并放行后再试',
+                    )
+                    finished_payload['status'] = 'unknown'
+                    finished_payload['requires_manual_review'] = True
+                    finished_payload['blocking_request_id'] = locked_review_blocker.get('delivery_request_id')
+                    finished_payload['blocking_record_id'] = locked_review_blocker.get('id')
+                    return JSONResponse(status_code=409, content=finished_payload)
+
+                latest_order = db_manager.get_order_by_id(order_id) or order
+                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
+
+                progress_before = xianyu_instance._summarize_delivery_progress(order_id, expected_quantity)
+                pending_finalize_units = list(progress_before.get('pending_finalize_unit_indexes') or [])
+
+                # 独立路径 1：之前已向买家发送消息、仅需补完成平台确认发货（绝不重新拉取卡券或重复发送）
+                finalize_completed = 0
+                if pending_finalize_units:
+                    if normalized_order_status in {'shipped', 'completed'}:
+                        # 平台侧已处于已发货/已完成，直接将本地待收尾记录收敛为已完成，不重复调确认也不重发内容
+                        for unit_index in pending_finalize_units:
+                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
+                            if not pending_meta:
+                                continue
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=pending_meta,
+                                channel='external',
+                                status='finalized',
+                            )
+                            finalize_completed += 1
+                    elif normalized_order_status not in EXTERNAL_FINALIZE_ONLY_ORDER_STATUSES:
+                        status_err = (
+                            f"订单当前状态({normalized_order_status or 'unknown'})处于不可确认发货状态，"
+                            f"已拒绝执行平台补确认"
+                        )
+                        db_manager.create_delivery_log(
+                            user_id=user_id,
+                            cookie_id=cookie_id,
+                            order_id=order_id,
+                            item_id=item_id,
+                            buyer_id=buyer_id,
+                            buyer_nick=latest_order.get('buyer_nick'),
+                            rule_id=None,
+                            rule_keyword=None,
+                            card_type=None,
+                            match_mode='blocked_order_status',
+                            channel='external',
+                            status='skipped',
+                            reason=status_err,
+                        )
+                        return _finish_request(
+                            status_val='failed',
+                            delivered_val=False,
+                            requires_review=False,
+                            error_code='ORDER_STATUS_NOT_DELIVERABLE',
+                            message=status_err,
+                        )
+                    else:
+                        for unit_index in pending_finalize_units:
+                            pending_meta = xianyu_instance._get_pending_delivery_finalization_meta(order_id, unit_index)
+                            if not pending_meta:
+                                continue
+                            finalize_res = await xianyu_instance._finalize_delivery_after_send(
+                                delivery_meta=pending_meta,
+                                order_id=order_id,
+                                item_id=item_id,
+                            )
+                            if not finalize_res.get('success'):
+                                finalize_err = finalize_res.get('error') or f"第 {unit_index} 个单元已发消息但补确认失败"
+                                if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(finalize_err):
+                                    xianyu_instance._mark_delivery_pending_platform_confirm(
+                                        order_id=order_id,
+                                        item_id=item_id,
+                                        buyer_id=buyer_id,
+                                        delivery_meta=pending_meta,
+                                        confirm_error=finalize_err,
+                                        expected_quantity=expected_quantity,
+                                        context="外部授权发货补完成收尾时平台确认失败",
+                                    )
+                                else:
+                                    xianyu_instance._persist_delivery_finalization_state(
+                                        order_id=order_id,
+                                        item_id=item_id,
+                                        buyer_id=buyer_id,
+                                        delivery_meta=pending_meta,
+                                        channel='external',
+                                        status='sent',
+                                        last_error=finalize_err,
+                                    )
+                                return _finish_request(
+                                    status_val='pending_finalize',
+                                    delivered_val=False,
+                                    requires_review=False,
+                                    error_code='PLATFORM_CONFIRM_PENDING',
+                                    message=finalize_err,
+                                    rule_id_val=pending_meta.get('rule_id'),
+                                )
+
+                            xianyu_instance._persist_delivery_finalization_state(
+                                order_id=order_id,
+                                item_id=item_id,
+                                buyer_id=buyer_id,
+                                delivery_meta=pending_meta,
+                                channel='external',
+                                status='finalized',
+                            )
+                            finalize_completed += 1
+
+                if finalize_completed > 0:
+                    progress_after_finalize = xianyu_instance._sync_order_delivery_progress(
+                        order_id=order_id,
+                        cookie_id=cookie_id,
+                        expected_quantity=expected_quantity,
+                        context="外部授权发货补完成收尾成功",
+                    )
+                    publish_order_update_event(order_id, source='external_delivery_finalize')
+                else:
+                    progress_after_finalize = progress_before
+
+                remaining_units = list(progress_after_finalize.get('remaining_unit_indexes') or [])
+                if not remaining_units:
+                    return _finish_request(
+                        status_val='succeeded',
+                        delivered_val=True,
+                        requires_review=False,
+                        error_code=None if finalize_completed > 0 else 'ALREADY_DELIVERED',
+                        message=(
+                            "检测到订单已发送消息，本次已补完成平台确认发货"
+                            if finalize_completed > 0 else
+                            "订单已完成发货（订单级防重生效，未重复领取卡券）"
+                        ),
+                    )
+
+                # 独立路径 2：首次新领卡前置状态白名单校验（仅允许明确已付款待发货 pending_ship 的订单新领卡；
+                # 未付款、取消、退款中、由其他渠道已发货/已完成且无本地发货凭据、状态不明均严禁新领卡）
+                latest_order = db_manager.get_order_by_id(order_id) or latest_order
+                normalized_order_status = db_manager._normalize_order_status(latest_order.get('order_status'))
+                if normalized_order_status not in EXTERNAL_INITIAL_DELIVERABLE_ORDER_STATUSES:
+                    status_block_msg = (
+                        f"订单当前状态({normalized_order_status or 'unknown'})不满足外部首次发货条件，"
+                        f"仅允许已付款待发货(pending_ship)订单领卡发货"
+                    )
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=latest_order.get('buyer_nick'),
+                        rule_id=None,
+                        rule_keyword=None,
+                        card_type=None,
+                        match_mode='blocked_order_status',
+                        channel='external',
+                        status='skipped',
+                        reason=status_block_msg,
+                    )
+                    return _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='ORDER_STATUS_NOT_DELIVERABLE',
+                        message=status_block_msg,
+                    )
+
+                # 调用统一发货引擎：服务端可信传入 delivery_trigger='external' 与受控上下文
+                unit_index = remaining_units[0]
+                delivery_result = await xianyu_instance._auto_delivery(
+                    item_id=item_id,
+                    item_title=item_title,
+                    order_id=order_id,
+                    send_user_id=buyer_id,
+                    include_meta=True,
+                    delivery_unit_index=unit_index,
+                    delivery_trigger='external',
+                    delivery_context={
+                        'delivery_request_id': delivery_request_id,
+                        'idempotency_key': idempotency_key,
+                        'delivery_token': delivery_token,
+                    },
+                    expected_quantity=expected_quantity,
+                )
+
+                if not isinstance(delivery_result, dict):
+                    delivery_result = {
+                        'success': bool(delivery_result),
+                        'outcome': 'ok' if delivery_result else 'failed',
+                        'content': delivery_result if delivery_result else None,
+                    }
+
+                outcome = delivery_result.get('outcome') or ('ok' if delivery_result.get('success') else 'failed')
+                rule_id_val = delivery_result.get('rule_id')
+                rule_keyword = delivery_result.get('rule_keyword')
+                card_type = delivery_result.get('card_type')
+                card_id = delivery_result.get('card_id')
+                match_mode = delivery_result.get('match_mode')
+                err_code = delivery_result.get('error_code')
+                err_msg = delivery_result.get('error') or '外部授权发货失败'
+
+                if outcome == 'pending':
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status='pending',
+                        reason=err_msg,
+                    )
+                    return _finish_request(
+                        status_val='pending',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code=err_code or 'DELIVERY_PENDING',
+                        message=err_msg,
+                        rule_id_val=rule_id_val,
+                    )
+
+                if outcome == 'unknown':
+                    is_existing_review_lock = (err_code == 'ORDER_NEEDS_REVIEW')
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status='unknown',
+                        reason=err_msg,
+                    )
+                    if is_existing_review_lock:
+                        finished_payload = _finish_request(
+                            status_val='failed',
+                            delivered_val=False,
+                            requires_review=False,
+                            error_code='ORDER_NEEDS_REVIEW',
+                            message=err_msg,
+                            rule_id_val=rule_id_val,
+                        )
+                        finished_payload['status'] = 'unknown'
+                        finished_payload['requires_manual_review'] = True
+                        return JSONResponse(status_code=409, content=finished_payload)
+                    return _finish_request(
+                        status_val='unknown',
+                        delivered_val=False,
+                        requires_review=True,
+                        error_code=err_code or 'API_RESULT_UNKNOWN',
+                        message=err_msg,
+                        rule_id_val=rule_id_val,
+                    )
+
+                if outcome != 'ok' or not delivery_result.get('content'):
+                    log_status = 'skipped' if outcome == 'blocked_trigger' else 'failed'
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status=log_status,
+                        reason=err_msg,
+                    )
+                    return _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code=err_code or 'EXTERNAL_DELIVERY_FAILED',
+                        message=err_msg,
+                        rule_id_val=rule_id_val,
+                    )
+
+                delivery_steps = delivery_result.get('delivery_steps') or xianyu_instance._build_delivery_steps(
+                    delivery_result.get('content'),
+                    delivery_result.get('card_description', ''),
+                )
+                rule_meta = {
+                    'success': True,
+                    'rule_id': rule_id_val,
+                    'rule_keyword': rule_keyword,
+                    'card_id': card_id,
+                    'card_type': card_type,
+                    'match_mode': match_mode,
+                    'order_spec_mode': delivery_result.get('order_spec_mode'),
+                    'rule_spec_mode': delivery_result.get('rule_spec_mode'),
+                    'item_config_mode': delivery_result.get('item_config_mode'),
+                    'data_card_pending_consume': delivery_result.get('data_card_pending_consume'),
+                    'data_line': delivery_result.get('data_line'),
+                    'data_reservation_id': delivery_result.get('data_reservation_id'),
+                    'data_reservation_status': delivery_result.get('data_reservation_status'),
+                    'delivery_unit_index': unit_index,
+                }
+                if not delivery_steps:
+                    fail_msg = '发货步骤构建失败'
+                    xianyu_instance._release_data_reservation_if_needed(rule_meta, error=fail_msg)
+                    needs_post_claim_review = card_type in {'api', 'yifan_api'}
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status='unknown' if needs_post_claim_review else 'failed',
+                        reason=fail_msg,
+                    )
+                    return _finish_request(
+                        status_val='unknown' if needs_post_claim_review else 'failed',
+                        delivered_val=False,
+                        requires_review=needs_post_claim_review,
+                        error_code='DELIVERY_STEPS_BUILD_FAILED',
+                        message=fail_msg,
+                        rule_id_val=rule_id_val,
+                    )
+
+                ws = getattr(xianyu_instance, 'ws', None)
+                if ws is not None and getattr(ws, 'closed', False):
+                    ws = None
+                ext_chat_id = buyer_id
+                if ws:
+                    sid = order.get('sid', '')
+                    if sid:
+                        ext_chat_id = sid.replace('@goofish', '')
+
+                try:
+                    if ws:
+                        await xianyu_instance._send_delivery_steps(
+                            ws,
+                            ext_chat_id,
+                            buyer_id,
+                            delivery_steps,
+                            log_prefix=f"外部授权发货 order_id={order_id} req={delivery_request_id}",
+                        )
+                    else:
+                        await xianyu_instance.send_delivery_steps_once(buyer_id, item_id, delivery_steps)
+                except Exception as send_err:
+                    send_err_text = redact_secret(str(send_err), delivery_token)
+                    xianyu_instance._release_data_reservation_if_needed(
+                        rule_meta,
+                        error=f"外部授权发货消息发送失败: {send_err_text}",
+                    )
+                    # API 与亦凡卡券此时上游均已返回卡密或已提交上游订单，消息发送失败进入待核查态防止盲目重复领卡/重复下单
+                    needs_review_after_send = card_type in {'api', 'yifan_api'}
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status='unknown' if needs_review_after_send else 'failed',
+                        reason=f"外部授权发货消息发送失败: {send_err_text}",
+                    )
+                    return _finish_request(
+                        status_val='unknown' if needs_review_after_send else 'failed',
+                        delivered_val=False,
+                        requires_review=needs_review_after_send,
+                        error_code='WS_SEND_FAILED_AFTER_CLAIM' if needs_review_after_send else 'WS_SEND_FAILED',
+                        message=(
+                            f"已从上游获取到卡券内容但发送买家消息失败，已转入待核查防止重复领卡: {send_err_text}"
+                            if needs_review_after_send else
+                            f"外部授权发货消息发送失败: {send_err_text}"
+                        ),
+                        rule_id_val=rule_id_val,
+                    )
+
+                if not xianyu_instance._mark_data_reservation_sent_if_needed(rule_meta):
+                    xianyu_instance._release_data_reservation_if_needed(rule_meta, error='外部发货标记预占已发送失败')
+                    return _finish_request(
+                        status_val='failed',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='DATA_RESERVATION_MARK_FAILED',
+                        message='批量数据预占标记已发送失败',
+                        rule_id_val=rule_id_val,
+                    )
+
+                xianyu_instance._persist_delivery_finalization_state(
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    delivery_meta=rule_meta,
+                    channel='external',
+                    status='sent',
+                )
+
+                finalize_result = await xianyu_instance._finalize_delivery_after_send(
+                    delivery_meta=rule_meta,
+                    order_id=order_id,
+                    item_id=item_id,
+                )
+                if not finalize_result.get('success'):
+                    fin_err = finalize_result.get('error') or '消息已发送但平台确认发货或收尾失败'
+                    if hasattr(xianyu_instance, '_is_platform_confirm_failure_error') and xianyu_instance._is_platform_confirm_failure_error(fin_err):
+                        xianyu_instance._mark_delivery_pending_platform_confirm(
+                            order_id=order_id,
+                            item_id=item_id,
+                            buyer_id=buyer_id,
+                            delivery_meta=rule_meta,
+                            confirm_error=fin_err,
+                            expected_quantity=expected_quantity,
+                            context="外部授权发货发送成功后平台确认失败",
+                        )
+                    else:
+                        xianyu_instance._persist_delivery_finalization_state(
+                            order_id=order_id,
+                            item_id=item_id,
+                            buyer_id=buyer_id,
+                            delivery_meta=rule_meta,
+                            channel='external',
+                            status='sent',
+                            last_error=fin_err,
+                        )
+                    db_manager.create_delivery_log(
+                        user_id=user_id,
+                        cookie_id=cookie_id,
+                        order_id=order_id,
+                        item_id=item_id,
+                        buyer_id=buyer_id,
+                        buyer_nick=order.get('buyer_nick'),
+                        rule_id=rule_id_val,
+                        rule_keyword=rule_keyword,
+                        card_type=card_type,
+                        match_mode=match_mode,
+                        channel='external',
+                        status='failed',
+                        reason=fin_err,
+                    )
+                    publish_order_update_event(order_id, source='external_delivery_pending_finalize')
+                    return _finish_request(
+                        status_val='pending_finalize',
+                        delivered_val=False,
+                        requires_review=False,
+                        error_code='PLATFORM_CONFIRM_PENDING',
+                        message=fin_err,
+                        rule_id_val=rule_id_val,
+                    )
+
+                xianyu_instance._persist_delivery_finalization_state(
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    delivery_meta=rule_meta,
+                    channel='external',
+                    status='finalized',
+                )
+                xianyu_instance._sync_order_delivery_progress(
+                    order_id=order_id,
+                    cookie_id=cookie_id,
+                    expected_quantity=expected_quantity,
+                    context="外部授权发货成功",
+                )
+                publish_order_update_event(order_id, source='external_delivery')
+                db_manager.create_delivery_log(
+                    user_id=user_id,
+                    cookie_id=cookie_id,
+                    order_id=order_id,
+                    item_id=item_id,
+                    buyer_id=buyer_id,
+                    buyer_nick=order.get('buyer_nick'),
+                    rule_id=rule_id_val,
+                    rule_keyword=rule_keyword,
+                    card_type=card_type,
+                    match_mode=match_mode,
+                    channel='external',
+                    status='success',
+                    reason=f'外部授权发货成功 (request_id={delivery_request_id})',
+                )
+                return _finish_request(
+                    status_val='succeeded',
+                    delivered_val=True,
+                    requires_review=False,
+                    error_code=None,
+                    message='外部授权发货成功，已完成消息发送与平台确认发货',
+                    rule_id_val=rule_id_val,
+                )
+
+            try:
+                if hasattr(xianyu_instance, '_acquire_order_lock'):
+                    async with xianyu_instance._acquire_order_lock(order_id, timeout=45.0):
+                        return await _run_locked_external_delivery()
+                return await _run_locked_external_delivery()
+            except asyncio.TimeoutError:
+                return _finish_request(
+                    status_val='failed',
+                    delivered_val=False,
+                    requires_review=False,
+                    error_code='ORDER_LOCK_TIMEOUT',
+                    message='订单正在其他发货流程中，获取订单锁超时，请先查询状态后再决定是否重试',
+                )
+
+        return await _run_live_instance_on_manager_loop(
+            cookie_id,
+            _execute_external_delivery_on_manager_loop,
+            timeout=None,
+        )
+    except HTTPException:
+        raise
+    except Exception as exc:
+        safe_exc = redact_secret(str(exc), delivery_token)
+        log_with_user('error', f"外部授权发货异常: order_id={order_id}, request_id={delivery_request_id}, err={safe_exc}", auth_log_user)
+        return _finish_request(
+            status_val='unknown',
+            delivered_val=False,
+            requires_review=True,
+            error_code='EXTERNAL_DELIVERY_EXCEPTION',
+            message=f"外部授权发货处理异常，结果不确定已转入待核查: {safe_exc}",
+        )
+
+
+@app.get('/api/external/orders/{order_id}/delivery-status')
+def get_external_order_delivery_status(
+    order_id: str,
+    external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
+):
+    """外部最小权限查询接口：按订单号查询当前发货状态、进度与外部请求历史。"""
+    from db_manager import db_manager
+
+    user_id = external_auth['user_id']
+    order = db_manager.get_order_by_id(order_id)
+    if not order:
+        raise HTTPException(status_code=404, detail="订单不存在")
+
+    cookie_id = order.get('cookie_id')
+    cookie_info = db_manager.get_cookie_details(cookie_id) if cookie_id else None
+    if not cookie_info or cookie_info.get('user_id') != user_id:
+        raise HTTPException(status_code=403, detail="无权查询此订单")
+
+    try:
+        expected_quantity = max(1, int(order.get('quantity') or 1))
+    except (TypeError, ValueError):
+        expected_quantity = 1
+
+    progress = db_manager.get_delivery_progress_summary(order_id, expected_quantity=expected_quantity)
+    requests_list = db_manager.list_external_delivery_requests(user_id=user_id, order_id=order_id, limit=20)
+    review_blocker = db_manager.get_unresolved_external_delivery_review(user_id=user_id, order_id=order_id)
+
+    return {
+        "success": True,
+        "order_id": order_id,
+        "item_id": order.get('item_id'),
+        "order_status": order.get('order_status'),
+        "quantity": expected_quantity,
+        "requires_manual_review": bool(review_blocker),
+        "blocking_request_id": review_blocker.get('delivery_request_id') if review_blocker else None,
+        "delivery_progress": progress,
+        "latest_request": (
+            _build_external_delivery_response_payload(
+                requests_list[0],
+                order_status=order.get('order_status'),
+                delivery_progress=progress,
+            )
+            if requests_list else None
+        ),
+        "requests": [
+            _build_external_delivery_response_payload(
+                rec,
+                order_status=order.get('order_status'),
+                delivery_progress=progress,
+            )
+            for rec in requests_list
+        ],
+    }
+
+
+@app.get('/api/external/delivery-requests/{delivery_request_id}')
+def get_external_delivery_request_status(
+    delivery_request_id: str,
+    external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
+):
+    """外部最小权限查询接口：按 delivery_request_id 查询单次外部发货请求结果。"""
+    from db_manager import db_manager
+
+    user_id = external_auth['user_id']
+    record = db_manager.get_external_delivery_request_by_request_id(user_id, delivery_request_id)
+    if not record:
+        raise HTTPException(status_code=404, detail="外部发货请求记录不存在")
+
+    order_id = record.get('order_id')
+    order = db_manager.get_order_by_id(order_id) if order_id else None
+    try:
+        expected_quantity = max(1, int((order or {}).get('quantity') or 1))
+    except (TypeError, ValueError):
+        expected_quantity = 1
+    progress = db_manager.get_delivery_progress_summary(order_id, expected_quantity=expected_quantity) if order_id else None
+
+    return _build_external_delivery_response_payload(
+        record,
+        order_status=(order or {}).get('order_status'),
+        delivery_progress=progress,
+    )
 
 
 @app.post('/api/orders/{order_id}/refresh')

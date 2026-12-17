@@ -664,6 +664,7 @@ class DBManager:
                 card_id INTEGER NOT NULL,
                 delivery_count INTEGER DEFAULT 1,
                 enabled BOOLEAN DEFAULT TRUE,
+                trigger_mode TEXT NOT NULL DEFAULT 'auto',
                 description TEXT,
                 delivery_times INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -742,6 +743,67 @@ class DBManager:
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_data_card_reservations_card_status ON data_card_reservations(card_id, status)")
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_data_card_reservations_order_status ON data_card_reservations(order_id, status)")
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_data_card_reservations_card_order_unit ON data_card_reservations(card_id, order_id, unit_index)")
+
+            # 创建独立外部授权 API Token 表（数据库仅存 SHA-256 哈希，不存明文）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS external_api_tokens (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                name TEXT NOT NULL,
+                token_prefix TEXT NOT NULL,
+                token_hash TEXT NOT NULL UNIQUE,
+                scopes TEXT NOT NULL DEFAULT 'orders:deliver,orders:read',
+                status TEXT NOT NULL DEFAULT 'active',
+                last_used_at TIMESTAMP,
+                last_used_ip TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                revoked_at TIMESTAMP,
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_external_api_tokens_user_status ON external_api_tokens(user_id, status)")
+
+            # 创建外部授权发货请求与本地幂等防重表（绝不存储 delivery_token 明文或卡密正文）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS external_delivery_requests (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                cookie_id TEXT,
+                order_id TEXT NOT NULL,
+                delivery_request_id TEXT NOT NULL,
+                idempotency_key TEXT NOT NULL,
+                token_id INTEGER,
+                rule_id INTEGER,
+                status TEXT NOT NULL DEFAULT 'processing',
+                error_code TEXT,
+                message TEXT,
+                delivered BOOLEAN DEFAULT FALSE,
+                requires_manual_review BOOLEAN DEFAULT FALSE,
+                review_resolved_at TIMESTAMP,
+                review_note TEXT,
+                response_snapshot TEXT,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+                UNIQUE(user_id, idempotency_key),
+                UNIQUE(user_id, delivery_request_id),
+                FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+            )
+            ''')
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_external_delivery_requests_order ON external_delivery_requests(user_id, order_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_external_delivery_requests_review ON external_delivery_requests(user_id, order_id, requires_manual_review)")
+            # 进程启动时将上次异常退出残留的 processing 外部请求自动收敛为 unknown 待核查，防止永久卡在 processing 或被自动/手动入口绕过重领
+            self._execute_sql(cursor, '''
+            UPDATE external_delivery_requests
+            SET status = 'unknown',
+                requires_manual_review = 1,
+                error_code = COALESCE(NULLIF(error_code, ''), 'INTERRUPTED_BY_RESTART'),
+                message = '服务重启中断了处理中的外部授权发货请求，结果不确定已自动转入待核查',
+                response_snapshot = NULL,
+                updated_at = CURRENT_TIMESTAMP
+            WHERE status = 'processing'
+            ''')
+            if cursor.rowcount and cursor.rowcount > 0:
+                logger.warning(f"启动恢复：已将 {cursor.rowcount} 条中断残留的外部授权发货请求(processing)转为待人工核查(unknown)")
 
             # 创建默认回复表
             cursor.execute('''
@@ -1661,6 +1723,16 @@ Cookie数量: {cookie_count}
                     self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN last_delivery_date DATE")
                     self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN today_delivery_times INTEGER DEFAULT 0")
                     logger.info("已添加 last_delivery_date 和 today_delivery_times 字段到 delivery_rules 表")
+
+                # 为delivery_rules表添加触发模式字段（如果不存在，默认 auto 兼容既有规则）
+                try:
+                    self._execute_sql(cursor, "SELECT trigger_mode FROM delivery_rules LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'auto'")
+                    self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
+                    logger.info("已添加 trigger_mode 字段到 delivery_rules 表")
+                else:
+                    self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:
@@ -5401,8 +5473,12 @@ Cookie数量: {cookie_count}
     # ==================== 自动发货规则方法 ====================
 
     def create_delivery_rule(self, keyword: str, card_id: int, delivery_count: int = 1,
-                           enabled: bool = True, description: str = None, user_id: int = None):
+                           enabled: bool = True, description: str = None, user_id: int = None,
+                           trigger_mode: str = 'auto'):
         """创建发货规则"""
+        from utils.external_delivery import normalize_trigger_mode
+
+        normalized_trigger_mode = normalize_trigger_mode(trigger_mode, default='auto', strict=True)
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5415,12 +5491,12 @@ Cookie数量: {cookie_count}
                         raise ValueError(f"卡券不存在或无权限访问: {card_id}")
 
                 cursor.execute('''
-                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, description, user_id)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ''', (keyword, card_id, delivery_count, enabled, description, user_id))
+                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, trigger_mode, description, user_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                ''', (keyword, card_id, delivery_count, enabled, normalized_trigger_mode, description, user_id))
                 self.conn.commit()
                 rule_id = cursor.lastrowid
-                logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id})")
+                logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id}, 触发模式: {normalized_trigger_mode})")
                 return rule_id
             except Exception as e:
                 logger.error(f"创建发货规则失败: {e}")
@@ -5428,6 +5504,8 @@ Cookie数量: {cookie_count}
 
     def get_all_delivery_rules(self, user_id: int = None):
         """获取所有发货规则"""
+        from utils.external_delivery import normalize_trigger_mode
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5437,7 +5515,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.user_id = ?
@@ -5449,7 +5527,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     ORDER BY dr.created_at DESC
@@ -5473,7 +5551,8 @@ Cookie数量: {cookie_count}
                         'spec_name': row[12],
                         'spec_value': row[13],
                         'spec_name_2': row[14],
-                        'spec_value_2': row[15]
+                        'spec_value_2': row[15],
+                        'trigger_mode': normalize_trigger_mode(row[16], default='auto'),
                     })
 
                 return rules
@@ -5489,6 +5568,8 @@ Cookie数量: {cookie_count}
             user_id: 用户ID，用于过滤只属于该用户的发货规则
             only_non_multi_spec: 是否仅返回普通卡券规则（排除多规格卡券）
         """
+        from utils.external_delivery import normalize_trigger_mode
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5501,7 +5582,8 @@ Cookie数量: {cookie_count}
                            c.name as card_name, c.type as card_type, c.api_config,
                            c.text_content, c.data_content, c.image_url, c.enabled as card_enabled, c.description as card_description,
                            c.delay_seconds as card_delay_seconds,
-                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.enabled = 1 AND c.enabled = 1 AND dr.user_id = ?
@@ -5521,7 +5603,8 @@ Cookie数量: {cookie_count}
                            c.name as card_name, c.type as card_type, c.api_config,
                            c.text_content, c.data_content, c.image_url, c.enabled as card_enabled, c.description as card_description,
                            c.delay_seconds as card_delay_seconds,
-                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1
@@ -5568,7 +5651,8 @@ Cookie数量: {cookie_count}
                         'spec_name': row[17],
                         'spec_value': row[18],
                         'spec_name_2': row[19],
-                        'spec_value_2': row[20]
+                        'spec_value_2': row[20],
+                        'trigger_mode': normalize_trigger_mode(row[21], default='auto'),
                     })
 
                 return rules
@@ -5578,6 +5662,8 @@ Cookie数量: {cookie_count}
 
     def get_delivery_rule_by_id(self, rule_id: int, user_id: int = None):
         """根据ID获取发货规则（支持用户隔离）"""
+        from utils.external_delivery import normalize_trigger_mode
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5587,7 +5673,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.id = ? AND dr.user_id = ?
@@ -5598,7 +5684,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.id = ?
@@ -5622,7 +5708,8 @@ Cookie数量: {cookie_count}
                         'spec_name': row[12],
                         'spec_value': row[13],
                         'spec_name_2': row[14],
-                        'spec_value_2': row[15]
+                        'spec_value_2': row[15],
+                        'trigger_mode': normalize_trigger_mode(row[16], default='auto'),
                     }
                 return None
             except Exception as e:
@@ -5631,8 +5718,15 @@ Cookie数量: {cookie_count}
 
     def update_delivery_rule(self, rule_id: int, keyword: str = None, card_id: int = None,
                            delivery_count: int = None, enabled: bool = None,
-                           description: str = None, user_id: int = None):
+                           description: str = None, user_id: int = None,
+                           trigger_mode: str = None):
         """更新发货规则（支持用户隔离）"""
+        from utils.external_delivery import normalize_trigger_mode
+
+        normalized_trigger_mode = (
+            normalize_trigger_mode(trigger_mode, default='auto', strict=True)
+            if trigger_mode is not None else None
+        )
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5660,6 +5754,9 @@ Cookie数量: {cookie_count}
                 if enabled is not None:
                     update_fields.append("enabled = ?")
                     params.append(enabled)
+                if normalized_trigger_mode is not None:
+                    update_fields.append("trigger_mode = ?")
+                    params.append(normalized_trigger_mode)
                 if description is not None:
                     update_fields.append("description = ?")
                     params.append(description)
@@ -6100,7 +6197,8 @@ Cookie数量: {cookie_count}
                            c.name as card_name, c.type as card_type, c.api_config,
                            c.text_content, c.data_content, c.enabled as card_enabled,
                            c.description as card_description, c.delay_seconds as card_delay_seconds,
-                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
@@ -6130,7 +6228,8 @@ Cookie数量: {cookie_count}
                            c.name as card_name, c.type as card_type, c.api_config,
                            c.text_content, c.data_content, c.enabled as card_enabled,
                            c.description as card_description, c.delay_seconds as card_delay_seconds,
-                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
@@ -6154,6 +6253,7 @@ Cookie数量: {cookie_count}
 
                 cursor.execute(sql, params)
 
+                from utils.external_delivery import normalize_trigger_mode
                 rules = []
                 for row in cursor.fetchall():
                     # 解析api_config JSON字符串
@@ -6186,7 +6286,8 @@ Cookie数量: {cookie_count}
                         'spec_name': row[16],
                         'spec_value': row[17],
                         'spec_name_2': row[18],
-                        'spec_value_2': row[19]
+                        'spec_value_2': row[19],
+                        'trigger_mode': normalize_trigger_mode(row[20], default='auto'),
                     })
 
                 if rules:
@@ -6247,6 +6348,501 @@ Cookie数量: {cookie_count}
 
             except Exception as e:
                 logger.error(f"删除发货规则失败: {e}")
+                self.conn.rollback()
+                raise
+
+    # ==================== 独立外部授权 API Token 方法 ====================
+
+    def create_external_api_token(self, user_id: int, name: str, scopes=None):
+        """创建持久化外部授权 API Token（数据库仅存 SHA-256 哈希，明文仅本次返回）。"""
+        from utils.external_delivery import generate_external_api_token, normalize_external_token_scopes
+
+        clean_name = str(name or '').strip()
+        if not clean_name:
+            raise ValueError("Token 名称不能为空")
+        if len(clean_name) > 80:
+            raise ValueError("Token 名称长度不能超过 80 个字符")
+
+        normalized_scopes = normalize_external_token_scopes(scopes)
+        scopes_str = ','.join(normalized_scopes)
+        raw_token, token_prefix, token_hash = generate_external_api_token()
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                INSERT INTO external_api_tokens (user_id, name, token_prefix, token_hash, scopes, status)
+                VALUES (?, ?, ?, ?, ?, 'active')
+                ''', (user_id, clean_name, token_prefix, token_hash, scopes_str))
+                self.conn.commit()
+                token_id = cursor.lastrowid
+                self._execute_sql(cursor, '''
+                SELECT id, user_id, name, token_prefix, scopes, status, last_used_at, last_used_ip, created_at, revoked_at
+                FROM external_api_tokens
+                WHERE id = ?
+                ''', (token_id,))
+                row = cursor.fetchone()
+                logger.info(f"创建外部 API Token 成功: user_id={user_id}, token_id={token_id}, prefix={token_prefix}, scopes={scopes_str}")
+                return {
+                    'id': row[0],
+                    'user_id': row[1],
+                    'name': row[2],
+                    'token_prefix': row[3],
+                    'scopes': [s for s in str(row[4] or '').split(',') if s],
+                    'status': row[5],
+                    'last_used_at': row[6],
+                    'last_used_ip': row[7],
+                    'created_at': row[8],
+                    'revoked_at': row[9],
+                    'token': raw_token,
+                }
+            except Exception as e:
+                logger.error(f"创建外部 API Token 失败: {e}")
+                self.conn.rollback()
+                raise
+
+    def list_external_api_tokens(self, user_id: int):
+        """列出用户的外部授权 API Token（不返回明文与哈希）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                SELECT id, user_id, name, token_prefix, scopes, status, last_used_at, last_used_ip, created_at, revoked_at
+                FROM external_api_tokens
+                WHERE user_id = ?
+                ORDER BY CASE WHEN status = 'active' THEN 0 ELSE 1 END, id DESC
+                ''', (user_id,))
+                tokens = []
+                for row in cursor.fetchall():
+                    tokens.append({
+                        'id': row[0],
+                        'user_id': row[1],
+                        'name': row[2],
+                        'token_prefix': row[3],
+                        'scopes': [s for s in str(row[4] or '').split(',') if s],
+                        'status': row[5],
+                        'last_used_at': row[6],
+                        'last_used_ip': row[7],
+                        'created_at': row[8],
+                        'revoked_at': row[9],
+                    })
+                return tokens
+            except Exception as e:
+                logger.error(f"获取外部 API Token 列表失败: {e}")
+                return []
+
+    def verify_external_api_token(self, raw_token: str, client_ip: str = None):
+        """验证外部 API Token，有效时返回绑定用户与最小权限信息。"""
+        from utils.external_delivery import EXTERNAL_TOKEN_PREFIX, hash_external_api_token
+
+        token_str = str(raw_token or '').strip()
+        if not token_str or not token_str.startswith(EXTERNAL_TOKEN_PREFIX):
+            return None
+        token_hash = hash_external_api_token(token_str)
+
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                SELECT t.id, t.user_id, t.name, t.token_prefix, t.scopes, t.status, u.username, u.is_active
+                FROM external_api_tokens t
+                INNER JOIN users u ON u.id = t.user_id
+                WHERE t.token_hash = ?
+                LIMIT 1
+                ''', (token_hash,))
+                row = cursor.fetchone()
+                if not row:
+                    return None
+                if row[5] != 'active' or not bool(row[7]):
+                    return None
+
+                self._execute_sql(cursor, '''
+                UPDATE external_api_tokens
+                SET last_used_at = CURRENT_TIMESTAMP,
+                    last_used_ip = COALESCE(?, last_used_ip)
+                WHERE id = ?
+                ''', (str(client_ip)[:64] if client_ip else None, row[0]))
+                self.conn.commit()
+                return {
+                    'token_id': row[0],
+                    'user_id': row[1],
+                    'name': row[2],
+                    'token_prefix': row[3],
+                    'scopes': [s for s in str(row[4] or '').split(',') if s],
+                    'status': row[5],
+                    'username': row[6],
+                }
+            except Exception as e:
+                logger.error(f"验证外部 API Token 失败: {e}")
+                return None
+
+    def revoke_external_api_token(self, token_id: int, user_id: int) -> bool:
+        """吊销指定外部 API Token（立即失效）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                UPDATE external_api_tokens
+                SET status = 'revoked',
+                    revoked_at = COALESCE(revoked_at, CURRENT_TIMESTAMP)
+                WHERE id = ? AND user_id = ?
+                ''', (token_id, user_id))
+                if cursor.rowcount > 0:
+                    self.conn.commit()
+                    logger.info(f"已吊销外部 API Token: token_id={token_id}, user_id={user_id}")
+                    return True
+                return False
+            except Exception as e:
+                logger.error(f"吊销外部 API Token 失败: {e}")
+                self.conn.rollback()
+                raise
+
+    def delete_external_api_token(self, token_id: int, user_id: int) -> bool:
+        """删除指定外部 API Token 记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                DELETE FROM external_api_tokens
+                WHERE id = ? AND user_id = ?
+                ''', (token_id, user_id))
+                if cursor.rowcount > 0:
+                    self.conn.commit()
+                    logger.info(f"已删除外部 API Token: token_id={token_id}, user_id={user_id}")
+                    return True
+                return False
+            except Exception as e:
+                logger.error(f"删除外部 API Token 失败: {e}")
+                self.conn.rollback()
+                raise
+
+    # ==================== 外部授权发货请求与本地幂等记录 ====================
+
+    @staticmethod
+    def _serialize_external_delivery_request_row(row):
+        if not row:
+            return None
+        snapshot = row[14]
+        if isinstance(snapshot, str) and snapshot.strip():
+            try:
+                snapshot = json.loads(snapshot)
+            except Exception:
+                pass
+        else:
+            snapshot = None
+        return {
+            'id': row[0],
+            'user_id': row[1],
+            'cookie_id': row[2],
+            'order_id': row[3],
+            'delivery_request_id': row[4],
+            'idempotency_key': row[5],
+            'token_id': row[6],
+            'rule_id': row[7],
+            'status': row[8],
+            'error_code': row[9],
+            'message': row[10],
+            'delivered': bool(row[11]),
+            'requires_manual_review': bool(row[12]),
+            'review_resolved_at': row[13],
+            'response_snapshot': snapshot,
+            'review_note': row[15],
+            'created_at': row[16],
+            'updated_at': row[17],
+        }
+
+    def _select_external_delivery_request_sql(self, where_clause: str) -> str:
+        return f'''
+        SELECT id, user_id, cookie_id, order_id, delivery_request_id, idempotency_key,
+               token_id, rule_id, status, error_code, message, delivered,
+               requires_manual_review, review_resolved_at, response_snapshot, review_note,
+               created_at, updated_at
+        FROM external_delivery_requests
+        {where_clause}
+        '''
+
+    def get_external_delivery_request_by_idempotency_key(self, user_id: int, idempotency_key: str):
+        """按 (user_id, idempotency_key) 获取外部发货幂等记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE user_id = ? AND idempotency_key = ? LIMIT 1"),
+                    (user_id, idempotency_key),
+                )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"按幂等键查询外部发货请求失败: {e}")
+                return None
+
+    def get_external_delivery_request_by_request_id(self, user_id: int, delivery_request_id: str):
+        """按 (user_id, delivery_request_id) 获取外部发货请求记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE user_id = ? AND delivery_request_id = ? LIMIT 1"),
+                    (user_id, delivery_request_id),
+                )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"按 delivery_request_id 查询外部发货请求失败: {e}")
+                return None
+
+    def get_external_delivery_request_by_id(self, user_id: int, record_id: int):
+        """按记录 ID 查询外部发货请求。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE id = ? AND user_id = ? LIMIT 1"),
+                    (record_id, user_id),
+                )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"按 ID 查询外部发货请求失败: {e}")
+                return None
+
+    def list_external_delivery_requests(self, user_id: int, order_id: str = None, status: str = None,
+                                        only_needs_review: bool = False, limit: int = 50):
+        """列出用户的外部发货请求记录。"""
+        safe_limit = max(1, min(int(limit or 50), 200))
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                clauses = ["user_id = ?"]
+                params = [user_id]
+                if order_id:
+                    clauses.append("order_id = ?")
+                    params.append(str(order_id))
+                if status:
+                    clauses.append("status = ?")
+                    params.append(str(status))
+                if only_needs_review:
+                    clauses.append("(requires_manual_review = 1 OR status = 'processing')")
+                where_sql = f"WHERE {' AND '.join(clauses)} ORDER BY id DESC LIMIT ?"
+                params.append(safe_limit)
+                self._execute_sql(cursor, self._select_external_delivery_request_sql(where_sql), tuple(params))
+                return [self._serialize_external_delivery_request_row(r) for r in cursor.fetchall()]
+            except Exception as e:
+                logger.error(f"查询外部发货请求列表失败: {e}")
+                return []
+
+    def get_unresolved_external_delivery_review(self, user_id: int, order_id: str):
+        """检查订单是否存在尚未人工核查放行的 unknown 不确定结果记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql(
+                        "WHERE user_id = ? AND order_id = ? AND requires_manual_review = 1 ORDER BY id DESC LIMIT 1"
+                    ),
+                    (user_id, str(order_id)),
+                )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"检查订单待核查记录失败: {e}")
+                return None
+
+    def get_processing_external_delivery_request(self, user_id: int, order_id: str, exclude_request_id: str = None):
+        """检查订单是否存在正在处理中的外部发货请求（可选排除当前正在执行的 request_id）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                clean_exclude = str(exclude_request_id or '').strip()
+                if clean_exclude:
+                    self._execute_sql(
+                        cursor,
+                        self._select_external_delivery_request_sql(
+                            "WHERE user_id = ? AND order_id = ? AND status = 'processing' AND delivery_request_id != ? ORDER BY id DESC LIMIT 1"
+                        ),
+                        (user_id, str(order_id), clean_exclude),
+                    )
+                else:
+                    self._execute_sql(
+                        cursor,
+                        self._select_external_delivery_request_sql(
+                            "WHERE user_id = ? AND order_id = ? AND status = 'processing' ORDER BY id DESC LIMIT 1"
+                        ),
+                        (user_id, str(order_id)),
+                    )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"检查处理中外部发货请求失败: {e}")
+                return None
+
+    def recover_orphaned_external_delivery_requests(self) -> int:
+        """将异常崩溃残留的 processing 外部发货请求转为 unknown 待核查状态。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                UPDATE external_delivery_requests
+                SET status = 'unknown',
+                    requires_manual_review = 1,
+                    error_code = COALESCE(NULLIF(error_code, ''), 'INTERRUPTED_BY_RESTART'),
+                    message = '服务重启中断了处理中的外部授权发货请求，结果不确定已自动转入待核查',
+                    response_snapshot = NULL,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE status = 'processing'
+                ''')
+                recovered = int(cursor.rowcount or 0)
+                if recovered > 0:
+                    self.conn.commit()
+                    logger.warning(f"已将 {recovered} 条残留 processing 外部发货请求转为 unknown 待核查")
+                return recovered
+            except Exception as e:
+                logger.error(f"恢复残留外部发货请求失败: {e}")
+                self.conn.rollback()
+                return 0
+
+    def create_external_delivery_request(self, user_id: int, order_id: str, delivery_request_id: str,
+                                         idempotency_key: str, token_id: int = None, cookie_id: str = None,
+                                         status: str = 'processing', message: str = '外部发货请求处理中'):
+        """原子创建外部发货幂等记录；如幂等键或请求 ID 冲突则返回已有记录。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                INSERT INTO external_delivery_requests (
+                    user_id, cookie_id, order_id, delivery_request_id, idempotency_key,
+                    token_id, status, message, delivered, requires_manual_review
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, 0)
+                ''', (
+                    user_id,
+                    cookie_id,
+                    str(order_id),
+                    str(delivery_request_id),
+                    str(idempotency_key),
+                    token_id,
+                    status,
+                    message,
+                ))
+                self.conn.commit()
+                record_id = cursor.lastrowid
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE id = ? LIMIT 1"),
+                    (record_id,),
+                )
+                return {
+                    'created': True,
+                    'conflict_field': None,
+                    'record': self._serialize_external_delivery_request_row(cursor.fetchone()),
+                }
+            except sqlite3.IntegrityError:
+                self.conn.rollback()
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE user_id = ? AND idempotency_key = ? LIMIT 1"),
+                    (user_id, str(idempotency_key)),
+                )
+                existing_idem = self._serialize_external_delivery_request_row(cursor.fetchone())
+                if existing_idem:
+                    return {
+                        'created': False,
+                        'conflict_field': 'idempotency_key',
+                        'record': existing_idem,
+                    }
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE user_id = ? AND delivery_request_id = ? LIMIT 1"),
+                    (user_id, str(delivery_request_id)),
+                )
+                existing_req = self._serialize_external_delivery_request_row(cursor.fetchone())
+                return {
+                    'created': False,
+                    'conflict_field': 'delivery_request_id',
+                    'record': existing_req,
+                }
+            except Exception as e:
+                logger.error(f"创建外部发货请求记录失败: {e}")
+                self.conn.rollback()
+                raise
+
+    def update_external_delivery_request(self, record_id: int, user_id: int, *, status: str,
+                                         cookie_id: str = None, rule_id: int = None, error_code: str = None,
+                                         message: str = None, delivered: bool = None,
+                                         requires_manual_review: bool = None, response_snapshot: dict = None):
+        """更新外部发货请求状态与脱敏快照。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                fields = ["status = ?", "updated_at = CURRENT_TIMESTAMP"]
+                params = [status]
+
+                if cookie_id is not None:
+                    fields.append("cookie_id = ?")
+                    params.append(cookie_id)
+                if rule_id is not None:
+                    fields.append("rule_id = ?")
+                    params.append(rule_id)
+                if error_code is not None:
+                    fields.append("error_code = ?")
+                    params.append(error_code)
+                if message is not None:
+                    fields.append("message = ?")
+                    params.append(message)
+                if delivered is not None:
+                    fields.append("delivered = ?")
+                    params.append(1 if delivered else 0)
+                if requires_manual_review is not None:
+                    fields.append("requires_manual_review = ?")
+                    params.append(1 if requires_manual_review else 0)
+                if response_snapshot is not None:
+                    fields.append("response_snapshot = ?")
+                    params.append(json.dumps(response_snapshot, ensure_ascii=False))
+
+                params.extend([record_id, user_id])
+                self._execute_sql(
+                    cursor,
+                    f"UPDATE external_delivery_requests SET {', '.join(fields)} WHERE id = ? AND user_id = ?",
+                    tuple(params),
+                )
+                self.conn.commit()
+                self._execute_sql(
+                    cursor,
+                    self._select_external_delivery_request_sql("WHERE id = ? AND user_id = ? LIMIT 1"),
+                    (record_id, user_id),
+                )
+                return self._serialize_external_delivery_request_row(cursor.fetchone())
+            except Exception as e:
+                logger.error(f"更新外部发货请求记录失败: {e}")
+                self.conn.rollback()
+                raise
+
+    def resolve_external_delivery_review(self, record_id: int, user_id: int, note: str = None):
+        """人工核查后解除外部发货请求的待核查锁定（同时支持清理残留 processing）。"""
+        clean_note = str(note or '').strip() or '管理员已核对上游发卡状态并放行'
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, '''
+                UPDATE external_delivery_requests
+                SET requires_manual_review = 0,
+                    status = CASE WHEN status = 'processing' THEN 'unknown' ELSE status END,
+                    review_resolved_at = CURRENT_TIMESTAMP,
+                    review_note = ?,
+                    updated_at = CURRENT_TIMESTAMP
+                WHERE id = ? AND user_id = ? AND (requires_manual_review = 1 OR status = 'processing')
+                ''', (clean_note, record_id, user_id))
+                if cursor.rowcount > 0:
+                    self.conn.commit()
+                    self._execute_sql(
+                        cursor,
+                        self._select_external_delivery_request_sql("WHERE id = ? AND user_id = ? LIMIT 1"),
+                        (record_id, user_id),
+                    )
+                    return self._serialize_external_delivery_request_row(cursor.fetchone())
+                return None
+            except Exception as e:
+                logger.error(f"解除外部发货待核查锁定失败: {e}")
                 self.conn.rollback()
                 raise
 
@@ -7520,6 +8116,10 @@ Cookie数量: {cookie_count}
 
                 # 9. 删除用户的消息通知
                 cursor.execute('DELETE FROM message_notifications WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+
+                # 9.5 删除用户的外部授权 Token 与外部发货请求记录
+                cursor.execute('DELETE FROM external_api_tokens WHERE user_id = ?', (user_id,))
+                cursor.execute('DELETE FROM external_delivery_requests WHERE user_id = ?', (user_id,))
 
                 # 10. 最后删除用户本身
                 cursor.execute('DELETE FROM users WHERE id = ?', (user_id,))

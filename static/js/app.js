@@ -157,6 +157,8 @@ function showSection(sectionName) {
         break;
     case 'auto-delivery':   // 【自动发货菜单】
         loadDeliveryRules();
+        loadExternalApiTokens();
+        loadExternalDeliveryRequests();
         break;
     case 'notification-channels':  // 【通知渠道菜单】
         loadNotificationChannels();
@@ -2171,11 +2173,18 @@ function renderDashboardDeliveryLogs(logs) {
         const normalizedStatus = String(log.status || '').toLowerCase();
         const isSuccess = normalizedStatus === 'success';
         const isSkipped = normalizedStatus === 'skipped';
-        const statusBadge = isSuccess
-            ? '<span class="badge bg-success">成功</span>'
-            : (isSkipped
-                ? '<span class="badge bg-secondary">已跳过</span>'
-                : '<span class="badge bg-danger">失败</span>');
+        const isPending = normalizedStatus === 'pending';
+        const isUnknown = normalizedStatus === 'unknown';
+        let statusBadge = '<span class="badge bg-danger">失败</span>';
+        if (isSuccess) {
+            statusBadge = '<span class="badge bg-success">成功</span>';
+        } else if (isPending) {
+            statusBadge = '<span class="badge bg-info text-dark">等待中</span>';
+        } else if (isUnknown) {
+            statusBadge = '<span class="badge bg-warning text-dark">待核查</span>';
+        } else if (isSkipped) {
+            statusBadge = '<span class="badge bg-secondary">已跳过</span>';
+        }
 
         const matchModeLabelMap = {
             no_spec_match: '无规格',
@@ -2185,7 +2194,15 @@ function renderDashboardDeliveryLogs(logs) {
             blocked_no_rule: '无规则',
             blocked_no_spec_parsed: '缺少规格',
             blocked_multiple_no_spec_rules: '多规则阻断',
-            blocked_rule_mode_mismatch: '模式不一致'
+            blocked_rule_mode_mismatch: '模式不一致',
+            deferred_external_only: '待外部授权',
+            deferred_manual_only: '仅手动跳过',
+            blocked_external_only_manual: '仅外部拦截',
+            blocked_manual_only_external: '仅手动拦截',
+            blocked_external_multi_quantity: '多件拦截',
+            blocked_order_status: '状态不可发',
+            blocked_needs_manual_review: '待核查锁定',
+            blacklist: '黑名单拦截'
         };
 
         const specModeLabelMap = {
@@ -2240,13 +2257,21 @@ function renderDashboardDeliveryLogs(logs) {
             ? `<div class="dashboard-delivery-rule" title="${escapeHtml(log.rule_keyword)}">${escapeHtml(log.rule_keyword)}</div>`
             : '<span class="text-muted">未命中规则</span>';
 
-        const channelText = log.channel === 'manual' ? '手动' : '自动';
-        const channelBadgeClass = log.channel === 'manual' ? 'dashboard-delivery-channel-manual' : 'dashboard-delivery-channel-auto';
+        const channelText = log.channel === 'manual'
+            ? '手动'
+            : (log.channel === 'external' ? '外部授权' : '自动');
+        const channelBadgeClass = log.channel === 'manual'
+            ? 'dashboard-delivery-channel-manual'
+            : (log.channel === 'external' ? 'dashboard-delivery-channel-external' : 'dashboard-delivery-channel-auto');
         const reasonText = isSuccess
             ? (log.reason || '发货成功')
-            : (isSkipped
-                ? (log.reason || '已跳过重复发货')
-                : (log.reason || '未知失败原因'));
+            : (isPending
+                ? (log.reason || '交付内容准备中，等待后续触发')
+                : (isUnknown
+                    ? (log.reason || '结果不确定，请先核对上游发卡状态')
+                    : (isSkipped
+                        ? (log.reason || '已跳过发货')
+                        : (log.reason || '未知失败原因'))));
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -9431,6 +9456,7 @@ function clearAddCardForm() {
     setElementValue('apiHeaders', '');
     setElementValue('apiParams', '');
     setElementValue('apiTimeout', '10');
+    setElementValue('apiStrictResponse', false);
     setElementValue('yifanUserId', '');
     setElementValue('yifanUserKey', '');
     setElementValue('yifanGoodsId', '');
@@ -9525,7 +9551,8 @@ async function saveCard() {
             method: document.getElementById('apiMethod').value,
             timeout: parseInt(document.getElementById('apiTimeout').value),
             headers: headers,
-            params: params
+            params: params,
+            strict_response: Boolean(document.getElementById('apiStrictResponse')?.checked)
         };
         break;
         case 'yifan_api':
@@ -9683,6 +9710,15 @@ function renderDeliveryRulesList(rules) {
         '<span class="badge bg-success">启用</span>' :
         '<span class="badge bg-secondary">禁用</span>';
 
+    // 触发模式标签
+    const triggerMode = String(rule.trigger_mode || 'auto').toLowerCase();
+    let triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-auto">自动发货</span>';
+    if (triggerMode === 'manual_only') {
+        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-manual">仅手动</span>';
+    } else if (triggerMode === 'external_only') {
+        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-external">仅外部授权</span>';
+    }
+
     // 卡券类型标签
     let cardTypeBadge = '<span class="badge bg-secondary">未知</span>';
     if (rule.card_type) {
@@ -9705,27 +9741,30 @@ function renderDeliveryRulesList(rules) {
         }
     }
 
+    const specDetailsHtml = (rule.is_multi_spec && rule.spec_name && rule.spec_value)
+        ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
+        : '';
+
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${rule.keyword}</div>
-        ${rule.description ? `<small class="text-muted">${rule.description}</small>` : ''}
+        <div class="fw-bold">${escapeHtml(rule.keyword || '')}</div>
+        ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
         </td>
         <td>
         <div>
-            <span class="badge bg-primary">${rule.card_name || '未知卡券'}</span>
-            ${rule.is_multi_spec && rule.spec_name && rule.spec_value ?
-            `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${rule.spec_name}: ${rule.spec_value}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${rule.spec_name_2}: ${rule.spec_value_2}` : ''}</small>` :
-            ''}
+            <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
+            ${specDetailsHtml}
         </div>
         </td>
-        <td>${cardTypeBadge}</td>
+        <td class="text-nowrap">${cardTypeBadge}</td>
+        <td class="text-nowrap">${triggerModeBadge}</td>
         <!-- 隐藏发货数量列 -->
         <!-- <td><span class="badge bg-info">${rule.delivery_count || 1}</span></td> -->
-        <td>${statusBadge}</td>
-        <td>
+        <td class="text-nowrap">${statusBadge}</td>
+        <td class="text-nowrap">
         <span class="badge bg-warning">${rule.delivery_times || 0}</span>
         </td>
-        <td>
+        <td class="text-nowrap">
         <div class="btn-group" role="group">
             <button class="btn btn-sm btn-outline-primary" onclick="editDeliveryRule(${rule.id})" title="编辑">
             <i class="bi bi-pencil"></i>
@@ -9778,9 +9817,27 @@ async function refreshTodayDeliveryCount() {
     }
 }
 
+// 更新触发模式说明文案
+function updateDeliveryTriggerModeHint(selectId, hintId) {
+    const selectEl = document.getElementById(selectId);
+    const hintEl = document.getElementById(hintId);
+    if (!selectEl || !hintEl) return;
+    const mode = selectEl.value || 'auto';
+    if (mode === 'manual_only') {
+        hintEl.textContent = '付款事件命中后静默跳过（不调卡券、不记失败、不告警），仅允许在后台手动触发发货。';
+    } else if (mode === 'external_only') {
+        hintEl.textContent = '付款事件静默跳过并等待外部触发，同时严格拦截后台普通手动发货且不回退其他规则；第一期仅支持单件订单。';
+    } else {
+        hintEl.textContent = '付款成功后自动匹配并立即发货，也支持后台手动补发。';
+    }
+}
+
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
+    const modeEl = document.getElementById('ruleTriggerMode');
+    if (modeEl) modeEl.value = 'auto';
+    updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
     loadCardsForSelect(); // 加载卡券选项
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
@@ -9856,6 +9913,7 @@ async function saveDeliveryRule() {
     const cardId = document.getElementById('selectedCard').value;
     const deliveryCount = document.getElementById('deliveryCount').value || 1;
     const enabled = document.getElementById('ruleEnabled').checked;
+    const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
 
     if (!keyword || !cardId) {
@@ -9868,6 +9926,7 @@ async function saveDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
+        trigger_mode: triggerMode,
         description: description
     };
 
@@ -9942,6 +10001,8 @@ async function editCard(cardId) {
         document.getElementById('editApiTimeout').value = card.api_config.timeout || 10;
         document.getElementById('editApiHeaders').value = _fmtJsonField(card.api_config.headers);
         document.getElementById('editApiParams').value = _fmtJsonField(card.api_config.params);
+        const editStrictEl = document.getElementById('editApiStrictResponse');
+        if (editStrictEl) editStrictEl.checked = Boolean(card.api_config.strict_response);
         } else if (card.type === 'yifan_api' && card.api_config) {
         document.getElementById('editYifanUserId').value = card.api_config.user_id || '';
         document.getElementById('editYifanUserKey').value = card.api_config.user_key || '';
@@ -10122,7 +10183,8 @@ async function updateCard() {
             method: document.getElementById('editApiMethod').value,
             timeout: parseInt(document.getElementById('editApiTimeout').value) || 10,
             headers: headers,
-            params: params
+            params: params,
+            strict_response: Boolean(document.getElementById('editApiStrictResponse')?.checked)
         });
         break;
         case 'yifan_api':
@@ -10279,6 +10341,11 @@ async function editDeliveryRule(ruleId) {
         document.getElementById('editProductKeyword').value = rule.keyword;
         document.getElementById('editDeliveryCount').value = rule.delivery_count || 1;
         document.getElementById('editRuleEnabled').checked = rule.enabled;
+        const editModeEl = document.getElementById('editRuleTriggerMode');
+        if (editModeEl) {
+            editModeEl.value = rule.trigger_mode || 'auto';
+            updateDeliveryTriggerModeHint('editRuleTriggerMode', 'editRuleTriggerModeHint');
+        }
         document.getElementById('editRuleDescription').value = rule.description || '';
 
         // 加载卡券选项并设置当前选中的卡券
@@ -10368,6 +10435,7 @@ async function updateDeliveryRule() {
     const cardId = document.getElementById('editSelectedCard').value;
     const deliveryCount = document.getElementById('editDeliveryCount').value || 1;
     const enabled = document.getElementById('editRuleEnabled').checked;
+    const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
 
     if (!keyword || !cardId) {
@@ -10380,6 +10448,7 @@ async function updateDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
+        trigger_mode: triggerMode,
         description: description
     };
 
@@ -10433,6 +10502,275 @@ async function deleteDeliveryRule(ruleId) {
         console.error('删除发货规则失败:', error);
         showToast('删除发货规则失败', 'danger');
     }
+    }
+}
+
+// ================================
+// 【外部授权 API Token 与外部发货待核查管理】
+// ================================
+
+async function loadExternalApiTokens() {
+    const tbody = document.getElementById('externalApiTokensTableBody');
+    if (!tbody) return;
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) {
+            tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+            return;
+        }
+        const data = await response.json();
+        const tokens = Array.isArray(data.tokens) ? data.tokens : [];
+        renderExternalApiTokens(tokens);
+    } catch (error) {
+        console.error('加载外部 API Token 失败:', error);
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+    }
+}
+
+function renderExternalApiTokens(tokens) {
+    const tbody = document.getElementById('externalApiTokensTableBody');
+    if (!tbody) return;
+    if (!tokens.length) {
+        tbody.innerHTML = '<tr><td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td></tr>';
+        return;
+    }
+    tbody.innerHTML = tokens.map(token => {
+        const isActive = token.status === 'active';
+        const statusBadge = isActive
+            ? '<span class="badge bg-success">生效中</span>'
+            : '<span class="badge bg-secondary">已吊销</span>';
+        const scopesHtml = (token.scopes || []).map(scope =>
+            `<span class="badge external-scope-badge me-1 mb-1">${escapeHtml(scope)}</span>`
+        ).join('');
+        const lastUsed = token.last_used_at ? escapeHtml(formatDateTime(token.last_used_at)) : '<span class="text-muted">未使用</span>';
+        const actionsHtml = isActive
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="revokeExternalApiToken(${token.id})" title="吊销后立即失效">吊销</button>`
+            : `<button class="btn btn-sm btn-outline-danger text-nowrap" onclick="deleteExternalApiToken(${token.id})" title="删除记录">删除</button>`;
+        return `
+            <tr>
+                <td>
+                    <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
+                    <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
+                </td>
+                <td class="text-nowrap">${scopesHtml}</td>
+                <td class="text-nowrap">${statusBadge}</td>
+                <td class="text-nowrap"><small>${lastUsed}</small></td>
+                <td class="text-nowrap">${actionsHtml}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+function showCreateExternalTokenModal() {
+    const form = document.getElementById('createExternalTokenForm');
+    if (form) form.reset();
+    const deliverEl = document.getElementById('externalTokenScopeDeliver');
+    const readEl = document.getElementById('externalTokenScopeRead');
+    if (deliverEl) deliverEl.checked = true;
+    if (readEl) readEl.checked = true;
+    const createdBox = document.getElementById('createdExternalTokenBox');
+    if (createdBox) createdBox.style.display = 'none';
+    const createdVal = document.getElementById('createdExternalTokenValue');
+    if (createdVal) createdVal.value = '';
+    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
+    if (submitBtn) submitBtn.disabled = false;
+    const modal = new bootstrap.Modal(document.getElementById('createExternalTokenModal'));
+    modal.show();
+}
+
+async function createExternalApiToken() {
+    const nameInput = document.getElementById('externalTokenName');
+    const name = (nameInput?.value || '').trim();
+    if (!name) {
+        showToast('请输入 Token 名称', 'warning');
+        return;
+    }
+    const scopes = [];
+    if (document.getElementById('externalTokenScopeDeliver')?.checked) scopes.push('orders:deliver');
+    if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
+    if (!scopes.length) {
+        showToast('请至少勾选一项权限', 'warning');
+        return;
+    }
+
+    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ name, scopes })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            showToast(`创建失败: ${data.detail || '未知错误'}`, 'danger');
+            if (submitBtn) submitBtn.disabled = false;
+            return;
+        }
+        const tokenValue = data.token_info?.token || '';
+        const valEl = document.getElementById('createdExternalTokenValue');
+        const boxEl = document.getElementById('createdExternalTokenBox');
+        if (valEl) valEl.value = tokenValue;
+        if (boxEl) boxEl.style.display = 'block';
+        showToast('外部 API Token 已生成，请及时复制保存', 'success');
+        loadExternalApiTokens();
+    } catch (error) {
+        console.error('创建外部 API Token 失败:', error);
+        showToast(`创建失败: ${error.message}`, 'danger');
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
+async function copyCreatedExternalToken() {
+    const valEl = document.getElementById('createdExternalTokenValue');
+    const text = valEl?.value || '';
+    if (!text) return;
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制到剪贴板', 'success');
+    } catch (e) {
+        valEl.select();
+        document.execCommand('copy');
+        showToast('已复制到剪贴板', 'success');
+    }
+}
+
+async function revokeExternalApiToken(tokenId) {
+    if (!confirm('确定要吊销该外部 API Token 吗？吊销后外部系统将立即无法使用它触发发货。')) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}/revoke`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            showToast('外部 API Token 已吊销', 'success');
+            loadExternalApiTokens();
+        } else {
+            const err = await response.json().catch(() => ({}));
+            showToast(`吊销失败: ${err.detail || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`吊销失败: ${error.message}`, 'danger');
+    }
+}
+
+async function deleteExternalApiToken(tokenId) {
+    if (!confirm('确定删除这条已吊销的 Token 记录吗？')) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            showToast('Token 记录已删除', 'success');
+            loadExternalApiTokens();
+        } else {
+            const err = await response.json().catch(() => ({}));
+            showToast(`删除失败: ${err.detail || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`删除失败: ${error.message}`, 'danger');
+    }
+}
+
+async function loadExternalDeliveryRequests() {
+    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
+    if (!tbody) return;
+    const onlyReview = Boolean(document.getElementById('externalRequestsReviewOnly')?.checked);
+    try {
+        const response = await fetch(
+            `${apiBase}/api/external-delivery-requests?only_needs_review=${onlyReview ? 'true' : 'false'}&limit=20`,
+            { headers: { 'Authorization': `Bearer ${authToken}` } }
+        );
+        if (!response.ok) {
+            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
+            return;
+        }
+        const data = await response.json();
+        const requests = Array.isArray(data.requests) ? data.requests : [];
+        renderExternalDeliveryRequests(requests);
+    } catch (error) {
+        console.error('加载外部发货记录失败:', error);
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
+    }
+}
+
+function renderExternalDeliveryRequests(requests) {
+    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
+    if (!tbody) return;
+    if (!requests.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-3">暂无符合条件的外部发货记录</td></tr>';
+        return;
+    }
+    const statusMap = {
+        succeeded: { text: '已完成', cls: 'bg-success' },
+        pending: { text: '等待中', cls: 'bg-info text-dark' },
+        pending_finalize: { text: '待补确认', cls: 'bg-warning text-dark' },
+        unknown: { text: '待核查', cls: 'bg-warning text-dark' },
+        processing: { text: '处理中', cls: 'bg-primary' },
+        failed: { text: '已失败', cls: 'bg-danger' }
+    };
+    tbody.innerHTML = requests.map(item => {
+        const st = statusMap[item.status] || { text: item.status || '未知', cls: 'bg-secondary' };
+        const needsAction = Boolean(item.requires_manual_review) || item.status === 'processing';
+        const resolvedHint = (!needsAction && item.review_resolved_at)
+            ? `<div class="small text-success mt-1">已放行</div>`
+            : '';
+        const actionHtml = needsAction
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="resolveExternalDeliveryReview(${item.id}, '${escapeHtml(item.order_id || '')}')">核查放行</button>`
+            : '<span class="text-muted small">-</span>';
+        const msgText = item.message || item.error_code || '-';
+        return `
+            <tr>
+                <td>
+                    <div class="fw-semibold font-monospace small text-nowrap">${escapeHtml(item.order_id || '-')}</div>
+                    <div class="text-muted small font-monospace text-nowrap" title="request_id / idempotency_key">${escapeHtml(item.delivery_request_id || '')}</div>
+                </td>
+                <td class="text-nowrap">
+                    <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
+                    ${resolvedHint}
+                </td>
+                <td class="small external-request-msg-cell" title="${escapeHtml(msgText)}">
+                    <div class="text-truncate">${escapeHtml(msgText)}</div>
+                    <div class="text-muted text-nowrap" style="font-size: 11px;">${escapeHtml(formatDateTime(item.updated_at || item.created_at || ''))}</div>
+                </td>
+                <td class="text-nowrap">${actionHtml}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+async function resolveExternalDeliveryReview(recordId, orderId) {
+    if (!confirm(`确认已完成上游核对并放行订单 ${orderId} 吗？\n\n放行后将解除该订单的待核查锁定，允许外部系统使用新的 idempotency_key 重新发起发货。`)) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-delivery-requests/${recordId}/resolve-review`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ note: '管理员在后台核对上游状态后放行' })
+        });
+        const data = await response.json();
+        if (response.ok && data.success) {
+            showToast(data.message || '已解除待核查锁定', 'success');
+            loadExternalDeliveryRequests();
+        } else {
+            showToast(`放行失败: ${data.detail || data.message || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`放行失败: ${error.message}`, 'danger');
     }
 }
 
@@ -18941,6 +19279,12 @@ async function manualDeliverOrder(orderId) {
                 showToast(`发货成功！\n${result.message}`, 'success');
                 // 刷新今日发货统计
                 refreshTodayDeliveryCount();
+            } else if (result.blocked) {
+                showToast(`已按规则拦截：${result.message}`, 'warning');
+            } else if (result.pending) {
+                showToast(`等待上游就绪：${result.message}`, 'info');
+            } else if (result.requires_manual_review) {
+                showToast(`结果不确定，请先核对上游状态：${result.message}`, 'warning');
             } else {
                 showToast(`发货失败: ${result.message}`, 'warning');
             }

@@ -24616,14 +24616,14 @@ let pmTrendChart = null;
 let _lastPmStatsData = null;
 
 function pmStatusText(status) {
-    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中' }[status] || (status || '-');
+    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中', pending_retry: '等待重试' }[status] || (status || '-');
 }
 
 function pmStatusBadge(status) {
     if (status === 'publishing') {
         return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
     }
-    const map = { success: 'success', failed: 'danger', pending: 'secondary' };
+    const map = { success: 'success', failed: 'danger', pending: 'secondary', pending_retry: 'info' };
     const cls = map[status] || 'secondary';
     return `<span class="badge bg-${cls}">${escapeHtml(pmStatusText(status))}</span>`;
 }
@@ -24805,7 +24805,8 @@ function renderPmCharts(data) {
         success: '#198754',
         failed: '#dc3545',
         pending: '#6c757d',
-        publishing: '#f59e0b'
+        publishing: '#f59e0b',
+        pending_retry: '#0dcaf0'
     };
     const statusColors = (data.by_status || []).map(x => statusColorMap[x.status] || '#64748b');
     const statusCounts = (data.by_status || []).map(x => Number(x.count) || 0);
@@ -24817,13 +24818,29 @@ function renderPmCharts(data) {
         y: { beginAtZero: true, ticks: { color: axisTextColor, precision: 0 }, grid: { color: gridColor } }
     };
 
+    const accountStatus = data.by_account_status || {};
+    const accountIds = Object.keys(accountStatus);
+    const accountLabels = accountIds.length ? accountIds : labels;
+    const statusOrder = ['pending', 'publishing', 'success', 'failed', 'pending_retry'];
+    const accountStatusDatasets = statusOrder.map(s => ({
+        label: pmStatusText(s),
+        data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
+        backgroundColor: statusColorMap[s] || '#64748b',
+        borderRadius: 4,
+    }));
+
     if (pmAccountChart) pmAccountChart.destroy();
     const acEl = document.getElementById('pmAccountChart');
     if (acEl) {
         pmAccountChart = new Chart(acEl, {
             type: 'bar',
-            data: { labels: labels, datasets: [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }] },
-            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+            data: { labels: accountLabels, datasets: accountStatusDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
         });
     }
     if (pmStatusChart) pmStatusChart.destroy();
@@ -24839,13 +24856,35 @@ function renderPmCharts(data) {
             }
         });
     }
+    const accountDate = data.by_account_date || {};
+    const trendAccountIds = Array.from(new Set([...accountIds, ...Object.keys(accountDate)]));
+    const dateSet = new Set();
+    Object.values(accountDate).forEach(days => Object.keys(days).forEach(day => dateSet.add(day)));
+    (data.by_date || []).forEach(x => dateSet.add(x.date));
+    const allDates = Array.from(dateSet).sort();
+    const linePalette = ['#4f46e5', '#0d9488', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#65a30d', '#db2777', '#2563eb', '#ca8a04'];
+    const accountDateDatasets = trendAccountIds.map((id, i) => ({
+        label: id,
+        data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
+        borderColor: linePalette[i % linePalette.length],
+        backgroundColor: linePalette[i % linePalette.length],
+        fill: false,
+        tension: 0.25,
+        pointRadius: 2,
+    }));
+
     if (pmTrendChart) pmTrendChart.destroy();
     const trEl = document.getElementById('pmTrendChart');
     if (trEl) {
         pmTrendChart = new Chart(trEl, {
             type: 'line',
-            data: { labels: dateLabels, datasets: [{ label: '发布量', data: dateCounts, borderColor: '#4f46e5', backgroundColor: 'rgba(79, 70, 229, 0.14)', fill: true, tension: 0.25 }] },
-            options: { responsive: true, maintainAspectRatio: false, scales: cartesianScales, plugins: { legend: { display: false } } }
+            data: { labels: allDates, datasets: accountDateDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
         });
     }
 }

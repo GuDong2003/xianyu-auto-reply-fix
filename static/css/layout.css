@@ -132,6 +132,42 @@
   text-align: center;
 }
 
+/* 子菜单 */
+.nav-item.has-submenu > .nav-link .submenu-arrow {
+  margin-left: auto;
+  margin-right: 0;
+  width: auto;
+  font-size: 0.75rem;
+  transition: transform 0.25s ease;
+}
+
+.nav-item.has-submenu.open > .nav-link .submenu-arrow {
+  transform: rotate(180deg);
+}
+
+.nav-submenu {
+  max-height: 0;
+  overflow: hidden;
+  transition: max-height 0.3s ease;
+}
+
+.nav-item.has-submenu.open > .nav-submenu {
+  max-height: 200px;
+}
+
+.nav-submenu .nav-item {
+  margin: 0.1rem 0;
+}
+
+.nav-submenu .nav-link {
+  padding: 0.6rem 1.5rem 0.6rem 3rem;
+  font-size: 0.9rem;
+}
+
+.sidebar.collapsed .nav-submenu {
+  display: none;
+}
+
 .nav-divider {
   padding: 0.5rem 1rem;
   border-top: 1px solid rgba(255,255,255,0.1);

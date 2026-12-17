@@ -908,3 +908,34 @@
   margin-left: 8px;
   font-size: 0.7rem;
 }
+
+.menu-sort-item.menu-sort-parent {
+  display: block;
+  padding: 0;
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.menu-sort-item.menu-sort-parent .menu-sort-row {
+  display: flex;
+  align-items: center;
+  padding: 10px 15px;
+}
+
+.menu-sort-children {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0 12px 10px 42px;
+}
+
+.menu-sort-item.menu-sort-child {
+  background: #fff;
+  border-style: dashed;
+  padding: 8px 15px;
+}
+
+.menu-sort-item.menu-sort-child .menu-name {
+  color: #6b7280;
+  font-weight: 400;
+}

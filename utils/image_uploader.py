@@ -7,6 +7,7 @@ import json
 import os
 import tempfile
 from typing import Optional, Dict, Any
+from utils.network_utils import detect_aiohttp_family
 from loguru import logger
 from PIL import Image
 import io
@@ -31,7 +32,7 @@ class ImageUploader:
     async def create_session(self):
         """创建HTTP会话"""
         if not self.session:
-            connector = aiohttp.TCPConnector(limit=100, limit_per_host=30)
+            connector = aiohttp.TCPConnector(limit=100, limit_per_host=30, family=detect_aiohttp_family())
             timeout = aiohttp.ClientTimeout(total=30)
             self.session = aiohttp.ClientSession(
                 connector=connector,

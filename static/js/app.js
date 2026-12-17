@@ -138,6 +138,15 @@ const LOADING_SHOW_DELAY = 120;
 // ================================
 // 通用功能 - 菜单切换和导航
 // ================================
+// 点击带子菜单的父级菜单：切换展开状态并跳转到父级页面
+function showParentSection(sectionName) {
+    const navItem = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"]`);
+    if (navItem && navItem.classList.contains('has-submenu')) {
+        navItem.classList.toggle('open');
+    }
+    showSection(sectionName);
+}
+
 function showSection(sectionName) {
     console.log('切换到页面:', sectionName); // 调试信息
 
@@ -170,6 +179,15 @@ function showSection(sectionName) {
     const activeMenuLink = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"] .nav-link`);
     if (activeMenuLink) {
         activeMenuLink.classList.add('active');
+    }
+
+    // 若激活的是子菜单，自动展开其父级菜单
+    const activeNavItem = document.querySelector(`#sidebar .nav-item[data-menu-id="${sectionName}"]`);
+    if (activeNavItem) {
+        const submenuParent = activeNavItem.parentElement ? activeNavItem.parentElement.closest('.nav-item.has-submenu') : null;
+        if (submenuParent) {
+            submenuParent.classList.add('open');
+        }
     }
 
     // 根据不同section加载对应数据
@@ -10984,25 +11002,49 @@ function initMenuManagement() {
 
     const sortedItems = getSortedMenuItems();
 
-    container.innerHTML = sortedItems.map(item => `
-        <div class="menu-sort-item" draggable="true" data-menu-id="${item.id}">
-            <span class="drag-handle">
-                <i class="bi bi-grip-vertical"></i>
-            </span>
-            <span class="menu-icon">
-                <i class="bi ${item.icon}"></i>
-            </span>
-            <span class="menu-name">${item.name}</span>
-            ${item.required ? '<span class="badge bg-secondary">必选</span>' : ''}
-            <div class="menu-checkbox">
-                <div class="form-check form-switch mb-0">
-                    <input class="form-check-input" type="checkbox" id="menu-${item.id}"
-                        ${item.required ? 'checked disabled' : (menuSettings[item.id] !== false ? 'checked' : '')}
-                        data-menu-id="${item.id}">
+    container.innerHTML = sortedItems.map(item => {
+        let childrenHtml = '';
+        if (Array.isArray(item.children) && item.children.length) {
+            childrenHtml = `<div class="menu-sort-children">` + item.children.map(child => `
+                <div class="menu-sort-item menu-sort-child" data-menu-id="${child.id}">
+                    <span class="drag-handle"></span>
+                    <span class="menu-icon">
+                        <i class="bi ${child.icon}"></i>
+                    </span>
+                    <span class="menu-name">${child.name}</span>
+                    ${child.required ? '<span class="badge bg-secondary">必选</span>' : ''}
+                    <div class="menu-checkbox">
+                        <div class="form-check form-switch mb-0">
+                            <input class="form-check-input" type="checkbox" id="menu-${child.id}"
+                                ${child.required ? 'checked disabled' : (menuSettings[child.id] !== false ? 'checked' : '')}
+                                data-menu-id="${child.id}">
+                        </div>
+                    </div>
+                </div>`).join('') + `</div>`;
+        }
+
+        return `
+        <div class="menu-sort-item menu-sort-parent" draggable="true" data-menu-id="${item.id}">
+            <div class="menu-sort-row">
+                <span class="drag-handle">
+                    <i class="bi bi-grip-vertical"></i>
+                </span>
+                <span class="menu-icon">
+                    <i class="bi ${item.icon}"></i>
+                </span>
+                <span class="menu-name">${item.name}</span>
+                ${item.required ? '<span class="badge bg-secondary">必选</span>' : ''}
+                <div class="menu-checkbox">
+                    <div class="form-check form-switch mb-0">
+                        <input class="form-check-input" type="checkbox" id="menu-${item.id}"
+                            ${item.required ? 'checked disabled' : (menuSettings[item.id] !== false ? 'checked' : '')}
+                            data-menu-id="${item.id}">
+                    </div>
                 </div>
             </div>
-        </div>
-    `).join('');
+            ${childrenHtml}
+        </div>`;
+    }).join('');
 
     // 绑定拖拽事件
     initDragAndDrop();
@@ -11013,7 +11055,7 @@ function initDragAndDrop() {
     const container = document.getElementById('menuManagementList');
     if (!container) return;
 
-    const items = container.querySelectorAll('.menu-sort-item');
+    const items = container.querySelectorAll('.menu-sort-item[draggable="true"]');
 
     items.forEach(item => {
         item.addEventListener('dragstart', handleDragStart);
@@ -11062,7 +11104,7 @@ function handleDrop(e) {
 
     if (draggedItem !== this) {
         const container = document.getElementById('menuManagementList');
-        const items = Array.from(container.querySelectorAll('.menu-sort-item'));
+        const items = Array.from(container.querySelectorAll('.menu-sort-item[draggable="true"]'));
         const draggedIndex = items.indexOf(draggedItem);
         const targetIndex = items.indexOf(this);
 
@@ -11082,7 +11124,7 @@ function getCurrentMenuOrder() {
     const container = document.getElementById('menuManagementList');
     if (!container) return [];
 
-    const items = container.querySelectorAll('.menu-sort-item');
+    const items = container.querySelectorAll('.menu-sort-item[draggable="true"]');
     return Array.from(items).map(item => item.dataset.menuId);
 }
 
@@ -11096,6 +11138,17 @@ async function saveMenuSettings() {
             if (checkbox) {
                 visibility[item.id] = checkbox.checked;
             }
+        }
+        // 子菜单项显示/隐藏
+        if (Array.isArray(item.children)) {
+            item.children.forEach(child => {
+                if (!child.required) {
+                    const childCheckbox = document.getElementById(`menu-${child.id}`);
+                    if (childCheckbox) {
+                        visibility[child.id] = childCheckbox.checked;
+                    }
+                }
+            });
         }
     });
 
@@ -11200,6 +11253,17 @@ function applyMenuSettings() {
 
             // 设置顺序（通过CSS order属性）
             menuItem.style.order = index;
+
+            // 处理子菜单项的显示/隐藏
+            if (Array.isArray(item.children)) {
+                item.children.forEach(child => {
+                    const childItem = menuItem.querySelector(`.nav-item[data-menu-id="${child.id}"]`);
+                    if (childItem && !child.required) {
+                        const childVisible = menuSettings[child.id] !== false;
+                        childItem.style.display = childVisible ? '' : 'none';
+                    }
+                });
+            }
         }
     });
 
@@ -11745,6 +11809,7 @@ async function doRestartSystem() {
 async function loadItemPublish() {
     ensureItemPublishPageInitialized();
     handlePublishDeliveryChoiceChange();
+    initPublishTunableSettings();
     await Promise.all([
         loadItemPublishAccounts(),
         loadItemPublishMaterials(),
@@ -13012,7 +13077,8 @@ function getItemPublishStatusBadge(status) {
         success: { text: '成功', cls: 'text-bg-success' },
         failed: { text: '失败', cls: 'text-bg-danger' },
         publishing: { text: '发布中', cls: 'text-bg-primary' },
-        pending: { text: '等待中', cls: 'text-bg-secondary' }
+        pending: { text: '等待中', cls: 'text-bg-secondary' },
+        pending_retry: { text: '等待重试', cls: 'text-bg-info' }
     };
     const item = statusMap[status] || { text: status || '未知', cls: 'text-bg-light text-dark border' };
     return `<span class="badge ${item.cls}">${escapeHtml(item.text)}</span>`;
@@ -17298,6 +17364,91 @@ async function loadSystemSettings() {
         if (dashboardHotUpdateGroup) {
             dashboardHotUpdateGroup.style.display = 'none';
         }
+    }
+}
+
+// 初始化商品发布参数卡片（仅管理员可见，位于商品发布页底部）
+async function initPublishTunableSettings() {
+    const card = document.getElementById('publish-tunable-settings');
+    if (!card) return;
+    try {
+        const response = await fetch(`${apiBase}/verify`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            const result = await response.json();
+            const isAdmin = result.is_admin === true;
+            card.style.display = isAdmin ? 'block' : 'none';
+            if (isAdmin) {
+                await loadPublishTunableSettings();
+            }
+        } else {
+            card.style.display = 'none';
+        }
+    } catch (e) {
+        card.style.display = 'none';
+        console.error('初始化商品发布参数失败:', e);
+    }
+}
+
+// 加载商品发布参数设置
+async function loadPublishTunableSettings() {
+    try {
+        const response = await fetch('/system-settings', {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('加载商品发布参数失败');
+        const settings = await response.json();
+        const intervalInput = document.getElementById('accountPublishInterval');
+        const idleInput = document.getElementById('accountPublishIdleTimeout');
+        const retryInput = document.getElementById('accountPublishMaxReloginRetry');
+        const backoffInput = document.getElementById('accountPublishReloginBackoff');
+        if (intervalInput) intervalInput.value = settings.account_publish_interval || '8';
+        if (idleInput) idleInput.value = settings.account_publish_idle_timeout || '120';
+        if (retryInput) retryInput.value = settings.account_publish_max_relogin_retry || '2';
+        if (backoffInput) backoffInput.value = settings.account_publish_relogin_backoff || '5';
+    } catch (e) {
+        console.error('加载商品发布参数失败:', e);
+    }
+}
+
+async function savePublishTunableSettings() {
+    const statusBox = document.getElementById('publishTunableSettingsStatus');
+    const payloads = [
+        { key: 'account_publish_interval', input: 'accountPublishInterval', desc: '同账号发布间隔（秒）' },
+        { key: 'account_publish_idle_timeout', input: 'accountPublishIdleTimeout', desc: '队列空闲回收（秒）' },
+        { key: 'account_publish_max_relogin_retry', input: 'accountPublishMaxReloginRetry', desc: '登录态失效重试次数' },
+        { key: 'account_publish_relogin_backoff', input: 'accountPublishReloginBackoff', desc: '重试退避（秒）' },
+    ];
+    try {
+        for (const p of payloads) {
+            const el = document.getElementById(p.input);
+            if (!el) continue;
+            const value = String(el.value).trim();
+            if (value === '') {
+                showToast(`${p.desc} 不能为空`, 'warning');
+                return;
+            }
+            const response = await fetch(`/system-settings/${p.key}`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${authToken}`
+                },
+                body: JSON.stringify({ value: value, description: p.desc }),
+            });
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.detail || `${p.desc} 保存失败`);
+            }
+        }
+        if (statusBox) {
+            statusBox.classList.remove('d-none');
+            statusBox.textContent = '商品发布参数已保存，下次发布立即生效';
+        }
+        showToast('商品发布参数已保存', 'success');
+    } catch (e) {
+        showToast(e.message || '保存失败', 'danger');
     }
 }
 

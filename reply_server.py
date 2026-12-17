@@ -1096,22 +1096,35 @@ def generate_token() -> str:
 
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
-    """验证token并返回用户信息"""
+    """验证token并返回用户信息（兼容会话 token 与长期 API Token）"""
     if not credentials:
         return None
 
     token = credentials.credentials
-    if token not in SESSION_TOKENS:
-        return None
+    if token in SESSION_TOKENS:
+        token_data = SESSION_TOKENS[token]
+        # 检查token是否过期
+        if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
+            del SESSION_TOKENS[token]
+            return None
+        return token_data
 
-    token_data = SESSION_TOKENS[token]
+    # 长期 API Token（api_tokens 表，绑定生成它的用户，角色随该用户）
+    try:
+        api_user_id = db_manager.get_user_id_by_api_token(token)
+        if api_user_id is not None:
+            user = db_manager.get_user_by_id(api_user_id)
+            if user:
+                return {
+                    'user_id': user['id'],
+                    'username': user['username'],
+                    'is_admin': bool(user.get('is_admin')),
+                    'timestamp': time.time(),
+                }
+    except Exception as e:
+        logger.warning(f"API Token 校验失败: {e}")
 
-    # 检查token是否过期
-    if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
-        del SESSION_TOKENS[token]
-        return None
-
-    return token_data
+    return None
 
 
 def verify_admin_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Dict[str, Any]:
@@ -2034,6 +2047,19 @@ def list_account_login_audit(page:int=1,page_size:int=50,success:Optional[bool]=
                              current_user:Dict[str,Any]=Depends(get_current_user)):
     from utils.login_audit import LoginAuditStore
     return LoginAuditStore(db_manager).list_accounts(current_user['user_id'],page,page_size,success,keyword)
+
+
+# API Token 查询/生成（管理员）
+@app.get('/api-token')
+def get_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
+    token = db_manager.get_api_token_by_user(current_user['user_id']) or ''
+    return {"success": True, "token": token, "configured": bool(token)}
+
+
+@app.post('/api-token/generate')
+def generate_api_token(current_user: Dict[str, Any] = Depends(get_current_user)):
+    token = db_manager.create_api_token(current_user['user_id'])
+    return {"success": True, "token": token}
 
 
 # 验证token接口
@@ -3240,6 +3266,10 @@ ADMIN_MUTABLE_SYSTEM_SETTING_KEYS = frozenset({
     'qq_notification_api_url',
     'auto_comment_api_url',
     'auto_red_flower_interval_seconds',
+    'account_publish_interval',
+    'account_publish_idle_timeout',
+    'account_publish_max_relogin_retry',
+    'account_publish_relogin_backoff',
     'qq_reply_secret_key',
 })
 
@@ -3256,6 +3286,13 @@ BOOLEAN_SYSTEM_SETTING_KEYS = frozenset({
     'smtp_use_tls',
     'smtp_use_ssl',
     'risk_control_night_mode_enabled',
+})
+
+PUBLISH_TUNABLE_SETTING_KEYS = frozenset({
+    'account_publish_interval',
+    'account_publish_idle_timeout',
+    'account_publish_max_relogin_retry',
+    'account_publish_relogin_backoff',
 })
 
 
@@ -3314,6 +3351,32 @@ def _validate_system_setting_value(key: str, value: str) -> str:
         if interval < 30 or interval > 86400:
             raise HTTPException(status_code=400, detail='自动求小红花检查间隔必须是 30-86400 的整数秒')
         return str(interval)
+
+    if key in PUBLISH_TUNABLE_SETTING_KEYS:
+        raw = str(value).strip()
+        if not raw:
+            raise HTTPException(status_code=400, detail=f'{key} 不能为空')
+        try:
+            number = float(raw)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail=f'{key} 必须是数字')
+        if key == 'account_publish_max_relogin_retry':
+            if number < 0 or number > 10 or number != int(number):
+                raise HTTPException(status_code=400, detail='账号发布自动重试次数必须是 0-10 的整数')
+            return str(int(number))
+        if key == 'account_publish_idle_timeout':
+            if number < 30 or number > 3600:
+                raise HTTPException(status_code=400, detail='账号发布队列空闲回收时间必须是 30-3600 秒')
+            return str(number)
+        if key == 'account_publish_interval':
+            if number < 0 or number > 3600:
+                raise HTTPException(status_code=400, detail='账号发布间隔必须是 0-3600 秒')
+            return str(number)
+        if key == 'account_publish_relogin_backoff':
+            if number < 0 or number > 600:
+                raise HTTPException(status_code=400, detail='账号发布重试退避必须是 0-600 秒')
+            return str(number)
+        return str(number)
 
     if key in URL_SYSTEM_SETTING_KEYS:
         normalized = str(value or '').strip()
@@ -10832,6 +10895,16 @@ async def _sync_items_after_publish(
         await xianyu_instance.close_session()
 
 
+async def _confirm_published_by_on_sale(cookie_id: str, cookies_str: str, title: str) -> Optional[str]:
+    """发布接口挂起/异常后，查在售列表确认商品是否实际已上架。返回 item_id 或 None。"""
+    try:
+        await _sync_items_after_publish(cookie_id, cookies_str, published_item_id=None)
+        return db_manager.find_item_id_by_title(cookie_id, title)
+    except Exception as e:
+        logger.warning(f"查在售兜底失败: cookie_id={cookie_id}, error={mask_sensitive_text(e)}")
+        return None
+
+
 PRODUCT_PUBLISH_DELIVERY_CHOICES = {"包邮", "按距离计费", "一口价", "无需邮寄"}
 
 
@@ -10969,6 +11042,14 @@ def _summarize_publish_sync(sync_result: Dict[str, Any]) -> Tuple[str, str, int,
     return sync_status, sync_message, sync_total_count, sync_saved_count
 
 
+class PublishFailureHTTPException(HTTPException):
+    """携带发布失败类别（login_expired / risk_control）的 HTTPException。"""
+
+    def __init__(self, status_code: int, detail: Any = None, failure_type: str = ""):
+        super().__init__(status_code=status_code, detail=detail)
+        self.failure_type = failure_type
+
+
 async def _publish_product_to_account(
     *,
     current_user: Dict[str, Any],
@@ -10987,7 +11068,7 @@ async def _publish_product_to_account(
     batch_id: Optional[str] = None,
     log_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    from utils.item_publisher import ItemPublisher, format_publish_error
+    from utils.item_publisher import ItemPublisher, format_publish_error, PublishLoginExpired, PublishRiskControl
 
     user_prefix = get_user_log_prefix(current_user)
     created_log_id = log_id
@@ -11198,6 +11279,18 @@ async def _publish_product_to_account(
         if created_log_id and not publish_succeeded:
             db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
         raise HTTPException(status_code=400, detail=err_msg)
+    except PublishLoginExpired as exc:
+        err_msg = format_publish_error(exc, step=_active_step())
+        if created_log_id and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"登录态失效：{err_msg}")
+        logger.warning(f"{user_prefix} 商品发布登录态失效: cookie_id={cleaned_account_id}, error={mask_sensitive_text(err_msg)}")
+        raise PublishFailureHTTPException(status_code=400, detail=err_msg, failure_type="login_expired")
+    except PublishRiskControl as exc:
+        err_msg = format_publish_error(exc, step=_active_step())
+        if created_log_id and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='pending_retry', error_message=f"风控拦截：{err_msg}")
+        logger.warning(f"{user_prefix} 商品发布触发风控: cookie_id={cleaned_account_id}, error={mask_sensitive_text(err_msg)}")
+        raise PublishFailureHTTPException(status_code=400, detail=err_msg, failure_type="risk_control")
     except RuntimeError as exc:
         err_msg = format_publish_error(exc, step=_active_step())
         if created_log_id and not publish_succeeded:
@@ -11212,18 +11305,111 @@ async def _publish_product_to_account(
         raise HTTPException(status_code=500, detail=f"商品发布异常: {err_msg}")
 
 
-async def _run_product_batch_publish(batch_id: str, jobs: List[Dict[str, Any]], current_user: Dict[str, Any]):
-    from utils.item_publisher import format_publish_error
+# —— 每账号发布队列：账号内串行 + 限速，账号间并行互不阻塞 ——
+def _read_account_publish_setting(key: str, env_key: str, default: float) -> float:
+    """读取账号发布可调参数：优先 DB 系统设置，其次环境变量，最后默认值。"""
+    raw = None
+    try:
+        raw = db_manager.get_system_setting(key)
+    except Exception:
+        raw = None
+    if raw is None or str(raw).strip() == "":
+        raw = os.environ.get(env_key, "")
+    try:
+        return float(str(raw).strip())
+    except (TypeError, ValueError):
+        return default
 
-    user_prefix = get_user_log_prefix(current_user)
-    logger.info(f"{user_prefix} 商品批量发布任务开始: batch_id={batch_id}, total={len(jobs)}")
-    for index, job in enumerate(jobs):
+
+def _get_account_publish_interval() -> float:
+    return max(0.0, min(_read_account_publish_setting("account_publish_interval", "ACCOUNT_PUBLISH_INTERVAL", 8.0), 3600.0))
+
+
+def _get_account_publish_idle_timeout() -> float:
+    return max(30.0, min(_read_account_publish_setting("account_publish_idle_timeout", "ACCOUNT_PUBLISH_IDLE_TIMEOUT", 120.0), 3600.0))
+
+
+def _get_account_publish_max_relogin_retry() -> int:
+    value = _read_account_publish_setting("account_publish_max_relogin_retry", "ACCOUNT_PUBLISH_MAX_RELOGIN_RETRY", 2.0)
+    try:
+        return max(0, min(int(value), 10))
+    except (TypeError, ValueError):
+        return 2
+
+
+def _get_account_publish_relogin_backoff() -> float:
+    return max(0.0, min(_read_account_publish_setting("account_publish_relogin_backoff", "ACCOUNT_PUBLISH_RELOGIN_BACKOFF", 5.0), 600.0))
+
+
+_account_publish_workers: Dict[str, "_AccountPublishWorker"] = {}
+
+
+async def _trigger_account_cookie_refresh(account_id: str) -> bool:
+    """触发指定账号的 Cookie 刷新，复用 live 实例现成的刷新+验证链路。"""
+    try:
+        from XianyuAutoAsync import XianyuLive
+    except Exception:
+        XianyuLive = None
+    live = XianyuLive.get_instance(account_id) if XianyuLive else None
+    if live is None:
+        logger.warning(f"账号 live 实例不存在，跳过自动刷新: account_id={account_id}")
+        return False
+    try:
+        await _run_live_instance_on_manager_loop(
+            account_id,
+            lambda: live._execute_cookie_refresh(time.time()),
+            timeout=240.0,
+        )
+        return True
+    except Exception as exc:
+        logger.warning(f"触发账号 Cookie 刷新失败: account_id={account_id}, error={mask_sensitive_text(exc)}")
+        return False
+
+
+class _AccountPublishWorker:
+    """单个账号的发布队列：串行消费 + 发布间隔限速。"""
+
+    def __init__(self, account_id: str, current_user: Dict[str, Any]):
+        self.account_id = account_id
+        self.current_user = current_user
+        self.queue: "asyncio.Queue[Dict[str, Any]]" = asyncio.Queue()
+        self._task: Optional["asyncio.Task"] = None
+
+    def start(self):
+        if self._task is None or self._task.done():
+            self._task = asyncio.create_task(self._run())
+
+    def is_alive(self) -> bool:
+        return self._task is not None and not self._task.done()
+
+    async def _run(self):
+        try:
+            while True:
+                try:
+                    job = await asyncio.wait_for(self.queue.get(), timeout=_get_account_publish_idle_timeout())
+                except asyncio.TimeoutError:
+                    # 空闲超时：确认队列真的空了再退出，避免把刚塞进来的 job 丢掉
+                    if self.queue.empty():
+                        break
+                    continue
+                try:
+                    await self._publish_job(job)
+                finally:
+                    self.queue.task_done()
+                await asyncio.sleep(_get_account_publish_interval())
+        finally:
+            if _account_publish_workers.get(self.account_id) is self:
+                _account_publish_workers.pop(self.account_id, None)
+                logger.info(f"{get_user_log_prefix(self.current_user)} 账号发布队列空闲退出: account_id={self.account_id}")
+
+    async def _publish_job(self, job: Dict[str, Any]):
         material = job.get('material') or {}
         log_id = job.get('log_id')
         account_id = job.get('account_id')
+        batch_id = job.get('batch_id')
         try:
             await _publish_product_to_account(
-                current_user=current_user,
+                current_user=self.current_user,
                 account_id=account_id,
                 title=material.get('title'),
                 description=material.get('description'),
@@ -11239,43 +11425,78 @@ async def _run_product_batch_publish(batch_id: str, jobs: List[Dict[str, Any]], 
                 batch_id=batch_id,
                 log_id=log_id,
             )
-        except asyncio.CancelledError as exc:
-            cancel_msg = format_publish_error(exc, step="批量发布")
-            for remaining_job in jobs[index:]:
-                remaining_log_id = remaining_job.get('log_id')
-                if not remaining_log_id:
-                    continue
-                existing_log = db_manager.get_publish_log(remaining_log_id, current_user['user_id'])
-                if existing_log and existing_log.get('status') in ('pending', 'publishing'):
-                    db_manager.update_publish_log(
-                        remaining_log_id,
-                        status='failed',
-                        error_message=cancel_msg,
-                    )
-            logger.warning(f"{user_prefix} 商品批量发布任务已取消: batch_id={batch_id}, index={index}")
-            raise
+        except PublishFailureHTTPException as exc:
+            await self._handle_relogin_retry(job, exc.failure_type, str(exc.detail))
         except HTTPException as exc:
-            detail_text = str(exc.detail).strip() if exc.detail is not None else ""
-            err_msg = detail_text or format_publish_error(exc, step="批量发布")
             if log_id:
-                existing_log = db_manager.get_publish_log(log_id, current_user['user_id'])
-                if not existing_log or existing_log.get('status') in ('pending', 'publishing'):
-                    db_manager.update_publish_log(log_id, status='failed', error_message=err_msg)
+                db_manager.update_publish_log(log_id, status='failed', error_message=str(exc.detail))
             logger.warning(
-                f"{user_prefix} 商品批量发布失败: batch_id={batch_id}, "
-                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(err_msg)}"
+                f"{get_user_log_prefix(self.current_user)} 商品批量发布失败: batch_id={batch_id}, "
+                f"account_id={account_id}, material_id={material.get('id')}, error={exc.detail}"
             )
         except Exception as exc:
+            from utils.item_publisher import format_publish_error
             err_msg = format_publish_error(exc, step="批量发布")
             if log_id:
-                existing_log = db_manager.get_publish_log(log_id, current_user['user_id'])
+                existing_log = db_manager.get_publish_log(log_id, self.current_user['user_id'])
                 if not existing_log or existing_log.get('status') in ('pending', 'publishing'):
                     db_manager.update_publish_log(log_id, status='failed', error_message=err_msg)
             logger.error(
-                f"{user_prefix} 商品批量发布异常: batch_id={batch_id}, "
+                f"{get_user_log_prefix(self.current_user)} 商品批量发布异常: batch_id={batch_id}, "
                 f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(err_msg)}"
             )
-    logger.info(f"{user_prefix} 商品批量发布任务结束: batch_id={batch_id}")
+
+    async def _handle_relogin_retry(self, job: Dict[str, Any], failure_type: str, message: str):
+        """登录态失效/风控：触发账号刷新后重试，超过上限才判失败。"""
+        retry_count = int(job.get("retry_count") or 0)
+        log_id = job.get("log_id")
+        material_id = (job.get("material") or {}).get("id")
+        if retry_count >= _get_account_publish_max_relogin_retry():
+            if log_id:
+                db_manager.update_publish_log(log_id, status='failed', error_message=f"重试仍失败：{message}")
+            logger.warning(
+                f"{get_user_log_prefix(self.current_user)} 商品发布重试耗尽: account_id={self.account_id}, "
+                f"material_id={material_id}, error={message}"
+            )
+            return
+        logger.info(
+            f"{get_user_log_prefix(self.current_user)} 商品发布触发刷新重试: account_id={self.account_id}, "
+            f"type={failure_type}, retry={retry_count + 1}, material_id={material_id}"
+        )
+        await _trigger_account_cookie_refresh(self.account_id)
+        await asyncio.sleep(_get_account_publish_relogin_backoff() * (retry_count + 1))
+        job["retry_count"] = retry_count + 1
+        self.queue.put_nowait(job)
+
+
+def _get_account_publish_worker(account_id: str, current_user: Dict[str, Any]) -> "_AccountPublishWorker":
+    """惰性创建账号发布队列：同一账号复用同一个 worker，账号间各自独立。"""
+    worker = _account_publish_workers.get(account_id)
+    if worker is None or not worker.is_alive():
+        worker = _AccountPublishWorker(account_id, current_user)
+        _account_publish_workers[account_id] = worker
+        worker.start()
+    return worker
+
+
+async def _run_product_batch_publish(batch_id: str, jobs: List[Dict[str, Any]], current_user: Dict[str, Any]):
+    logger.info(f"{get_user_log_prefix(current_user)} 商品批量发布任务开始: batch_id={batch_id}, total={len(jobs)}")
+
+    # 按账号分组：每个账号的 job 走自己的队列，账号间并行
+    by_account: Dict[str, List[Dict[str, Any]]] = {}
+    for job in jobs:
+        job = dict(job)
+        job["batch_id"] = batch_id
+        by_account.setdefault(job.get("account_id") or "", []).append(job)
+
+    for account_id, account_jobs in by_account.items():
+        worker = _get_account_publish_worker(account_id, current_user)
+        for job in account_jobs:
+            worker.queue.put_nowait(job)
+
+    logger.info(
+        f"{get_user_log_prefix(current_user)} 商品批量发布已派发到 {len(by_account)} 个账号队列: batch_id={batch_id}"
+    )
 
 
 class AutoRelistCreate(BaseModel):

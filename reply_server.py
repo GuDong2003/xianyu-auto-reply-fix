@@ -10444,7 +10444,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
                 raise HTTPException(status_code=404, detail="卡券不存在")
 
         rule_id = db_manager.create_delivery_rule(
-            keyword=keyword or None,
+            keyword=keyword,
             card_id=card_id,
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
@@ -10483,18 +10483,28 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
+        existing = db_manager.get_delivery_rule_by_id(rule_id, user_id)
+        if not existing:
+            raise HTTPException(status_code=404, detail="发货规则不存在")
+
         card_id = rule_data.get('card_id')
-        keyword = rule_data.get('keyword')
-        has_keyword = bool(str(keyword or '').strip())
+        if 'keyword' in rule_data:
+            keyword_param = str(rule_data.get('keyword') or '').strip()
+            effective_keyword = keyword_param
+        else:
+            keyword_param = None
+            effective_keyword = str(existing.get('keyword') or '').strip()
+
         # item_id 可传字符串（换行/逗号分隔）或列表；显式传空表示清空绑定
         if 'item_id' in rule_data:
             normalized_item_id = _normalize_delivery_item_ids(rule_data.get('item_id'))
             item_id_param = normalized_item_id if normalized_item_id else ''
+            effective_item_id = normalized_item_id
         else:
-            normalized_item_id = None
             item_id_param = None
-        has_item_id = bool(normalized_item_id)
-        if not has_keyword and not has_item_id:
+            effective_item_id = _normalize_delivery_item_ids(existing.get('item_id'))
+
+        if not effective_keyword and not effective_item_id:
             raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
 
         if card_id is not None:
@@ -10504,11 +10514,11 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
 
         success = db_manager.update_delivery_rule(
             rule_id=rule_id,
-            keyword=keyword,
+            keyword=keyword_param,
             card_id=card_id,
-            delivery_count=rule_data.get('delivery_count', 1),
-            enabled=rule_data.get('enabled', True),
-            description=rule_data.get('description'),
+            delivery_count=rule_data.get('delivery_count') if 'delivery_count' in rule_data else None,
+            enabled=rule_data.get('enabled') if 'enabled' in rule_data else None,
+            description=rule_data.get('description') if 'description' in rule_data else None,
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
             item_id=item_id_param,

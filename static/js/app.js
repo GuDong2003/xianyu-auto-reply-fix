@@ -2247,6 +2247,7 @@ function renderDashboardDeliveryLogs(logs) {
             two_spec_exact: '两组规格',
             blocked_no_rule: '无规则',
             blocked_no_spec_parsed: '缺少规格',
+            blocked_multiple_item_rules: '同商品多规则阻断',
             blocked_multiple_no_spec_rules: '多规则阻断',
             blocked_rule_mode_mismatch: '模式不一致',
             deferred_external_only: '待外部授权',
@@ -9792,14 +9793,15 @@ function renderDeliveryRulesList(rules) {
         ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
         : '';
 
-    const boundItems = String(rule.item_id || '').split('\n').filter(x => x.trim());
+    const keywordText = String(rule.keyword || '').trim();
+    const boundItems = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
     const boundItemsHtml = boundItems.length
-        ? `<div class="mt-1">${boundItems.map(id => `<span class="badge bg-light text-dark border me-1" title="绑定商品 ${escapeHtml(id)}">${escapeHtml(id)}</span>`).join('')}</div>`
+        ? `<div class="${keywordText ? 'mt-1' : ''}">${boundItems.map(id => `<span class="badge bg-light text-dark border me-1" title="绑定商品 ${escapeHtml(id)}">${escapeHtml(id)}</span>`).join('')}</div>`
         : '';
 
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${escapeHtml(rule.keyword || '')}</div>
+        ${keywordText ? `<div class="fw-bold">${escapeHtml(keywordText)}</div>` : '<div class="text-muted small">仅按绑定商品匹配</div>'}
         ${boundItemsHtml}
         ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
         </td>
@@ -9887,33 +9889,47 @@ function updateDeliveryTriggerModeHint(selectId, hintId) {
 
 // 加载商品列表用于绑定多选下拉框
 async function loadItemsForSelect(selectId, selectedItemIds) {
+    const select = document.getElementById(selectId);
+    if (!select) return;
+    const normalizedSelected = Array.isArray(selectedItemIds)
+        ? Array.from(new Set(selectedItemIds.map(x => String(x || '').trim()).filter(Boolean)))
+        : [];
+    const seenIds = new Set();
+    select.innerHTML = '';
+
     try {
         const response = await fetch(`${apiBase}/items`, {
             headers: { 'Authorization': `Bearer ${authToken}` }
         });
-        const select = document.getElementById(selectId);
-        if (!select) return;
-        select.innerHTML = '';
-        if (!response.ok) return;
-        const data = await response.json();
-        const items = Array.isArray(data.items) ? data.items : [];
-        items.forEach(item => {
-            const itemId = String(item.item_id || '').trim();
-            if (!itemId) return;
-            const title = String(item.item_title || '').trim();
-            const opt = document.createElement('option');
-            opt.value = itemId;
-            opt.textContent = title ? `${title}（${itemId}）` : itemId;
-            select.appendChild(opt);
-        });
-        if (Array.isArray(selectedItemIds)) {
-            for (const opt of select.options) {
-                if (selectedItemIds.includes(opt.value)) opt.selected = true;
-            }
+        if (response.ok) {
+            const data = await response.json();
+            const items = Array.isArray(data.items) ? data.items : [];
+            items.forEach(item => {
+                const itemId = String(item.item_id || '').trim();
+                if (!itemId || seenIds.has(itemId)) return;
+                seenIds.add(itemId);
+                const title = String(item.item_title || '').trim();
+                const opt = document.createElement('option');
+                opt.value = itemId;
+                opt.textContent = title ? `${title}（${itemId}）` : itemId;
+                opt.selected = normalizedSelected.includes(itemId);
+                select.appendChild(opt);
+            });
         }
     } catch (e) {
         console.error('加载商品列表失败:', e);
     }
+
+    // 保留已绑定但当前未在在售列表中的商品ID（如已下架/已售出或列表加载失败），避免编辑保存时静默丢失
+    normalizedSelected.forEach(itemId => {
+        if (seenIds.has(itemId)) return;
+        seenIds.add(itemId);
+        const opt = document.createElement('option');
+        opt.value = itemId;
+        opt.textContent = `${itemId}（当前未在在售列表）`;
+        opt.selected = true;
+        select.appendChild(opt);
+    });
 }
 
 // 显示添加发货规则模态框
@@ -10426,7 +10442,7 @@ async function editDeliveryRule(ruleId) {
 
         // 填充编辑表单
         document.getElementById('editRuleId').value = rule.id;
-        document.getElementById('editProductKeyword').value = rule.keyword;
+        document.getElementById('editProductKeyword').value = rule.keyword || '';
         document.getElementById('editDeliveryCount').value = rule.delivery_count || 1;
         document.getElementById('editRuleEnabled').checked = rule.enabled;
         const editModeEl = document.getElementById('editRuleTriggerMode');
@@ -10441,7 +10457,7 @@ async function editDeliveryRule(ruleId) {
         document.getElementById('editSelectedCard').value = rule.card_id;
 
         // 加载商品多选列表并回填已绑定的商品
-        const boundIds = String(rule.item_id || '').split('\n').filter(x => x.trim());
+        const boundIds = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
         await loadItemsForSelect('editBoundItem', boundIds);
 
         // 显示模态框

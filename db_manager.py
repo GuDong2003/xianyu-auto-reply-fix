@@ -672,6 +672,7 @@ class DBManager:
                 delivery_count INTEGER DEFAULT 1,
                 enabled BOOLEAN DEFAULT TRUE,
                 trigger_mode TEXT NOT NULL DEFAULT 'auto',
+                item_id TEXT,
                 description TEXT,
                 delivery_times INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -5504,6 +5505,26 @@ Cookie数量: {cookie_count}
 
     # ==================== 自动发货规则方法 ====================
 
+    @staticmethod
+    def _normalize_delivery_rule_item_ids(item_id) -> Optional[str]:
+        """将发货规则绑定的商品ID归一化为换行分隔字符串（去空去重保序）；空返回 None。"""
+        if item_id is None:
+            return None
+        if isinstance(item_id, (list, tuple)):
+            raw_parts = [str(x).strip() for x in item_id]
+        else:
+            raw_parts = [x.strip() for x in str(item_id).splitlines()]
+        expanded = []
+        for part in raw_parts:
+            expanded.extend(item.strip() for item in part.split(',') if item.strip())
+        seen = set()
+        result = []
+        for item in expanded:
+            if item and item not in seen:
+                seen.add(item)
+                result.append(item)
+        return '\n'.join(result) if result else None
+
     def create_delivery_rule(self, keyword: str, card_id: int, delivery_count: int = 1,
                            enabled: bool = True, description: str = None, user_id: int = None,
                            trigger_mode: str = 'auto', item_id: str = None):
@@ -5511,6 +5532,11 @@ Cookie数量: {cookie_count}
         from utils.external_delivery import normalize_trigger_mode
 
         normalized_trigger_mode = normalize_trigger_mode(trigger_mode, default='auto', strict=True)
+        normalized_keyword = str(keyword or '').strip()
+        normalized_item_id = self._normalize_delivery_rule_item_ids(item_id)
+        if not normalized_keyword and not normalized_item_id:
+            raise ValueError("商品关键字和绑定商品至少填写一个")
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5525,10 +5551,10 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, trigger_mode, description, user_id, item_id)
                 VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                ''', (keyword, card_id, delivery_count, enabled, normalized_trigger_mode, description, user_id, item_id))
+                ''', (normalized_keyword, card_id, delivery_count, enabled, normalized_trigger_mode, description, user_id, normalized_item_id))
                 self.conn.commit()
                 rule_id = cursor.lastrowid
-                logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id}, 触发模式: {normalized_trigger_mode})")
+                logger.info(f"创建发货规则成功: {normalized_keyword or '[仅绑定商品]'} -> 卡券ID {card_id} (规则ID: {rule_id}, 触发模式: {normalized_trigger_mode})")
                 return rule_id
             except Exception as e:
                 logger.error(f"创建发货规则失败: {e}")
@@ -5603,11 +5629,15 @@ Cookie数量: {cookie_count}
         """
         from utils.external_delivery import normalize_trigger_mode
 
+        if not str(keyword or '').strip():
+            return []
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 non_multi_filter = "AND (c.is_multi_spec = 0 OR c.is_multi_spec IS NULL)" if only_non_multi_spec else ""
                 # 使用更灵活的匹配方式：既支持商品内容包含关键字，也支持关键字包含在商品内容中
+                # 排除 keyword 为空的“纯商品ID绑定”规则，避免 '%' || '' || '%' 退化为 '%%' 通配全店
                 if user_id is not None:
                     cursor.execute(f'''
                     SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
@@ -5620,6 +5650,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.enabled = 1 AND c.enabled = 1 AND dr.user_id = ?
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     {non_multi_filter}
                     ORDER BY
@@ -5641,6 +5672,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     {non_multi_filter}
                     ORDER BY
@@ -5744,7 +5776,7 @@ Cookie数量: {cookie_count}
                 target = str(item_id).strip()
                 rules = []
                 for row in cursor.fetchall():
-                    bound_ids = [x for x in str(row[22] or '').split('\n') if x.strip()]
+                    bound_ids = {x.strip() for x in str(row[22] or '').splitlines() if x.strip()}
                     if target not in bound_ids:
                         continue
                     api_config = row[9]
@@ -5869,7 +5901,7 @@ Cookie数量: {cookie_count}
 
                 if keyword is not None:
                     update_fields.append("keyword = ?")
-                    params.append(keyword)
+                    params.append(str(keyword).strip())
                 if card_id is not None:
                     update_fields.append("card_id = ?")
                     params.append(card_id)
@@ -5887,7 +5919,7 @@ Cookie数量: {cookie_count}
                     params.append(description)
                 if item_id is not None:
                     update_fields.append("item_id = ?")
-                    params.append(item_id)
+                    params.append(self._normalize_delivery_rule_item_ids(item_id))
 
                 if not update_fields:
                     return True  # 没有需要更新的字段
@@ -6285,6 +6317,9 @@ Cookie数量: {cookie_count}
             user_id: 用户ID，用于过滤只属于该用户的发货规则
             expected_mode: 期望规则模式，可选 one_spec 或 two_spec
         """
+        if not str(keyword or '').strip():
+            return []
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -6330,6 +6365,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     AND c.is_multi_spec = 1
                     AND REPLACE(REPLACE(LOWER(TRIM(COALESCE(c.spec_name, ''))), ' ', ''), '　', '') = ?
@@ -6361,6 +6397,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     AND c.is_multi_spec = 1
                     AND REPLACE(REPLACE(LOWER(TRIM(COALESCE(c.spec_name, ''))), ' ', ''), '　', '') = ?

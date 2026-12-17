@@ -257,6 +257,18 @@ class RelistStore:
                     rule['user_id'],
                 ))
                 target.append({'card_id':source['card_id']})
+            # 续售新商品ID：把显式绑定到旧商品ID的发货规则也关联到新商品ID。
+            # 只做显式追加（old→new 映射来自续售流程本身，不按标题猜测），保留旧绑定，不覆盖其它规则。
+            bound_rules = self._all(
+                "SELECT id, item_id FROM delivery_rules WHERE user_id=? AND item_id IS NOT NULL AND TRIM(item_id)!=''",
+                (rule['user_id'],))
+            for bound in bound_rules:
+                ids = [x.strip() for x in str(bound['item_id'] or '').split('\n') if x.strip()]
+                if old in ids and new not in ids:
+                    ids.append(new)
+                    self.db.conn.execute(
+                        "UPDATE delivery_rules SET item_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        ('\n'.join(ids), bound['id']))
             self.db.conn.execute('UPDATE item_info SET is_listed=0 WHERE cookie_id=? AND item_id=?', (account,old))
             self.db.conn.execute("UPDATE auto_relist_rules SET current_item_id=?,status='watching',last_error='',next_run=0,updated_at=CURRENT_TIMESTAMP WHERE id=?", (new,rule['id']))
             self.db.conn.execute("UPDATE auto_relist_events SET state='completed',error='',updated_at=? WHERE id=?", (time.time(),event_id))

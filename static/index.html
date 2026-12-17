@@ -50,7 +50,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.2.11">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -1054,10 +1054,110 @@
                 </div>
               </div>
               <div class="card-body">
-                <div id="publishLogList" class="item-publish-side-list">
-                  <div class="item-publish-preview-empty">暂无发布记录</div>
+                <div class="row g-3">
+                  <div class="col-md-3">
+                    <label for="accountPublishInterval" class="form-label">发布间隔（秒）</label>
+                    <input type="number" class="form-control" id="accountPublishInterval" min="0" max="3600" step="1" value="8">
+                  </div>
+                  <div class="col-md-3">
+                    <label for="accountPublishIdleTimeout" class="form-label">空闲回收（秒）</label>
+                    <input type="number" class="form-control" id="accountPublishIdleTimeout" min="30" max="3600" step="1" value="120">
+                  </div>
+                  <div class="col-md-3">
+                    <label for="accountPublishMaxReloginRetry" class="form-label">重试次数</label>
+                    <input type="number" class="form-control" id="accountPublishMaxReloginRetry" min="0" max="10" step="1" value="2">
+                  </div>
+                  <div class="col-md-3">
+                    <label for="accountPublishReloginBackoff" class="form-label">重试退避（秒）</label>
+                    <input type="number" class="form-control" id="accountPublishReloginBackoff" min="0" max="600" step="1" value="5">
+                  </div>
                 </div>
+                <div class="text-muted small mt-2">
+                  同账号相邻商品间隔 / 队列空闲回收时间 / 登录态失效自动重试次数 / 刷新后重试退避。
+                </div>
+                <div class="mt-3">
+                  <button type="button" class="btn btn-primary" onclick="savePublishTunableSettings()">
+                    <i class="bi bi-check-circle me-1"></i>保存
+                  </button>
+                </div>
+                <div id="publishTunableSettingsStatus" class="alert alert-info mt-3 mb-0 d-none"></div>
               </div>
+            </div>
+          </div>
+        </div>
+
+      </div>
+    </div>
+
+    <!-- 商品管理内容 -->
+    <div id="publish-manage-section" class="content-section">
+      <div class="content-header">
+        <h2 class="mb-0">
+          <i class="bi bi-clipboard-data me-2"></i>
+          发布管理
+        </h2>
+        <p class="text-muted mb-0">查看各账号的发布记录与统计</p>
+      </div>
+      <div class="content-body">
+        <!-- 统计图表 -->
+        <div id="pmChartsArea">
+        <div class="row mb-4">
+          <div class="col-md-7 mb-3 mb-md-0">
+            <div class="card h-100">
+              <div class="card-body">
+                <h6 class="mb-3">各账号发布量</h6>
+                <div class="chart-container" style="height: 280px;"><canvas id="pmAccountChart"></canvas></div>
+              </div>
+            </div>
+          </div>
+          <div class="col-md-5">
+            <div class="card h-100">
+              <div class="card-body">
+                <h6 class="mb-3">发布状态分布</h6>
+                <div class="chart-container" style="height: 280px;"><canvas id="pmStatusChart"></canvas></div>
+              </div>
+            </div>
+          </div>
+        </div>
+        <div class="card mb-4">
+          <div class="card-body">
+            <h6 class="mb-3">近 7 天发布趋势</h6>
+            <div class="chart-container" style="height: 180px;"><canvas id="pmTrendChart"></canvas></div>
+          </div>
+        </div>
+        </div>
+        <div id="pmChartsEmpty" style="display:none;" class="text-center text-muted py-4">
+          <i class="bi bi-inbox me-1"></i>暂无数据
+        </div>
+        <!-- 筛选 + 列表 -->
+        <div class="card">
+          <div class="card-body">
+            <div class="row mb-3">
+              <div class="col-md-4">
+                <label class="form-label">筛选账号</label>
+                <select class="form-select" id="pmAccountFilter" onchange="loadPublishManage(1)"><option value="">所有账号</option></select>
+              </div>
+              <div class="col-md-3">
+                <label class="form-label">筛选状态</label>
+                <select class="form-select" id="pmStatusFilter" onchange="loadPublishManage(1)">
+                  <option value="">所有状态</option>
+                  <option value="success">成功</option>
+                  <option value="failed">失败</option>
+                  <option value="pending">待发布</option>
+                  <option value="publishing">发布中</option>
+                </select>
+              </div>
+            </div>
+            <div class="table-responsive">
+              <table class="table table-hover align-middle">
+                <thead><tr><th>账号</th><th>商品</th><th>状态</th><th>时间</th><th>商品ID</th><th>错误信息</th></tr></thead>
+                <tbody id="pmLogTable"></tbody>
+              </table>
+            </div>
+            <div class="d-flex justify-content-between align-items-center mt-3">
+              <button class="btn btn-outline-secondary btn-sm" id="pmPrevBtn" onclick="loadPublishManage(pmPage-1)">上一页</button>
+              <span id="pmPageInfo" class="text-muted">第 1 页</span>
+              <button class="btn btn-outline-secondary btn-sm" id="pmNextBtn" onclick="loadPublishManage(pmPage+1)">下一页</button>
             </div>
           </div>
         </div>

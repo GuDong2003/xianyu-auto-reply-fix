@@ -316,6 +316,15 @@ class DBManager:
             )
             ''')
 
+            # 创建 API Token 表（每个用户一个长期 token，第三方程序调用用）
+            cursor.execute('''
+            CREATE TABLE IF NOT EXISTS api_tokens (
+                token TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+            )
+            ''')
+
             # 创建图形验证码表
             cursor.execute('''
             CREATE TABLE IF NOT EXISTS captcha_codes (
@@ -7384,6 +7393,22 @@ Cookie数量: {cookie_count}
             self.conn.rollback()
             return False
 
+    def find_item_id_by_title(self, cookie_id: str, title: str) -> Optional[str]:
+        """按账号 + 标题查在售商品的 item_id（发布接口挂起后兜底判断是否已上架）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(
+                    cursor,
+                    "SELECT item_id FROM item_info WHERE cookie_id = ? AND item_title = ? ORDER BY updated_at DESC LIMIT 1",
+                    (cookie_id, title),
+                )
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"按标题查商品失败: {e}")
+                return None
+
     def get_item_info(self, cookie_id: str, item_id: str) -> Optional[Dict]:
         """获取商品信息
 
@@ -8043,6 +8068,46 @@ Cookie数量: {cookie_count}
             except Exception as e:
                 logger.error(f"获取所有用户失败: {e}")
                 return []
+
+    def create_api_token(self, user_id: int) -> Optional[str]:
+        """为用户生成/重置 API Token（每个用户一个），返回 token。"""
+        import secrets
+        token = secrets.token_urlsafe(32)
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute("DELETE FROM api_tokens WHERE user_id = ?", (user_id,))
+                cursor.execute("INSERT INTO api_tokens (token, user_id) VALUES (?, ?)", (token, user_id))
+                self.conn.commit()
+                return token
+            except Exception as e:
+                logger.error(f"生成 API Token 失败: {e}")
+                self.conn.rollback()
+                return None
+
+    def get_api_token_by_user(self, user_id: int) -> Optional[str]:
+        """查询用户的 API Token。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "SELECT token FROM api_tokens WHERE user_id = ?", (user_id,))
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"查询 API Token 失败: {e}")
+                return None
+
+    def get_user_id_by_api_token(self, token: str) -> Optional[int]:
+        """根据 API Token 查 user_id。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                self._execute_sql(cursor, "SELECT user_id FROM api_tokens WHERE token = ?", (token,))
+                row = cursor.fetchone()
+                return row[0] if row else None
+            except Exception as e:
+                logger.error(f"校验 API Token 失败: {e}")
+                return None
 
     def get_user_by_id(self, user_id: int):
         """根据ID获取用户信息"""
@@ -11504,6 +11569,14 @@ Cookie数量: {cookie_count}
                     tuple(params),
                 )
                 by_status = [{'status': r[0], 'count': r[1]} for r in cursor.fetchall()]
+                self._execute_sql(
+                    cursor,
+                    f"SELECT account_id, status, COUNT(*) FROM publish_logs {where} GROUP BY account_id, status",
+                    tuple(params),
+                )
+                by_account_status = {}
+                for account_id, status, cnt in cursor.fetchall():
+                    by_account_status.setdefault(account_id, {})[status] = cnt
                 safe_days = max(1, min(365, int(days or 7)))
                 date_conditions = [*conditions, "created_at >= datetime('now', ?)"]
                 date_where = f"WHERE {' AND '.join(date_conditions)}"
@@ -11513,7 +11586,15 @@ Cookie数量: {cookie_count}
                     tuple(params + [f'-{safe_days} days']),
                 )
                 by_date = [{'date': r[0], 'count': r[1]} for r in cursor.fetchall()]
-                return {'by_account': by_account, 'by_status': by_status, 'by_date': by_date}
+                self._execute_sql(
+                    cursor,
+                    f"SELECT account_id, substr(created_at, 1, 10) AS d, COUNT(*) FROM publish_logs {date_where} GROUP BY account_id, d ORDER BY d",
+                    tuple(params + [f'-{safe_days} days']),
+                )
+                by_account_date = {}
+                for account_id, d, cnt in cursor.fetchall():
+                    by_account_date.setdefault(account_id, {})[d] = cnt
+                return {'by_account': by_account, 'by_status': by_status, 'by_date': by_date, 'by_account_status': by_account_status, 'by_account_date': by_account_date}
             except Exception as e:
                 logger.error(f"查询发布日志统计失败: {e}")
                 return {'by_account': [], 'by_status': [], 'by_date': []}
@@ -11522,13 +11603,13 @@ Cookie数量: {cookie_count}
         """查询批量发布状态。"""
         logs_data = self.list_publish_logs(user_id=user_id, batch_id=batch_id, page=1, page_size=100)
         logs = logs_data.get('list') or []
-        counts = {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0}
+        counts = {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'pending_retry': 0}
         account_map: Dict[str, Dict[str, int]] = {}
         for log in logs:
             status = log.get('status') or 'pending'
             counts[status] = counts.get(status, 0) + 1
             account_id = log.get('account_id') or ''
-            account_counts = account_map.setdefault(account_id, {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'total': 0})
+            account_counts = account_map.setdefault(account_id, {'success': 0, 'failed': 0, 'publishing': 0, 'pending': 0, 'pending_retry': 0, 'total': 0})
             account_counts[status] = account_counts.get(status, 0) + 1
             account_counts['total'] += 1
         total = len(logs)
@@ -11539,7 +11620,8 @@ Cookie数量: {cookie_count}
             'failed': counts.get('failed', 0),
             'publishing': counts.get('publishing', 0),
             'pending': counts.get('pending', 0),
-            'finished': total > 0 and (counts.get('publishing', 0) + counts.get('pending', 0)) == 0,
+            'pending_retry': counts.get('pending_retry', 0),
+            'finished': total > 0 and (counts.get('publishing', 0) + counts.get('pending', 0) + counts.get('pending_retry', 0)) == 0,
             'account_statuses': [
                 {
                     'account_id': account_id,
@@ -11564,6 +11646,33 @@ Cookie数量: {cookie_count}
                 return deleted
             except Exception as e:
                 logger.error(f"清理商品发布日志失败: {e}")
+                self.conn.rollback()
+                return 0
+
+    def cleanup_orphaned_publish_logs(self) -> int:
+        """启动时清理遗留的待发布/发布中/待重试记录。
+
+        发布队列是内存态，进程重启后队列丢失，但数据库里这些状态还残留着，
+        会变成永远不会被处理的僵尸记录。启动时统一标记为失败，便于用户识别并手动重发。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    UPDATE publish_logs
+                    SET status = 'failed',
+                        error_message = CASE
+                            WHEN status = 'publishing' THEN '服务重启，发布中断，可能已发布，请核对商品是否在售'
+                            ELSE '服务重启，发布中断，未执行'
+                        END
+                    WHERE status IN ('pending', 'publishing', 'pending_retry')
+                    """
+                )
+                self.conn.commit()
+                return cursor.rowcount
+            except Exception as e:
+                logger.error(f"清理遗留发布记录失败: {e}")
                 self.conn.rollback()
                 return 0
 

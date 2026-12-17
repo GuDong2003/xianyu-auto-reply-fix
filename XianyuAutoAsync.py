@@ -12507,23 +12507,36 @@ class XianyuLive:
                     logger.warning(
                         f"一组规格订单未找到精确规格规则，尝试降级匹配普通发货规则: {search_text[:50]}..."
                     )
-                    fallback_rules = db_manager.get_delivery_rules_by_keyword(
-                        search_text,
+                    fallback_rules = db_manager.get_delivery_rules_by_item_id(
+                        item_id,
                         user_id=self.user_id,
                         only_non_multi_spec=True
-                    )
-                    if not fallback_rules:
-                        error_message = "一组规格订单未找到匹配的发货规则"
-                        logger.warning(f"{error_message}: {search_text[:50]}...")
-                        return build_result(False, error=error_message, match_mode_value='blocked_no_rule')
-                    if len(fallback_rules) != 1:
+                    ) if item_id else []
+                    if len(fallback_rules) > 1:
                         block_reason = (
-                            f"一组规格订单精确匹配失败后，普通规则兜底匹配到{len(fallback_rules)}条，"
-                            f"已阻断自动发货以避免错发: order_id={order_id or 'unknown'}, "
-                            f"item_id={item_id or 'unknown'}"
+                            f"同一商品绑定了{len(fallback_rules)}条普通发货规则，已阻断自动发货以避免错发: "
+                            f"order_id={order_id or 'unknown'}, item_id={item_id or 'unknown'}"
                         )
                         logger.error(block_reason)
-                        return build_result(False, error=block_reason, match_mode_value='blocked_multiple_no_spec_rules')
+                        return build_result(False, error=block_reason, match_mode_value='blocked_multiple_item_rules')
+                    if not fallback_rules:
+                        fallback_rules = db_manager.get_delivery_rules_by_keyword(
+                            search_text,
+                            user_id=self.user_id,
+                            only_non_multi_spec=True
+                        )
+                        if not fallback_rules:
+                            error_message = "一组规格订单未找到匹配的发货规则"
+                            logger.warning(f"{error_message}: {search_text[:50]}...")
+                            return build_result(False, error=error_message, match_mode_value='blocked_no_rule')
+                        if len(fallback_rules) != 1:
+                            block_reason = (
+                                f"一组规格订单精确匹配失败后，普通规则兜底匹配到{len(fallback_rules)}条，"
+                                f"已阻断自动发货以避免错发: order_id={order_id or 'unknown'}, "
+                                f"item_id={item_id or 'unknown'}"
+                            )
+                            logger.error(block_reason)
+                            return build_result(False, error=block_reason, match_mode_value='blocked_multiple_no_spec_rules')
                     delivery_rules = fallback_rules
                     match_mode = 'one_spec_fallback_no_spec'
                     match_mode_context = match_mode
@@ -12535,22 +12548,37 @@ class XianyuLive:
                 match_mode = 'no_spec_match'
                 match_mode_context = match_mode
                 logger.info(f"无规格订单，尝试匹配普通发货规则: {search_text[:50]}...")
-                delivery_rules = db_manager.get_delivery_rules_by_keyword(
-                    search_text,
-                    user_id=self.user_id,
-                    only_non_multi_spec=True
-                )
-                if not delivery_rules:
-                    error_message = "无规格订单未找到匹配的普通发货规则"
-                    logger.warning(f"{error_message}: {search_text[:50]}...")
-                    return build_result(False, error=error_message, match_mode_value='blocked_no_rule')
-                if len(delivery_rules) != 1:
+                # 优先按商品 item_id 精确匹配（规则已显式绑定商品ID时），避免标题+详情模糊匹配二义性
+                delivery_rules = db_manager.get_delivery_rules_by_item_id(
+                    item_id, user_id=self.user_id, only_non_multi_spec=True
+                ) if item_id else []
+                if len(delivery_rules) == 1:
+                    logger.info(f"按商品ID精确命中唯一发货规则: item_id={item_id}, rule_id={delivery_rules[0].get('id')}")
+                elif len(delivery_rules) > 1:
                     block_reason = (
-                        f"无规格订单匹配到{len(delivery_rules)}条普通规则，已阻断自动发货以避免错发: "
+                        f"同一商品绑定了{len(delivery_rules)}条发货规则，已阻断自动发货以避免错发: "
                         f"order_id={order_id or 'unknown'}, item_id={item_id or 'unknown'}"
                     )
                     logger.error(block_reason)
-                    return build_result(False, error=block_reason, match_mode_value='blocked_multiple_no_spec_rules')
+                    return build_result(False, error=block_reason, match_mode_value='blocked_multiple_item_rules')
+                else:
+                    # 无 item_id 绑定，回退到关键词模糊匹配（兼容历史规则与续售后未绑定的新 item_id）
+                    delivery_rules = db_manager.get_delivery_rules_by_keyword(
+                        search_text,
+                        user_id=self.user_id,
+                        only_non_multi_spec=True
+                    )
+                    if not delivery_rules:
+                        error_message = "无规格订单未找到匹配的普通发货规则"
+                        logger.warning(f"{error_message}: {search_text[:50]}...")
+                        return build_result(False, error=error_message, match_mode_value='blocked_no_rule')
+                    if len(delivery_rules) != 1:
+                        block_reason = (
+                            f"无规格订单匹配到{len(delivery_rules)}条普通规则，已阻断自动发货以避免错发: "
+                            f"order_id={order_id or 'unknown'}, item_id={item_id or 'unknown'}"
+                        )
+                        logger.error(block_reason)
+                        return build_result(False, error=block_reason, match_mode_value='blocked_multiple_no_spec_rules')
 
             # 使用第一个匹配的规则（按关键字长度降序排列，优先匹配更精确的规则）
             rule = delivery_rules[0]

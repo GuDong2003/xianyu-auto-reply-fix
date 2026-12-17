@@ -672,6 +672,7 @@ class DBManager:
                 delivery_count INTEGER DEFAULT 1,
                 enabled BOOLEAN DEFAULT TRUE,
                 trigger_mode TEXT NOT NULL DEFAULT 'auto',
+                item_id TEXT,
                 description TEXT,
                 delivery_times INTEGER DEFAULT 0,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
@@ -1757,6 +1758,14 @@ Cookie数量: {cookie_count}
                     logger.info("已添加 trigger_mode 字段到 delivery_rules 表")
                 else:
                     self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
+
+                # 为delivery_rules表添加item_id字段（如果不存在）——商品ID精确绑定发货规则
+                # 存储格式：换行分隔多个 item_id（一规则可绑定多个商品），无绑定时为 NULL/空串
+                try:
+                    self._execute_sql(cursor, "SELECT item_id FROM delivery_rules LIMIT 1")
+                except sqlite3.OperationalError:
+                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN item_id TEXT")
+                    logger.info("已添加 item_id 字段到 delivery_rules 表")
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:
@@ -5496,13 +5505,38 @@ Cookie数量: {cookie_count}
 
     # ==================== 自动发货规则方法 ====================
 
+    @staticmethod
+    def _normalize_delivery_rule_item_ids(item_id) -> Optional[str]:
+        """将发货规则绑定的商品ID归一化为换行分隔字符串（去空去重保序）；空返回 None。"""
+        if item_id is None:
+            return None
+        if isinstance(item_id, (list, tuple)):
+            raw_parts = [str(x).strip() for x in item_id]
+        else:
+            raw_parts = [x.strip() for x in str(item_id).splitlines()]
+        expanded = []
+        for part in raw_parts:
+            expanded.extend(item.strip() for item in part.split(',') if item.strip())
+        seen = set()
+        result = []
+        for item in expanded:
+            if item and item not in seen:
+                seen.add(item)
+                result.append(item)
+        return '\n'.join(result) if result else None
+
     def create_delivery_rule(self, keyword: str, card_id: int, delivery_count: int = 1,
                            enabled: bool = True, description: str = None, user_id: int = None,
-                           trigger_mode: str = 'auto'):
-        """创建发货规则"""
+                           trigger_mode: str = 'auto', item_id: str = None):
+        """创建发货规则（item_id 为换行分隔的多个商品ID，可空）"""
         from utils.external_delivery import normalize_trigger_mode
 
         normalized_trigger_mode = normalize_trigger_mode(trigger_mode, default='auto', strict=True)
+        normalized_keyword = str(keyword or '').strip()
+        normalized_item_id = self._normalize_delivery_rule_item_ids(item_id)
+        if not normalized_keyword and not normalized_item_id:
+            raise ValueError("商品关键字和绑定商品至少填写一个")
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -5515,12 +5549,12 @@ Cookie数量: {cookie_count}
                         raise ValueError(f"卡券不存在或无权限访问: {card_id}")
 
                 cursor.execute('''
-                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, trigger_mode, description, user_id)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                ''', (keyword, card_id, delivery_count, enabled, normalized_trigger_mode, description, user_id))
+                INSERT INTO delivery_rules (keyword, card_id, delivery_count, enabled, trigger_mode, description, user_id, item_id)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                ''', (normalized_keyword, card_id, delivery_count, enabled, normalized_trigger_mode, description, user_id, normalized_item_id))
                 self.conn.commit()
                 rule_id = cursor.lastrowid
-                logger.info(f"创建发货规则成功: {keyword} -> 卡券ID {card_id} (规则ID: {rule_id}, 触发模式: {normalized_trigger_mode})")
+                logger.info(f"创建发货规则成功: {normalized_keyword or '[仅绑定商品]'} -> 卡券ID {card_id} (规则ID: {rule_id}, 触发模式: {normalized_trigger_mode})")
                 return rule_id
             except Exception as e:
                 logger.error(f"创建发货规则失败: {e}")
@@ -5539,7 +5573,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode, dr.item_id
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.user_id = ?
@@ -5551,7 +5585,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode, dr.item_id
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     ORDER BY dr.created_at DESC
@@ -5577,6 +5611,7 @@ Cookie数量: {cookie_count}
                         'spec_name_2': row[14],
                         'spec_value_2': row[15],
                         'trigger_mode': normalize_trigger_mode(row[16], default='auto'),
+                        'item_id': row[17],
                     })
 
                 return rules
@@ -5594,11 +5629,15 @@ Cookie数量: {cookie_count}
         """
         from utils.external_delivery import normalize_trigger_mode
 
+        if not str(keyword or '').strip():
+            return []
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 non_multi_filter = "AND (c.is_multi_spec = 0 OR c.is_multi_spec IS NULL)" if only_non_multi_spec else ""
                 # 使用更灵活的匹配方式：既支持商品内容包含关键字，也支持关键字包含在商品内容中
+                # 排除 keyword 为空的“纯商品ID绑定”规则，避免 '%' || '' || '%' 退化为 '%%' 通配全店
                 if user_id is not None:
                     cursor.execute(f'''
                     SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
@@ -5611,6 +5650,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.enabled = 1 AND c.enabled = 1 AND dr.user_id = ?
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     {non_multi_filter}
                     ORDER BY
@@ -5632,6 +5672,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     {non_multi_filter}
                     ORDER BY
@@ -5684,6 +5725,97 @@ Cookie数量: {cookie_count}
                 logger.error(f"根据关键字获取发货规则失败: {e}")
                 return []
 
+    def get_delivery_rules_by_item_id(self, item_id: str, user_id: int = None, only_non_multi_spec: bool = False):
+        """根据商品ID精确匹配发货规则（规则显式绑定 item_id 时优先走这里，避免标题+详情模糊匹配二义性）
+
+        item_id 字段为换行分隔的多个商品ID，命中其中任意一个即视为匹配。
+        仅用于用户显式绑定的场景，不做任何自动回填/懒迁移。
+        """
+        from utils.external_delivery import normalize_trigger_mode
+
+        if not item_id:
+            return []
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                non_multi_filter = "AND (c.is_multi_spec = 0 OR c.is_multi_spec IS NULL)" if only_non_multi_spec else ""
+                # 先捞出所有显式绑定过 item_id 的启用规则，再在 Python 侧按换行分隔精确匹配
+                if user_id is not None:
+                    self._execute_sql(cursor, f'''
+                    SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
+                           dr.description, dr.delivery_times,
+                           c.name as card_name, c.type as card_type, c.api_config,
+                           c.text_content, c.data_content, c.image_url, c.enabled as card_enabled, c.description as card_description,
+                           c.delay_seconds as card_delay_seconds,
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode, dr.item_id
+                    FROM delivery_rules dr
+                    LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
+                    WHERE dr.enabled = 1 AND c.enabled = 1 AND dr.user_id = ?
+                    AND dr.item_id IS NOT NULL AND TRIM(dr.item_id) != ''
+                    {non_multi_filter}
+                    ORDER BY dr.id ASC
+                    ''', (user_id,))
+                else:
+                    self._execute_sql(cursor, f'''
+                    SELECT dr.id, dr.keyword, dr.card_id, dr.delivery_count, dr.enabled,
+                           dr.description, dr.delivery_times,
+                           c.name as card_name, c.type as card_type, c.api_config,
+                           c.text_content, c.data_content, c.image_url, c.enabled as card_enabled, c.description as card_description,
+                           c.delay_seconds as card_delay_seconds,
+                           c.is_multi_spec, c.spec_name, c.spec_value, c.spec_name_2, c.spec_value_2,
+                           dr.trigger_mode, dr.item_id
+                    FROM delivery_rules dr
+                    LEFT JOIN cards c ON dr.card_id = c.id
+                    WHERE dr.enabled = 1 AND c.enabled = 1
+                    AND dr.item_id IS NOT NULL AND TRIM(dr.item_id) != ''
+                    {non_multi_filter}
+                    ORDER BY dr.id ASC
+                    ''')
+
+                target = str(item_id).strip()
+                rules = []
+                for row in cursor.fetchall():
+                    bound_ids = {x.strip() for x in str(row[22] or '').splitlines() if x.strip()}
+                    if target not in bound_ids:
+                        continue
+                    api_config = row[9]
+                    if api_config:
+                        try:
+                            import json
+                            api_config = json.loads(api_config)
+                        except (json.JSONDecodeError, TypeError):
+                            pass
+                    rules.append({
+                        'id': row[0],
+                        'keyword': row[1],
+                        'card_id': row[2],
+                        'delivery_count': row[3],
+                        'enabled': bool(row[4]),
+                        'description': row[5],
+                        'delivery_times': row[6],
+                        'card_name': row[7],
+                        'card_type': row[8],
+                        'api_config': api_config,
+                        'text_content': row[10],
+                        'data_content': row[11],
+                        'image_url': row[12],
+                        'card_enabled': bool(row[13]),
+                        'card_description': row[14],
+                        'card_delay_seconds': row[15] or 0,
+                        'is_multi_spec': bool(row[16]) if row[16] is not None else False,
+                        'spec_name': row[17],
+                        'spec_value': row[18],
+                        'spec_name_2': row[19],
+                        'spec_value_2': row[20],
+                        'trigger_mode': normalize_trigger_mode(row[21], default='auto'),
+                        'item_id': row[22],
+                    })
+                return rules
+            except Exception as e:
+                logger.error(f"根据商品ID获取发货规则失败: {e}")
+                return []
+
     def get_delivery_rule_by_id(self, rule_id: int, user_id: int = None):
         """根据ID获取发货规则（支持用户隔离）"""
         from utils.external_delivery import normalize_trigger_mode
@@ -5697,7 +5829,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode, dr.item_id
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dr.user_id
                     WHERE dr.id = ? AND dr.user_id = ?
@@ -5708,7 +5840,7 @@ Cookie数量: {cookie_count}
                            dr.description, dr.delivery_times, dr.created_at, dr.updated_at,
                            c.name as card_name, c.type as card_type,
                            c.is_multi_spec, c.spec_name, c.spec_value,
-                           c.spec_name_2, c.spec_value_2, dr.trigger_mode
+                           c.spec_name_2, c.spec_value_2, dr.trigger_mode, dr.item_id
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.id = ?
@@ -5734,6 +5866,7 @@ Cookie数量: {cookie_count}
                         'spec_name_2': row[14],
                         'spec_value_2': row[15],
                         'trigger_mode': normalize_trigger_mode(row[16], default='auto'),
+                        'item_id': row[17],
                     }
                 return None
             except Exception as e:
@@ -5743,8 +5876,8 @@ Cookie数量: {cookie_count}
     def update_delivery_rule(self, rule_id: int, keyword: str = None, card_id: int = None,
                            delivery_count: int = None, enabled: bool = None,
                            description: str = None, user_id: int = None,
-                           trigger_mode: str = None):
-        """更新发货规则（支持用户隔离）"""
+                           trigger_mode: str = None, item_id: str = None):
+        """更新发货规则（支持用户隔离；item_id 为换行分隔的多个商品ID）"""
         from utils.external_delivery import normalize_trigger_mode
 
         normalized_trigger_mode = (
@@ -5768,7 +5901,7 @@ Cookie数量: {cookie_count}
 
                 if keyword is not None:
                     update_fields.append("keyword = ?")
-                    params.append(keyword)
+                    params.append(str(keyword).strip())
                 if card_id is not None:
                     update_fields.append("card_id = ?")
                     params.append(card_id)
@@ -5784,6 +5917,9 @@ Cookie数量: {cookie_count}
                 if description is not None:
                     update_fields.append("description = ?")
                     params.append(description)
+                if item_id is not None:
+                    update_fields.append("item_id = ?")
+                    params.append(self._normalize_delivery_rule_item_ids(item_id))
 
                 if not update_fields:
                     return True  # 没有需要更新的字段
@@ -6181,6 +6317,9 @@ Cookie数量: {cookie_count}
             user_id: 用户ID，用于过滤只属于该用户的发货规则
             expected_mode: 期望规则模式，可选 one_spec 或 two_spec
         """
+        if not str(keyword or '').strip():
+            return []
+
         with self.lock:
             try:
                 cursor = self.conn.cursor()
@@ -6226,6 +6365,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     AND c.is_multi_spec = 1
                     AND REPLACE(REPLACE(LOWER(TRIM(COALESCE(c.spec_name, ''))), ' ', ''), '　', '') = ?
@@ -6257,6 +6397,7 @@ Cookie数量: {cookie_count}
                     FROM delivery_rules dr
                     LEFT JOIN cards c ON dr.card_id = c.id
                     WHERE dr.enabled = 1 AND c.enabled = 1 {user_filter}
+                    AND dr.keyword IS NOT NULL AND TRIM(dr.keyword) != ''
                     AND (? LIKE '%' || dr.keyword || '%' OR dr.keyword LIKE '%' || ? || '%')
                     AND c.is_multi_spec = 1
                     AND REPLACE(REPLACE(LOWER(TRIM(COALESCE(c.spec_name, ''))), ' ', ''), '　', '') = ?

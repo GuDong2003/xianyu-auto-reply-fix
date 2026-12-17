@@ -5205,9 +5205,14 @@
         <div class="modal-body">
           <form id="addDeliveryRuleForm">
             <div class="mb-3">
-              <label class="form-label">商品关键字 <span class="text-danger">*</span></label>
-              <input type="text" class="form-control" id="productKeyword" placeholder="例如：游戏点卡、会员卡等" required>
-              <small class="form-text text-muted">当商品标题包含此关键字时触发自动发货</small>
+              <label class="form-label">商品关键字</label>
+              <input type="text" class="form-control" id="productKeyword" placeholder="例如：游戏点卡、会员卡等">
+              <small class="form-text text-muted">当商品标题/详情包含此关键字时触发自动发货（与绑定商品二选一，也可同时填作兜底）</small>
+            </div>
+            <div class="mb-3">
+              <label class="form-label">绑定商品（可多选，精确匹配）</label>
+              <select class="form-select" id="boundItem" multiple size="5"></select>
+              <small class="form-text text-muted">按住 Ctrl/Cmd 多选。绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5263,9 +5268,14 @@
           <form id="editDeliveryRuleForm">
             <input type="hidden" id="editRuleId">
             <div class="mb-3">
-              <label class="form-label">商品关键字 <span class="text-danger">*</span></label>
-              <input type="text" class="form-control" id="editProductKeyword" required>
-              <small class="form-text text-muted">当商品标题包含此关键字时触发自动发货</small>
+              <label class="form-label">商品关键字</label>
+              <input type="text" class="form-control" id="editProductKeyword">
+              <small class="form-text text-muted">当商品标题/详情包含此关键字时触发自动发货（与绑定商品二选一，也可同时填作兜底）</small>
+            </div>
+            <div class="mb-3">
+              <label class="form-label">绑定商品（可多选，精确匹配）</label>
+              <select class="form-select" id="editBoundItem" multiple size="5"></select>
+              <small class="form-text text-muted">按住 Ctrl/Cmd 多选。绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>

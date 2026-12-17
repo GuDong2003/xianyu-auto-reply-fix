@@ -10402,6 +10402,29 @@ def get_recent_delivery_logs(limit: int = 20, current_user: Dict[str, Any] = Dep
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _normalize_delivery_item_ids(value):
+    """把前端传来的 item_id 归一化为换行分隔的字符串（去空、去重、保持顺序）；空返回 None。
+
+    兼容：字符串（换行/逗号分隔）、列表/元组。
+    """
+    if value is None:
+        return None
+    if isinstance(value, (list, tuple)):
+        ids = [str(x).strip() for x in value]
+    else:
+        ids = [x.strip() for x in str(value).split('\n')]
+    expanded = []
+    for x in ids:
+        expanded.extend(y.strip() for y in x.split(',') if y.strip())
+    seen = set()
+    result = []
+    for x in expanded:
+        if x and x not in seen:
+            seen.add(x)
+            result.append(x)
+    return '\n'.join(result) if result else None
+
+
 @app.post("/delivery-rules")
 def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
     """创建新发货规则"""
@@ -10409,6 +10432,11 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
         from db_manager import db_manager
         user_id = current_user['user_id']
         card_id = rule_data.get('card_id')
+        keyword = str(rule_data.get('keyword') or '').strip()
+        item_id = _normalize_delivery_item_ids(rule_data.get('item_id'))
+
+        if not keyword and not item_id:
+            raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
 
         if card_id is not None:
             card = db_manager.get_card_by_id(card_id, user_id)
@@ -10416,13 +10444,14 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
                 raise HTTPException(status_code=404, detail="卡券不存在")
 
         rule_id = db_manager.create_delivery_rule(
-            keyword=rule_data.get('keyword'),
+            keyword=keyword or None,
             card_id=card_id,
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode', 'auto'),
+            item_id=item_id,
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
     except ValueError as e:
@@ -10455,6 +10484,18 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
         from db_manager import db_manager
         user_id = current_user['user_id']
         card_id = rule_data.get('card_id')
+        keyword = rule_data.get('keyword')
+        has_keyword = bool(str(keyword or '').strip())
+        # item_id 可传字符串（换行/逗号分隔）或列表；显式传空表示清空绑定
+        if 'item_id' in rule_data:
+            normalized_item_id = _normalize_delivery_item_ids(rule_data.get('item_id'))
+            item_id_param = normalized_item_id if normalized_item_id else ''
+        else:
+            normalized_item_id = None
+            item_id_param = None
+        has_item_id = bool(normalized_item_id)
+        if not has_keyword and not has_item_id:
+            raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
 
         if card_id is not None:
             card = db_manager.get_card_by_id(card_id, user_id)
@@ -10463,13 +10504,14 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
 
         success = db_manager.update_delivery_rule(
             rule_id=rule_id,
-            keyword=rule_data.get('keyword'),
+            keyword=keyword,
             card_id=card_id,
             delivery_count=rule_data.get('delivery_count', 1),
             enabled=rule_data.get('enabled', True),
             description=rule_data.get('description'),
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
+            item_id=item_id_param,
         )
         if success:
             return {"message": "发货规则更新成功"}

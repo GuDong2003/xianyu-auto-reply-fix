@@ -9792,9 +9792,15 @@ function renderDeliveryRulesList(rules) {
         ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
         : '';
 
+    const boundItems = String(rule.item_id || '').split('\n').filter(x => x.trim());
+    const boundItemsHtml = boundItems.length
+        ? `<div class="mt-1">${boundItems.map(id => `<span class="badge bg-light text-dark border me-1" title="绑定商品 ${escapeHtml(id)}">${escapeHtml(id)}</span>`).join('')}</div>`
+        : '';
+
     tr.innerHTML = `
         <td>
         <div class="fw-bold">${escapeHtml(rule.keyword || '')}</div>
+        ${boundItemsHtml}
         ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
         </td>
         <td>
@@ -9879,6 +9885,37 @@ function updateDeliveryTriggerModeHint(selectId, hintId) {
     }
 }
 
+// 加载商品列表用于绑定多选下拉框
+async function loadItemsForSelect(selectId, selectedItemIds) {
+    try {
+        const response = await fetch(`${apiBase}/items`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        const select = document.getElementById(selectId);
+        if (!select) return;
+        select.innerHTML = '';
+        if (!response.ok) return;
+        const data = await response.json();
+        const items = Array.isArray(data.items) ? data.items : [];
+        items.forEach(item => {
+            const itemId = String(item.item_id || '').trim();
+            if (!itemId) return;
+            const title = String(item.item_title || '').trim();
+            const opt = document.createElement('option');
+            opt.value = itemId;
+            opt.textContent = title ? `${title}（${itemId}）` : itemId;
+            select.appendChild(opt);
+        });
+        if (Array.isArray(selectedItemIds)) {
+            for (const opt of select.options) {
+                if (selectedItemIds.includes(opt.value)) opt.selected = true;
+            }
+        }
+    } catch (e) {
+        console.error('加载商品列表失败:', e);
+    }
+}
+
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
@@ -9886,6 +9923,7 @@ function showAddDeliveryRuleModal() {
     if (modeEl) modeEl.value = 'auto';
     updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
     loadCardsForSelect(); // 加载卡券选项
+    loadItemsForSelect('boundItem', []); // 加载商品多选列表
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
 }
@@ -9956,15 +9994,17 @@ async function loadCardsForSelect() {
 // 保存发货规则
 async function saveDeliveryRule() {
     try {
-    const keyword = document.getElementById('productKeyword').value;
+    const keyword = document.getElementById('productKeyword').value.trim();
     const cardId = document.getElementById('selectedCard').value;
     const deliveryCount = document.getElementById('deliveryCount').value || 1;
     const enabled = document.getElementById('ruleEnabled').checked;
     const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
+    const boundSelect = document.getElementById('boundItem');
+    const itemIds = boundSelect ? Array.from(boundSelect.selectedOptions).map(o => o.value) : [];
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    if ((!keyword && itemIds.length === 0) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
         return;
     }
 
@@ -9974,7 +10014,8 @@ async function saveDeliveryRule() {
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
         trigger_mode: triggerMode,
-        description: description
+        description: description,
+        item_id: itemIds
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10399,6 +10440,10 @@ async function editDeliveryRule(ruleId) {
         await loadCardsForEditSelect();
         document.getElementById('editSelectedCard').value = rule.card_id;
 
+        // 加载商品多选列表并回填已绑定的商品
+        const boundIds = String(rule.item_id || '').split('\n').filter(x => x.trim());
+        await loadItemsForSelect('editBoundItem', boundIds);
+
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editDeliveryRuleModal'));
         modal.show();
@@ -10478,15 +10523,17 @@ async function loadCardsForEditSelect() {
 async function updateDeliveryRule() {
     try {
     const ruleId = document.getElementById('editRuleId').value;
-    const keyword = document.getElementById('editProductKeyword').value;
+    const keyword = document.getElementById('editProductKeyword').value.trim();
     const cardId = document.getElementById('editSelectedCard').value;
     const deliveryCount = document.getElementById('editDeliveryCount').value || 1;
     const enabled = document.getElementById('editRuleEnabled').checked;
     const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
+    const boundSelect = document.getElementById('editBoundItem');
+    const itemIds = boundSelect ? Array.from(boundSelect.selectedOptions).map(o => o.value) : [];
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    if ((!keyword && itemIds.length === 0) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
         return;
     }
 
@@ -10496,7 +10543,8 @@ async function updateDeliveryRule() {
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
         trigger_mode: triggerMode,
-        description: description
+        description: description,
+        item_id: itemIds
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {

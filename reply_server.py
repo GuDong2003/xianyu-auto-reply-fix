@@ -10629,6 +10629,11 @@ def _persist_cookie_value_for_account(
         cookie_manager.manager.update_cookie(cookie_id, cleaned_latest, save_to_db=False)
 
 
+POST_PUBLISH_SYNC_TIMEOUT_SECONDS = 25
+POST_PUBLISH_SYNC_MAX_FALLBACK_PAGE = 3
+POST_PUBLISH_SYNC_RETRY_DELAY_SECONDS = 0.8
+
+
 async def _sync_items_after_publish(
     cookie_id: str,
     cookies_str: str,
@@ -10645,19 +10650,53 @@ async def _sync_items_after_publish(
         page_sync_result = await xianyu_instance.get_item_list_info(
             page_number=1,
             page_size=MAX_ITEM_LIST_PAGE_SIZE,
-            sync_item_details=True,
+            sync_item_details=False,
+            fetch_item_details=False,
         )
 
         if published_item_id:
             item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
 
         if published_item_id and not item_synced:
-            fallback_result = await xianyu_instance.get_all_items(
-                page_size=MAX_ITEM_LIST_PAGE_SIZE,
-                max_pages=3,
-                sync_item_details=True,
-            )
-            item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
+            # 新商品在平台在售列表索引中可能有短暂延迟，或排在第 2~3 页；
+            # 这里仅通过轻量 HTTP 列表接口补查，不拉起浏览器重抓详情，也不触发全量下架对账。
+            await asyncio.sleep(POST_PUBLISH_SYNC_RETRY_DELAY_SECONDS)
+            fallback_total_count = 0
+            fallback_total_saved = 0
+            fallback_any_success = False
+            fallback_last_error = None
+
+            for page_no in range(1, POST_PUBLISH_SYNC_MAX_FALLBACK_PAGE + 1):
+                probe_res = await xianyu_instance.get_item_list_info(
+                    page_number=page_no,
+                    page_size=MAX_ITEM_LIST_PAGE_SIZE,
+                    sync_item_details=False,
+                    fetch_item_details=False,
+                )
+                probe_ok = bool(probe_res and probe_res.get("success"))
+                if probe_ok:
+                    fallback_any_success = True
+                    if page_no > 1:
+                        fallback_total_count += int(probe_res.get("current_count", 0) or 0)
+                        fallback_total_saved += int(probe_res.get("saved_count", 0) or 0)
+                elif isinstance(probe_res, dict) and probe_res.get("error"):
+                    fallback_last_error = probe_res.get("error")
+
+                item_synced = bool(db_manager.get_item_info(cookie_id, published_item_id))
+                if item_synced or not probe_ok:
+                    break
+
+                probe_count = int((probe_res or {}).get("current_count", 0) or 0)
+                has_next = (probe_res or {}).get("has_next")
+                if has_next is False or (has_next is None and probe_count < MAX_ITEM_LIST_PAGE_SIZE):
+                    break
+
+            fallback_result = {
+                "success": fallback_any_success,
+                "total_count": fallback_total_count,
+                "total_saved": fallback_total_saved,
+                "error": None if fallback_any_success else fallback_last_error,
+            }
 
         sync_success = bool(page_sync_result and page_sync_result.get("success"))
         fallback_success = bool(fallback_result and fallback_result.get("success"))
@@ -10849,62 +10888,73 @@ async def _publish_product_to_account(
     batch_id: Optional[str] = None,
     log_id: Optional[int] = None,
 ) -> Dict[str, Any]:
-    from utils.item_publisher import ItemPublisher
+    from utils.item_publisher import ItemPublisher, format_publish_error
 
     user_prefix = get_user_log_prefix(current_user)
-    cleaned_account_id = _ensure_cookie_access(account_id, current_user)
-    cookies_map = _get_user_cookies_map(current_user)
-    cookies_str = str(cookies_map.get(cleaned_account_id) or '').strip()
-    if not cookies_str:
-        raise HTTPException(status_code=400, detail="账号 Cookie 为空，无法发布商品")
-    proxy_config = db_manager.get_cookie_proxy_config(cleaned_account_id)
-
-    cleaned_title = str(title or '').strip()
-    cleaned_description = str(description or '').strip()
-    if not cleaned_title:
-        raise HTTPException(status_code=400, detail="商品标题不能为空")
-    if not cleaned_description:
-        raise HTTPException(status_code=400, detail="商品描述不能为空")
-
-    image_payloads = _validate_publish_images(images)
-    current_price_value = _parse_optional_non_negative_float(current_price, "现价")
-    original_price_value = _parse_optional_non_negative_float(original_price, "原价")
-    post_price_value = _parse_optional_non_negative_float(post_price, "邮费")
-    try:
-        normalized_sku_config = normalize_sku_config(sku_config)
-    except ProductSkuValidationError as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
-
-    if original_price_value is not None and current_price_value is None and not normalized_sku_config:
-        raise HTTPException(status_code=400, detail="填写原价时必须同时填写现价")
-    if delivery_choice not in PRODUCT_PUBLISH_DELIVERY_CHOICES:
-        raise HTTPException(status_code=400, detail="不支持的运费方式")
-    if delivery_choice == "一口价" and post_price_value is None:
-        raise HTTPException(status_code=400, detail="运费方式为一口价时必须填写邮费")
-
     created_log_id = log_id
-    if not created_log_id:
-        created_log_id = db_manager.add_publish_log(
-            current_user['user_id'],
-            cleaned_account_id,
-            cleaned_title,
-            description=cleaned_description,
-            price=str(current_price_value) if current_price_value is not None else None,
-            material_id=material_id,
-            batch_id=batch_id,
-            status='publishing',
-        )
-    else:
-        db_manager.update_publish_log(created_log_id, status='publishing')
+    publish_succeeded = False
+    publisher_instance: Optional[ItemPublisher] = None
+    current_stage = "前置参数校验"
+
+    def _active_step() -> Optional[str]:
+        if publisher_instance and publisher_instance.current_step:
+            return publisher_instance.current_step
+        return current_stage
 
     try:
+        cleaned_account_id = _ensure_cookie_access(account_id, current_user)
+        cookies_map = _get_user_cookies_map(current_user)
+        cookies_str = str(cookies_map.get(cleaned_account_id) or '').strip()
+        if not cookies_str:
+            raise HTTPException(status_code=400, detail="账号 Cookie 为空，无法发布商品")
+        proxy_config = db_manager.get_cookie_proxy_config(cleaned_account_id)
+
+        cleaned_title = str(title or '').strip()
+        cleaned_description = str(description or '').strip()
+        if not cleaned_title:
+            raise HTTPException(status_code=400, detail="商品标题不能为空")
+        if not cleaned_description:
+            raise HTTPException(status_code=400, detail="商品描述不能为空")
+
+        image_payloads = _validate_publish_images(images)
+        current_price_value = _parse_optional_non_negative_float(current_price, "现价")
+        original_price_value = _parse_optional_non_negative_float(original_price, "原价")
+        post_price_value = _parse_optional_non_negative_float(post_price, "邮费")
+        try:
+            normalized_sku_config = normalize_sku_config(sku_config)
+        except ProductSkuValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+        if original_price_value is not None and current_price_value is None and not normalized_sku_config:
+            raise HTTPException(status_code=400, detail="填写原价时必须同时填写现价")
+        if delivery_choice not in PRODUCT_PUBLISH_DELIVERY_CHOICES:
+            raise HTTPException(status_code=400, detail="不支持的运费方式")
+        if delivery_choice == "一口价" and post_price_value is None:
+            raise HTTPException(status_code=400, detail="运费方式为一口价时必须填写邮费")
+
+        if not created_log_id:
+            created_log_id = db_manager.add_publish_log(
+                current_user['user_id'],
+                cleaned_account_id,
+                cleaned_title,
+                description=cleaned_description,
+                price=str(current_price_value) if current_price_value is not None else None,
+                material_id=material_id,
+                batch_id=batch_id,
+                status='publishing',
+            )
+        else:
+            db_manager.update_publish_log(created_log_id, status='publishing')
+
         logger.info(
             f"{user_prefix} 开始发布商品: cookie_id={cleaned_account_id}, "
             f"title={cleaned_title}, images={len(image_payloads)}, delivery_choice={delivery_choice}, "
             f"multi_sku={bool(normalized_sku_config)}"
         )
 
-        async with ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config) as publisher:
+        current_stage = "初始化发布会话"
+        publisher_instance = ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config)
+        async with publisher_instance as publisher:
             publish_result = await publisher.publish_item(
                 title=cleaned_title,
                 description=cleaned_description,
@@ -10933,35 +10983,58 @@ async def _publish_product_to_account(
                     )
                 raise HTTPException(status_code=400, detail=f"商品发布失败: {error_message}")
 
-        _persist_cookie_value_for_account(
-            cleaned_account_id,
-            current_user,
-            cookies_str,
-            latest_cookies_str,
-        )
+        publish_succeeded = True
+        item_url = _build_published_item_url(published_item_id)
+        if created_log_id:
+            db_manager.update_publish_log(
+                created_log_id,
+                status='success',
+                item_url=item_url,
+                item_id=published_item_id,
+                sync_status='pending',
+                raw_response=publish_result,
+            )
 
+        current_stage = "持久化最新Cookie"
         try:
-            sync_result = await _sync_items_after_publish(
+            _persist_cookie_value_for_account(
                 cleaned_account_id,
-                latest_cookies_str or cookies_str,
-                published_item_id=published_item_id,
+                current_user,
+                cookies_str,
+                latest_cookies_str,
+            )
+        except Exception as cookie_exc:
+            logger.warning(
+                f"{user_prefix} 商品发布成功但持久化最新 Cookie 失败: "
+                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(format_publish_error(cookie_exc))}"
+            )
+
+        current_stage = "同步商品列表"
+        try:
+            sync_result = await asyncio.wait_for(
+                _sync_items_after_publish(
+                    cleaned_account_id,
+                    latest_cookies_str or cookies_str,
+                    published_item_id=published_item_id,
+                ),
+                timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
             )
         except Exception as sync_exc:
+            sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
             logger.warning(
                 f"{user_prefix} 商品发布成功但同步商品列表失败: "
-                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_exc)}"
+                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
             )
             sync_result = {
                 "success": False,
-                "message": f"发布成功，但同步最新商品列表失败: {str(sync_exc)}",
+                "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
                 "published_item_id": published_item_id,
                 "item_synced": False,
-                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": str(sync_exc)},
+                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
                 "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
             }
 
         sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
-        item_url = _build_published_item_url(published_item_id)
 
         if created_log_id:
             db_manager.update_publish_log(
@@ -10999,29 +11072,53 @@ async def _publish_product_to_account(
             "sync_result": sync_result,
         }
 
+    except asyncio.CancelledError as exc:
+        err_msg = format_publish_error(exc, step=_active_step())
+        if created_log_id:
+            if publish_succeeded:
+                db_manager.update_publish_log(
+                    created_log_id,
+                    sync_status='failed',
+                    sync_message='发布成功，但商品列表同步已取消',
+                )
+            else:
+                db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
+        logger.warning(
+            f"{user_prefix} 商品发布任务已取消: account_id={account_id}, "
+            f"published={publish_succeeded}, error={mask_sensitive_text(err_msg)}"
+        )
+        raise
     except HTTPException as exc:
-        if created_log_id and exc.status_code >= 400:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc.detail))
+        detail_text = str(exc.detail).strip() if exc.detail is not None else ""
+        err_msg = detail_text or format_publish_error(exc, step=_active_step())
+        if created_log_id and exc.status_code >= 400 and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
         raise
     except ValueError as exc:
-        if created_log_id:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc))
-        raise HTTPException(status_code=400, detail=str(exc))
+        err_msg = format_publish_error(exc)
+        if created_log_id and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
+        raise HTTPException(status_code=400, detail=err_msg)
     except RuntimeError as exc:
-        if created_log_id:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc))
-        logger.error(f"{user_prefix} 商品发布运行失败: {mask_sensitive_text(exc)}")
-        raise HTTPException(status_code=500, detail=str(exc))
+        err_msg = format_publish_error(exc, step=_active_step())
+        if created_log_id and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
+        logger.error(f"{user_prefix} 商品发布运行失败: {mask_sensitive_text(err_msg)}")
+        raise HTTPException(status_code=500, detail=err_msg)
     except Exception as exc:
-        if created_log_id:
-            db_manager.update_publish_log(created_log_id, status='failed', error_message=str(exc))
-        logger.error(f"{user_prefix} 商品发布异常: {mask_sensitive_text(exc)}")
-        raise HTTPException(status_code=500, detail=f"商品发布异常: {str(exc)}")
+        err_msg = format_publish_error(exc, step=_active_step())
+        if created_log_id and not publish_succeeded:
+            db_manager.update_publish_log(created_log_id, status='failed', error_message=err_msg)
+        logger.error(f"{user_prefix} 商品发布异常: {mask_sensitive_text(err_msg)}")
+        raise HTTPException(status_code=500, detail=f"商品发布异常: {err_msg}")
 
 
 async def _run_product_batch_publish(batch_id: str, jobs: List[Dict[str, Any]], current_user: Dict[str, Any]):
-    logger.info(f"{get_user_log_prefix(current_user)} 商品批量发布任务开始: batch_id={batch_id}, total={len(jobs)}")
-    for job in jobs:
+    from utils.item_publisher import format_publish_error
+
+    user_prefix = get_user_log_prefix(current_user)
+    logger.info(f"{user_prefix} 商品批量发布任务开始: batch_id={batch_id}, total={len(jobs)}")
+    for index, job in enumerate(jobs):
         material = job.get('material') or {}
         log_id = job.get('log_id')
         account_id = job.get('account_id')
@@ -11043,19 +11140,43 @@ async def _run_product_batch_publish(batch_id: str, jobs: List[Dict[str, Any]], 
                 batch_id=batch_id,
                 log_id=log_id,
             )
+        except asyncio.CancelledError as exc:
+            cancel_msg = format_publish_error(exc, step="批量发布")
+            for remaining_job in jobs[index:]:
+                remaining_log_id = remaining_job.get('log_id')
+                if not remaining_log_id:
+                    continue
+                existing_log = db_manager.get_publish_log(remaining_log_id, current_user['user_id'])
+                if existing_log and existing_log.get('status') in ('pending', 'publishing'):
+                    db_manager.update_publish_log(
+                        remaining_log_id,
+                        status='failed',
+                        error_message=cancel_msg,
+                    )
+            logger.warning(f"{user_prefix} 商品批量发布任务已取消: batch_id={batch_id}, index={index}")
+            raise
         except HTTPException as exc:
+            detail_text = str(exc.detail).strip() if exc.detail is not None else ""
+            err_msg = detail_text or format_publish_error(exc, step="批量发布")
+            if log_id:
+                existing_log = db_manager.get_publish_log(log_id, current_user['user_id'])
+                if not existing_log or existing_log.get('status') in ('pending', 'publishing'):
+                    db_manager.update_publish_log(log_id, status='failed', error_message=err_msg)
             logger.warning(
-                f"{get_user_log_prefix(current_user)} 商品批量发布失败: batch_id={batch_id}, "
-                f"account_id={account_id}, material_id={material.get('id')}, error={exc.detail}"
+                f"{user_prefix} 商品批量发布失败: batch_id={batch_id}, "
+                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(err_msg)}"
             )
         except Exception as exc:
+            err_msg = format_publish_error(exc, step="批量发布")
             if log_id:
-                db_manager.update_publish_log(log_id, status='failed', error_message=str(exc))
+                existing_log = db_manager.get_publish_log(log_id, current_user['user_id'])
+                if not existing_log or existing_log.get('status') in ('pending', 'publishing'):
+                    db_manager.update_publish_log(log_id, status='failed', error_message=err_msg)
             logger.error(
-                f"{get_user_log_prefix(current_user)} 商品批量发布异常: batch_id={batch_id}, "
-                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(exc)}"
+                f"{user_prefix} 商品批量发布异常: batch_id={batch_id}, "
+                f"account_id={account_id}, material_id={material.get('id')}, error={mask_sensitive_text(err_msg)}"
             )
-    logger.info(f"{get_user_log_prefix(current_user)} 商品批量发布任务结束: batch_id={batch_id}")
+    logger.info(f"{user_prefix} 商品批量发布任务结束: batch_id={batch_id}")
 
 
 class AutoRelistCreate(BaseModel):

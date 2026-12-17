@@ -11383,6 +11383,30 @@ Cookie数量: {cookie_count}
             'updated_at': row[18],
         }
 
+    def get_publish_log(self, log_id: int, user_id: int = None) -> Optional[Dict[str, Any]]:
+        """按主键查询单条商品发布日志。"""
+        with self.lock:
+            try:
+                conditions = ['id = ?']
+                params: List[Any] = [int(log_id)]
+                if user_id is not None:
+                    conditions.append('user_id = ?')
+                    params.append(user_id)
+                cursor = self.conn.cursor()
+                cursor.execute(f'''
+                    SELECT id, user_id, account_id, title, description, price, material_id, batch_id,
+                           status, item_url, item_id, error_message, sync_status, sync_message,
+                           sync_total_count, sync_saved_count, raw_response, created_at, updated_at
+                    FROM publish_logs
+                    WHERE {' AND '.join(conditions)}
+                    LIMIT 1
+                ''', tuple(params))
+                row = cursor.fetchone()
+                return self._row_to_publish_log(row) if row else None
+            except Exception as e:
+                logger.error(f"查询单条商品发布日志失败: {e}")
+                return None
+
     def list_publish_logs(self, user_id: int = None, account_id: str = None, status: str = None,
                           batch_id: str = None, page: int = 1, page_size: int = 20) -> Dict[str, Any]:
         """分页查询商品发布日志。"""

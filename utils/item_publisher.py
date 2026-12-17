@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import io
 import json
@@ -63,6 +64,23 @@ def normalize_item_quantity(value: Any) -> int:
     return min(quantity, MAX_ITEM_QUANTITY)
 
 
+def format_publish_error(exc: BaseException, step: Optional[str] = None) -> str:
+    """将发布链路异常格式化为非空可读文本，补齐空消息异常类型与当前步骤。"""
+    raw_message = str(exc).strip()
+    if not raw_message:
+        if isinstance(exc, (asyncio.TimeoutError, TimeoutError)):
+            raw_message = f"请求超时 ({type(exc).__name__})"
+        elif isinstance(exc, asyncio.CancelledError):
+            raw_message = f"发布任务已取消 ({type(exc).__name__})"
+        else:
+            raw_message = repr(exc).strip() or type(exc).__name__
+
+    clean_step = str(step or "").strip()
+    if clean_step and clean_step not in raw_message:
+        return f"[{clean_step}] {raw_message}"
+    return raw_message
+
+
 class ItemPublisher:
     """闲鱼商品发布服务。"""
 
@@ -90,6 +108,7 @@ class ItemPublisher:
         self._http_proxy_url: Optional[str] = None
         self._http_proxy_auth: Optional[aiohttp.BasicAuth] = None
         self.session: Optional[aiohttp.ClientSession] = None
+        self.current_step: Optional[str] = None
 
     async def __aenter__(self):
         await self.create_session()
@@ -141,7 +160,12 @@ class ItemPublisher:
             session_kwargs["connector"] = connector
 
         self.session = aiohttp.ClientSession(
-            timeout=aiohttp.ClientTimeout(total=40),
+            timeout=aiohttp.ClientTimeout(
+                total=60,
+                connect=15,
+                sock_connect=15,
+                sock_read=45,
+            ),
             headers={
                 "User-Agent": self.USER_AGENT,
                 "Accept-Language": "en,zh-CN;q=0.9,zh;q=0.8,zh-TW;q=0.7,ja;q=0.6",
@@ -452,6 +476,7 @@ class ItemPublisher:
         sku_config: Optional[Dict[str, Any]] = None,
         quantity: int = DEFAULT_ITEM_QUANTITY,
     ) -> Dict[str, Any]:
+        self.current_step = "校验发布参数"
         if delivery_choice not in self.ALLOWED_DELIVERY_CHOICES:
             raise ValueError("不支持的运费方式")
 
@@ -461,6 +486,8 @@ class ItemPublisher:
         normalized_sku_config = normalize_sku_config(sku_config)
         sku_capability = None
         if normalized_sku_config:
+            self.current_step = "校验多规格发布能力"
+            logger.info(f"【{self.cookie_id}】发布步骤: 校验账号多规格发布能力")
             sku_capability = await self.get_publish_capabilities()
             if not self.is_success_response(sku_capability):
                 raise RuntimeError(f"获取账号多规格发布能力失败: {self.extract_error_message(sku_capability)}")
@@ -468,12 +495,18 @@ class ItemPublisher:
             if not isinstance(capability_data, dict) or capability_data.get("supportSkuOrInventory") is not True:
                 raise ValueError("当前闲鱼账号暂未开放网页端多规格或库存发布能力")
 
+        self.current_step = "准备商品图片"
+        logger.info(f"【{self.cookie_id}】发布步骤: 准备商品图片 ({len(images)} 张)")
         uploaded_images = []
         for image in images:
             uploaded_images.append(await self.prepare_image_for_publish(image))
 
+        if normalized_sku_config:
+            self.current_step = "准备多规格图片"
+            logger.info(f"【{self.cookie_id}】发布步骤: 准备多规格配置与规格图片")
         uploaded_sku_config = await self.prepare_sku_config_for_publish(normalized_sku_config)
 
+        self.current_step = "校验标题与描述"
         publish_title = str(title or "").strip()
         publish_desc = str(description or title or "").strip()
         if not publish_title:
@@ -481,6 +514,8 @@ class ItemPublisher:
         if not publish_desc:
             raise ValueError("商品描述不能为空")
 
+        self.current_step = "获取推荐类目"
+        logger.info(f"【{self.cookie_id}】发布步骤: 获取推荐类目 (title={publish_title[:30]})")
         channel_res = await self.get_public_channel(publish_title, publish_desc, uploaded_images, category_hint=category_hint)
         if not self.is_success_response(channel_res):
             raise RuntimeError(f"获取发布类目失败: {self.extract_error_message(channel_res)}")
@@ -488,8 +523,11 @@ class ItemPublisher:
         category_result = self._validate_category_recommendation(channel_res)
         category_debug = self._build_category_debug(channel_res, category_hint=category_hint)
 
+        self.current_step = "获取默认地址"
+        logger.info(f"【{self.cookie_id}】发布步骤: 获取账号默认地址")
         location = await self.get_default_location()
 
+        self.current_step = "组装发布参数"
         publish_data = self._build_publish_payload(
             title=publish_title,
             description=publish_desc,
@@ -506,12 +544,19 @@ class ItemPublisher:
             quantity=quantity,
         )
 
+        self.current_step = "提交商品发布"
+        logger.info(f"【{self.cookie_id}】发布步骤: 提交商品发布请求")
         publish_res = await self._post_mtop(
             api_name="mtop.idle.pc.idleitem.publish",
             version="1.0",
             payload=publish_data,
             spm_cnt="a21ybx.publish.0.0",
             spm_pre="a21ybx.home.sidebar.1.46413da6EPl7v5",
+        )
+        self.current_step = None
+        logger.info(
+            f"【{self.cookie_id}】发布步骤: 发布接口已响应 "
+            f"(success={self.is_success_response(publish_res)})"
         )
 
         publish_res["_uploaded_images"] = uploaded_images

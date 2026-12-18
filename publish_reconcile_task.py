@@ -80,6 +80,11 @@ async def publish_reconcile_loop(snapshot, max_rounds: int = 3, interval_seconds
             break
         for account_id, log_ids in list(remaining.items()):
             try:
+                # 账号已停用则不对账，保持 failed
+                if db_manager.get_all_cookie_status().get(account_id, True) is False:
+                    logger.warning(f"【发布对账】账号 {account_id} 已停用，跳过")
+                    del remaining[account_id]
+                    continue
                 cookie_info = db_manager.get_cookie_by_id(account_id)
                 cookies_str = str(cookie_info.get('cookies_str') or '').strip() if cookie_info else ''
                 if not cookies_str:

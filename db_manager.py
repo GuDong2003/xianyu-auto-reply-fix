@@ -9066,14 +9066,14 @@ Cookie数量: {cookie_count}
                 WHERE o.cookie_id = ?
                   AND o.order_status NOT IN ('cancelled', 'processing', 'pending_payment')
                   AND COALESCE(o.is_red_flower, 0) = 0
-                  AND datetime(COALESCE(o.platform_created_at, o.platform_paid_at, o.created_at)) >= datetime('now', ?)
+                  AND datetime(COALESCE(o.platform_completed_at, o.platform_created_at, o.platform_paid_at, o.created_at)) >= datetime('now', ?)
                   AND NOT EXISTS (
                       SELECT 1 FROM scheduled_red_flower_logs l
                       WHERE l.order_id = o.order_id
                         AND l.status IN ('failed', 'cookie_expired')
                         AND datetime(l.created_at) >= datetime('now', ?)
                   )
-                ORDER BY datetime(COALESCE(o.platform_created_at, o.platform_paid_at, o.created_at)) ASC
+                ORDER BY datetime(COALESCE(o.platform_completed_at, o.platform_created_at, o.platform_paid_at, o.created_at)) ASC
                 LIMIT ?
                 ''', (cookie_id, f'-{max(1, int(days or 10))} days', f'-{max(1, int(cooldown_minutes or 30))} minutes', max(1, min(int(limit or 5), 50))))
                 orders = []

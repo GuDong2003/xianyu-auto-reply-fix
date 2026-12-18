@@ -5247,9 +5247,9 @@
             <div class="mb-3">
               <label class="form-label">绑定商品（可多选，精确匹配）</label>
               <input type="text" class="form-control form-control-sm mb-1" id="boundItemSearch" placeholder="搜索商品标题或ID…" oninput="filterBoundItems('boundItem','boundItemSearch')">
-              <select class="form-select" id="boundItem" multiple size="6"></select>
-              <div class="form-text text-muted d-flex justify-content-between align-items-center">
-                <span>按住 Ctrl/Cmd 多选，搜索框可过滤</span>
+              <div class="bound-item-picker" id="boundItem" role="listbox" aria-multiselectable="true"></div>
+              <div class="form-text text-muted d-flex justify-content-between align-items-center mt-1">
+                <span>直接勾选即可多选，搜索过滤不清空已选项</span>
                 <span class="badge bg-secondary" id="boundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
@@ -5315,9 +5315,9 @@
             <div class="mb-3">
               <label class="form-label">绑定商品（可多选，精确匹配）</label>
               <input type="text" class="form-control form-control-sm mb-1" id="editBoundItemSearch" placeholder="搜索商品标题或ID…" oninput="filterBoundItems('editBoundItem','editBoundItemSearch')">
-              <select class="form-select" id="editBoundItem" multiple size="6"></select>
-              <div class="form-text text-muted d-flex justify-content-between align-items-center">
-                <span>按住 Ctrl/Cmd 多选，搜索框可过滤</span>
+              <div class="bound-item-picker" id="editBoundItem" role="listbox" aria-multiselectable="true"></div>
+              <div class="form-text text-muted d-flex justify-content-between align-items-center mt-1">
+                <span>直接勾选即可多选，搜索过滤不清空已选项</span>
                 <span class="badge bg-secondary" id="editBoundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>

@@ -9615,7 +9615,7 @@ def update_keywords_with_item_id(cid: str, body: KeywordWithItemIdIn, current_us
 
 
 @app.get("/items/{cid}")
-def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取指定账号的商品列表"""
     if cookie_manager.manager is None:
         raise HTTPException(status_code=500, detail="CookieManager 未就绪")
@@ -10708,7 +10708,7 @@ def reload_cache(current_user: Dict[str, Any] = Depends(get_current_user)):
 # ==================== 商品管理 API ====================
 
 @app.get("/items")
-def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取当前用户的所有商品信息"""
     try:
         # 只返回当前用户的商品信息
@@ -12654,7 +12654,7 @@ async def _execute_item_sync_all(cookie_id: str, cookies_str: str, on_progress=N
 async def get_all_items_from_account(
     request: dict,
     background: bool = False,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """从指定账号获取所有商品信息（支持后台异步执行以避免反代超时）"""
     try:
@@ -12697,7 +12697,7 @@ async def get_all_items_from_account(
 async def get_item_sync_job(
     cookie_id: str,
     job_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """查询指定账号的商品全量同步后台任务进度"""
     cookie_id = _ensure_cookie_access(cookie_id, current_user)
@@ -12711,7 +12711,7 @@ async def get_item_sync_job(
 
 
 @app.post("/items/get-by-page")
-async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """从指定账号按页获取商品信息"""
     try:
         # 验证参数

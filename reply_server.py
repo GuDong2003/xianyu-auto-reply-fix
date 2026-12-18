@@ -1454,7 +1454,15 @@ logger.info("Web服务器启动，文件日志收集器已初始化")
 @app.on_event("startup")
 async def start_scheduled_task_checker():
     """应用启动时开启定时任务检查协程"""
-    # 发布队列是内存态，进程重启后队列丢失；把残留的待发布/发布中/待重试记录标记为失败，避免僵尸记录
+    # 先快照重启前遗留的「发布中且无 item_id」记录（必须在 cleanup 之前），
+    # 供对账任务对这份快照做有限次只读对账，避免误伤当前进程正在正常发布的任务。
+    try:
+        interrupted_snapshot = db_manager.snapshot_interrupted_publish_logs()
+    except Exception as snapshot_exc:
+        interrupted_snapshot = []
+        logger.error(f"快照中断发布记录失败: {snapshot_exc}")
+
+    # 再把遗留的待发布/发布中/待重试记录标失败（「发布中」标「可能已发布，请核对」）。
     try:
         orphaned = db_manager.cleanup_orphaned_publish_logs()
         if orphaned:
@@ -1465,6 +1473,12 @@ async def start_scheduled_task_checker():
     from auto_relist_task import auto_relist_task_loop
     asyncio.create_task(auto_relist_task_loop())
     logger.info("定时任务调度器已启动")
+    try:
+        from publish_reconcile_task import publish_reconcile_loop
+        asyncio.create_task(publish_reconcile_loop(interrupted_snapshot))
+        logger.info("发布中断对账任务已启动")
+    except Exception as exc:
+        logger.error(f"发布中断对账任务启动失败: {exc}")
     try:
         from auto_rate_task import auto_rate_task_loop
         asyncio.create_task(auto_rate_task_loop())
@@ -11073,6 +11087,19 @@ class PublishFailureHTTPException(HTTPException):
         self.failure_type = failure_type
 
 
+def _is_network_publish_error(exc) -> bool:
+    """判断是否为「网络层」异常（连接重置/超时等），这类异常下商品可能已发布成功。"""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    try:
+        import aiohttp
+        if isinstance(exc, aiohttp.ClientError):
+            return True
+    except Exception:
+        pass
+    return False
+
+
 async def _publish_product_to_account(
     *,
     current_user: Dict[str, Any],
@@ -11158,23 +11185,44 @@ async def _publish_product_to_account(
 
         current_stage = "初始化发布会话"
         publisher_instance = ItemPublisher(cookies_str, cleaned_account_id, proxy_config=proxy_config)
+        # 发布前快照账号在售 item_id 集合，供「提交阶段网络异常」时按差集确认是否真发布成功
+        before_ids = db_manager.get_listed_item_ids(cleaned_account_id)
         async with publisher_instance as publisher:
-            publish_result = await publisher.publish_item(
-                title=cleaned_title,
-                description=cleaned_description,
-                images=image_payloads,
-                current_price=current_price_value,
-                original_price=original_price_value,
-                delivery_choice=delivery_choice,
-                post_price=post_price_value,
-                can_self_pickup=bool(can_self_pickup),
-                category_hint=category_hint,
-                sku_config=normalized_sku_config,
-            )
-            latest_cookies_str = publisher.cookies_str
-            published_item_id = publisher.extract_published_item_id(publish_result)
+            on_sale_reconciled = False
+            try:
+                publish_result = await publisher.publish_item(
+                    title=cleaned_title,
+                    description=cleaned_description,
+                    images=image_payloads,
+                    current_price=current_price_value,
+                    original_price=original_price_value,
+                    delivery_choice=delivery_choice,
+                    post_price=post_price_value,
+                    can_self_pickup=bool(can_self_pickup),
+                    category_hint=category_hint,
+                    sku_config=normalized_sku_config,
+                )
+                latest_cookies_str = publisher.cookies_str
+                published_item_id = publisher.extract_published_item_id(publish_result)
+            except Exception as publish_exc:
+                # 仅在真正「提交商品发布」阶段发生网络异常时，才按发布前后在售 item_id 差集
+                # 确认是否已发布成功，避免把前置步骤（传图/取类目）断网误判成发布成功。
+                if not _is_network_publish_error(publish_exc):
+                    raise
+                if publisher.current_step != "提交商品发布":
+                    raise
+                from publish_reconcile_task import reconcile_publish_log_after_submit_network_error
+                latest_cookies_str = publisher.cookies_str or cookies_str
+                reconciled_item_id = await reconcile_publish_log_after_submit_network_error(
+                    created_log_id, cleaned_account_id, latest_cookies_str, cleaned_title, before_ids
+                )
+                if not reconciled_item_id:
+                    raise
+                published_item_id = reconciled_item_id
+                publish_result = {"_on_sale_reconciled": True, "item_id": reconciled_item_id}
+                on_sale_reconciled = True
 
-            if not publisher.is_success_response(publish_result):
+            if not on_sale_reconciled and not publisher.is_success_response(publish_result):
                 error_message = publisher.extract_error_message(publish_result)
                 if publisher.is_category_path_error(publish_result):
                     error_message = publisher.build_category_path_error_message(publish_result)

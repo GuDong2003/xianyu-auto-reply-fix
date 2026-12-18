@@ -14,7 +14,7 @@ import io
 import base64
 from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
-from typing import List, Tuple, Dict, Optional, Any
+from typing import List, Tuple, Dict, Optional, Any, Set
 from urllib.parse import parse_qs, urlparse
 from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
@@ -11740,8 +11740,9 @@ Cookie数量: {cookie_count}
     def cleanup_orphaned_publish_logs(self) -> int:
         """启动时清理遗留的待发布/发布中/待重试记录。
 
-        发布队列是内存态，进程重启后队列丢失，但数据库里这些状态还残留着，
-        会变成永远不会被处理的僵尸记录。启动时统一标记为失败，便于用户识别并手动重发。
+        发布队列是内存态，进程重启后队列丢失。统一标记为失败；「发布中」可能已在
+        闲鱼侧发布成功，标「可能已发布，请核对商品是否在售」，随后由启动快照对账任务
+        按在售列表确认并回填 item_id（见 snapshot_interrupted_publish_logs）。
         """
         with self.lock:
             try:
@@ -11763,6 +11764,131 @@ Cookie数量: {cookie_count}
                 logger.error(f"清理遗留发布记录失败: {e}")
                 self.conn.rollback()
                 return 0
+
+    def snapshot_interrupted_publish_logs(self) -> List[Dict[str, Any]]:
+        """启动时快照重启前遗留的「发布中且无 item_id」记录，供对账任务有限次只读对账。
+
+        必须在 cleanup_orphaned_publish_logs 之前调用（后者会把这些记录标 failed）。
+        排除自动续售（batch_id 以 relist_ 开头）——续售有自己的状态机，不在此对账。
+        """
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT id, account_id, user_id, title FROM publish_logs
+                    WHERE status = 'publishing'
+                      AND (item_id IS NULL OR item_id = '')
+                      AND (batch_id IS NULL OR substr(batch_id, 1, 7) != 'relist_')
+                    ORDER BY id ASC
+                    """
+                )
+                return [
+                    {'log_id': row[0], 'account_id': row[1], 'user_id': row[2], 'title': row[3]}
+                    for row in cursor.fetchall()
+                ]
+            except Exception as e:
+                logger.error(f"快照中断发布记录失败: {e}")
+                return []
+
+    def get_listed_item_ids(self, cookie_id: str) -> Set[str]:
+        """返回账号当前在售（is_listed != 0）的 item_id 集合，用于发布前后差集比对。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT item_id FROM item_info
+                    WHERE cookie_id = ? AND is_listed != 0 AND item_id IS NOT NULL AND item_id != ''
+                    """,
+                    (cookie_id,),
+                )
+                return {row[0] for row in cursor.fetchall()}
+            except Exception as e:
+                logger.error(f"获取在售商品ID失败: {e}")
+                return set()
+
+    def get_listed_item_title(self, cookie_id: str, item_id: str) -> Optional[str]:
+        """返回指定在售商品的标题（用于差集比对确认新商品）。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT item_title FROM item_info WHERE cookie_id = ? AND item_id = ?",
+                    (cookie_id, item_id),
+                )
+                row = cursor.fetchone()
+                return str(row[0] or '').strip() if row else None
+            except Exception as e:
+                logger.error(f"获取在售商品标题失败: {e}")
+                return None
+
+    def reconcile_interrupted_publish_logs(self, log_ids: List[int]) -> Dict[str, int]:
+        """对启动快照中的中断发布记录做只读对账：命中唯一同名在售商品才回填 item_id 标成功。
+
+        调用前须先同步对应账号在售列表（item_info 的 is_listed/title 已刷新）。
+        只处理传入的 log_ids，不扫描新的 publishing；不自动重发。
+        多个同名在售 → 保持 failed（待人工）；查不到 → 保持 failed（确认为未发布）。
+        """
+        if not log_ids:
+            return {'success': 0, 'ambiguous': 0, 'kept_failed': 0}
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                placeholders = ','.join('?' for _ in log_ids)
+                cursor.execute(
+                    f"SELECT id, account_id, title FROM publish_logs WHERE id IN ({placeholders})",
+                    log_ids,
+                )
+                rows = cursor.fetchall()
+
+                # 按账号聚合在售标题 → item_id 列表
+                accounts = {str(row[1] or '') for row in rows}
+                title_to_ids = {}
+                for account_id in accounts:
+                    cursor.execute(
+                        """
+                        SELECT item_id, item_title FROM item_info
+                        WHERE cookie_id = ? AND is_listed != 0 AND item_id IS NOT NULL
+                        """,
+                        (account_id,),
+                    )
+                    for item_id, item_title in cursor.fetchall():
+                        key = str(item_title or '').strip()
+                        if key:
+                            title_to_ids.setdefault((account_id, key), []).append(item_id)
+
+                success = ambiguous = kept_failed = 0
+                for log_id, account_id, title in rows:
+                    key = str(title or '').strip()
+                    candidates = title_to_ids.get((str(account_id or ''), key)) or []
+                    if len(candidates) == 1:
+                        item_id = candidates[0]
+                        self._execute_sql(cursor, """
+                            UPDATE publish_logs
+                            SET status = 'success', item_id = ?, item_url = ?,
+                                sync_status = 'success',
+                                sync_message = '重启对账：已在在售列表确认发布成功',
+                                error_message = NULL
+                            WHERE id = ?
+                        """, (item_id, f"https://www.goofish.com/item?id={item_id}", log_id))
+                        success += 1
+                    elif len(candidates) > 1:
+                        self._execute_sql(cursor, """
+                            UPDATE publish_logs
+                            SET status = 'failed',
+                                error_message = '重启对账：发现多个同名在售商品，请人工确认是否重复发布'
+                            WHERE id = ?
+                        """, (log_id,))
+                        ambiguous += 1
+                    else:
+                        kept_failed += 1
+                self.conn.commit()
+                return {'success': success, 'ambiguous': ambiguous, 'kept_failed': kept_failed}
+            except Exception as e:
+                logger.error(f"对账中断发布记录失败: {e}")
+                self.conn.rollback()
+                return {'success': 0, 'ambiguous': 0, 'kept_failed': 0}
 
     # ==================== 聊天消息 ====================
 

@@ -18,7 +18,9 @@ VALID_EXTERNAL_TOKEN_SCOPES = (
     'products:read',
     'accounts:read',
     'cards:read',
+    'cards:write',
     'delivery:read',
+    'delivery:write',
     'messages:send',
 )
 DEFAULT_EXTERNAL_TOKEN_SCOPES = ('orders:deliver', 'orders:read')

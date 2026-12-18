@@ -10173,7 +10173,7 @@ def _summarize_card_for_external_token(card: Dict[str, Any]) -> Dict[str, Any]:
 
 
 @app.post("/cards")
-def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """创建新卡券"""
     try:
         from db_manager import db_manager
@@ -10256,7 +10256,7 @@ def get_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_us
 
 
 @app.put("/cards/{card_id}")
-def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """更新卡券"""
     try:
         from db_manager import db_manager
@@ -10513,7 +10513,7 @@ def _normalize_delivery_item_ids(value):
 
 
 @app.post("/delivery-rules")
-def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """创建新发货规则"""
     try:
         from db_manager import db_manager
@@ -10565,7 +10565,7 @@ def get_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_c
 
 
 @app.put("/delivery-rules/{rule_id}")
-def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """更新发货规则"""
     try:
         from db_manager import db_manager
@@ -10623,7 +10623,7 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
 
 
 @app.delete("/cards/{card_id}")
-def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """删除卡券"""
     try:
         from db_manager import db_manager
@@ -10640,7 +10640,7 @@ def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current
 
 
 @app.delete("/delivery-rules/{rule_id}")
-def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """删除发货规则"""
     try:
         from db_manager import db_manager

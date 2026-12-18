@@ -1148,6 +1148,9 @@ def get_current_user_optional(user_info: Optional[Dict[str, Any]] = Depends(veri
 def get_user_log_prefix(user_info: Dict[str, Any] = None) -> str:
     """获取用户日志前缀"""
     if user_info:
+        ext_tok = user_info.get('external_token_id')
+        if ext_tok:
+            return f"【{user_info['username']}#{user_info['user_id']} ext_tok={ext_tok}】"
         return f"【{user_info['username']}#{user_info['user_id']}】"
     return "【系统】"
 
@@ -3234,6 +3237,9 @@ PUBLIC_READABLE_SYSTEM_SETTING_KEYS = frozenset({
     'show_default_login_info',
     'login_captcha_enabled',
     'message_debounce_delay',
+    'risk_control_night_mode_enabled',
+    'risk_control_night_start_hour',
+    'risk_control_night_end_hour',
 })
 
 ADMIN_MUTABLE_SYSTEM_SETTING_KEYS = frozenset({
@@ -8682,7 +8688,7 @@ def get_default_notification_template(template_type: str, current_user: Dict[str
 # ------------------------- 系统设置接口 -------------------------
 
 @app.get('/system-settings')
-def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_system_settings(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
     """获取系统设置（非管理员仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
     from db_manager import db_manager
     try:
@@ -15203,7 +15209,7 @@ async def get_chat_sessions(
     limit: int = 100,
     cursor: Optional[int] = None,
     remote: bool = True,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:read')),
 ):
     """获取指定账号的会话列表，优先直连IM，失败时回退本地缓存。"""
     try:

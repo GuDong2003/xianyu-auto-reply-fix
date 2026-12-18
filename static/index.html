@@ -1986,9 +1986,8 @@
                   <table class="table table-hover delivery-rules-table">
                     <thead>
                       <tr>
-                        <th>商品关键字</th>
+                        <th>匹配条件</th>
                         <th>匹配卡券</th>
-                        <th>卡券类型</th>
                         <th>触发模式</th>
                         <!-- <th>发货数量</th> 隐藏发货数量列 -->
                         <th>状态</th>
@@ -1998,7 +1997,7 @@
                     </thead>
                     <tbody id="deliveryRulesTableBody">
                       <tr>
-                        <td colspan="7" class="text-center py-4 text-muted">
+                        <td colspan="6" class="text-center py-4 text-muted">
                           <i class="bi bi-truck fs-1 d-block mb-3"></i>
                           <h5>暂无发货规则</h5>
                           <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -5247,8 +5246,13 @@
             </div>
             <div class="mb-3">
               <label class="form-label">绑定商品（可多选，精确匹配）</label>
-              <select class="form-select" id="boundItem" multiple size="5"></select>
-              <small class="form-text text-muted">按住 Ctrl/Cmd 多选。绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+              <input type="text" class="form-control form-control-sm mb-1" id="boundItemSearch" placeholder="搜索商品标题或ID…" oninput="filterBoundItems('boundItem','boundItemSearch')">
+              <select class="form-select" id="boundItem" multiple size="6"></select>
+              <div class="form-text text-muted d-flex justify-content-between align-items-center">
+                <span>按住 Ctrl/Cmd 多选，搜索框可过滤</span>
+                <span class="badge bg-secondary" id="boundItemCount">已选 0</span>
+              </div>
+              <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5310,8 +5314,13 @@
             </div>
             <div class="mb-3">
               <label class="form-label">绑定商品（可多选，精确匹配）</label>
-              <select class="form-select" id="editBoundItem" multiple size="5"></select>
-              <small class="form-text text-muted">按住 Ctrl/Cmd 多选。绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+              <input type="text" class="form-control form-control-sm mb-1" id="editBoundItemSearch" placeholder="搜索商品标题或ID…" oninput="filterBoundItems('editBoundItem','editBoundItemSearch')">
+              <select class="form-select" id="editBoundItem" multiple size="6"></select>
+              <div class="form-text text-muted d-flex justify-content-between align-items-center">
+                <span>按住 Ctrl/Cmd 多选，搜索框可过滤</span>
+                <span class="badge bg-secondary" id="editBoundItemCount">已选 0</span>
+              </div>
+              <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>

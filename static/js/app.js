@@ -9718,6 +9718,7 @@ async function loadDeliveryRules() {
 
     if (response.ok) {
         const rules = await response.json();
+        await loadItemTitleMap(); // 先加载标题映射，列表里绑定商品能显示标题
         renderDeliveryRulesList(rules);
         updateDeliveryStats(rules);
 
@@ -9739,7 +9740,7 @@ function renderDeliveryRulesList(rules) {
     if (rules.length === 0) {
     tbody.innerHTML = `
         <tr>
-        <td colspan="7" class="text-center py-4 text-muted">
+        <td colspan="6" class="text-center py-4 text-muted">
             <i class="bi bi-truck fs-1 d-block mb-3"></i>
             <h5>暂无发货规则</h5>
             <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -9796,9 +9797,13 @@ function renderDeliveryRulesList(rules) {
 
     const keywordText = String(rule.keyword || '').trim();
     const boundItems = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
-    const boundItemsHtml = boundItems.length
-        ? `<div class="${keywordText ? 'mt-1' : ''}">${boundItems.map(id => `<span class="badge bg-light text-dark border me-1" title="绑定商品 ${escapeHtml(id)}">${escapeHtml(id)}</span>`).join('')}</div>`
-        : '';
+    const titleMap = window._itemTitleMap || {};
+    const boundBadges = boundItems.map(id => {
+        const title = titleMap[id];
+        const label = title ? (title.length > 18 ? title.slice(0, 18) + '…' : title) : id;
+        return `<span class="badge bg-light text-dark border me-1" title="商品 ${escapeHtml(id)}${title ? ' · ' + escapeHtml(title) : ''}">${escapeHtml(label)}</span>`;
+    }).join('');
+    const boundItemsHtml = boundBadges ? `<div class="${keywordText ? 'mt-1' : ''}">${boundBadges}</div>` : '';
 
     tr.innerHTML = `
         <td>
@@ -9809,10 +9814,10 @@ function renderDeliveryRulesList(rules) {
         <td>
         <div>
             <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
+            ${cardTypeBadge}
             ${specDetailsHtml}
         </div>
         </td>
-        <td class="text-nowrap">${cardTypeBadge}</td>
         <td class="text-nowrap">${triggerModeBadge}</td>
         <!-- 隐藏发货数量列 -->
         <!-- <td><span class="badge bg-info">${rule.delivery_count || 1}</span></td> -->
@@ -9888,6 +9893,47 @@ function updateDeliveryTriggerModeHint(selectId, hintId) {
     }
 }
 
+// 加载商品标题映射（用于发货规则列表显示绑定商品的标题）
+async function loadItemTitleMap() {
+    try {
+        const response = await fetch(`${apiBase}/items`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) return;
+        const data = await response.json();
+        const map = {};
+        for (const item of (Array.isArray(data.items) ? data.items : [])) {
+            const id = String(item.item_id || '').trim();
+            const title = String(item.item_title || '').trim();
+            if (id) map[id] = title;
+        }
+        window._itemTitleMap = map;
+    } catch (e) {
+        console.error('加载商品标题映射失败:', e);
+    }
+}
+
+// 按搜索词过滤绑定商品下拉选项
+function filterBoundItems(selectId, searchId) {
+    const select = document.getElementById(selectId);
+    const search = document.getElementById(searchId);
+    if (!select) return;
+    const q = (search ? search.value : '').trim().toLowerCase();
+    Array.from(select.options).forEach(opt => {
+        const text = (opt.textContent || '').toLowerCase();
+        opt.hidden = q ? !text.includes(q) : false;
+    });
+    updateBoundItemCount(selectId);
+}
+
+// 刷新已选商品计数（count 元素 id 约定为 selectId + 'Count'）
+function updateBoundItemCount(selectId) {
+    const select = document.getElementById(selectId);
+    const countEl = document.getElementById(selectId + 'Count');
+    if (!select || !countEl) return;
+    countEl.textContent = `已选 ${select.selectedOptions.length}`;
+}
+
 // 加载商品列表用于绑定多选下拉框
 async function loadItemsForSelect(selectId, selectedItemIds) {
     const select = document.getElementById(selectId);
@@ -9931,6 +9977,9 @@ async function loadItemsForSelect(selectId, selectedItemIds) {
         opt.selected = true;
         select.appendChild(opt);
     });
+
+    select.onchange = () => updateBoundItemCount(selectId);
+    updateBoundItemCount(selectId);
 }
 
 // 显示添加发货规则模态框

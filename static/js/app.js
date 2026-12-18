@@ -10678,7 +10678,7 @@ function renderExternalApiTokens(tokens) {
                     <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
                     <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
                 </td>
-                <td class="text-nowrap">${scopesHtml}</td>
+                <td>${scopesHtml}</td>
                 <td class="text-nowrap">${statusBadge}</td>
                 <td class="text-nowrap"><small>${lastUsed}</small></td>
                 <td class="text-nowrap">${actionsHtml}</td>

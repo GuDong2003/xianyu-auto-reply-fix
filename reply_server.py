@@ -2802,7 +2802,15 @@ async def send_message_api(
             timeout=15,
         )
 
-        log_with_user('info', f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
+        if is_external:
+            log_with_user(
+                'info',
+                f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id} "
+                f"(external_token_id={current_user.get('external_token_id')})",
+                current_user,
+            )
+        else:
+            log_with_user('info', f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
 
         return SendMessageResponse(
             success=True,
@@ -4928,11 +4936,16 @@ def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external
 
 @app.get("/cookies/details")
 def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
-    """获取所有Cookie的详细信息（包括值和状态）"""
+    """获取所有Cookie的详细信息（包括值和状态）。
+
+    外部 API Token 路径不返回 username 明文与 Cookie 首尾片段，只暴露账号 id、启停状态、
+    备注、has_cookie_value、has_password 与运行状态等。
+    """
     if cookie_manager.manager is None:
         return []
 
     user_cookies = _get_user_cookies_map(current_user)
+    is_external = current_user.get('auth_type') == 'external_token'
 
     result = []
     for cookie_id, cookie_value in user_cookies.items():
@@ -4949,7 +4962,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_e
 
         result.append({
             'id': cookie_id,
-            'value': mask_cookie_value(cookie_value),
+            'value': '' if is_external else mask_cookie_value(cookie_value),
             'has_cookie_value': bool(cookie_value),
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
@@ -4957,7 +4970,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_e
             'auto_red_flower': auto_red_flower,
             'remark': remark,
             'status_note': status_note,
-            'username': username,
+            'username': '' if is_external else username,
             'has_password': has_password,
             'pause_duration': cookie_details.get('pause_duration', 10) if cookie_details else 10,
             'runtime_status': _build_live_runtime_status(cookie_id),
@@ -10120,14 +10133,43 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 # 卡券管理API
 @app.get("/cards")
 def get_cards(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:read'))):
-    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
+    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）。
+
+    外部 API Token 路径额外剥离卡密正文（data_content / text_content），只返回库存摘要，
+    避免把未发出的全部卡密整库明文暴露给外部脚本。
+    """
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         cards = db_manager.get_all_cards(user_id)
-        return [sanitize_card_for_response(card) for card in cards]
+        sanitized = [sanitize_card_for_response(card) for card in cards]
+        if current_user.get('auth_type') == 'external_token':
+            return [_summarize_card_for_external_token(card) for card in sanitized]
+        return sanitized
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
+
+
+def _summarize_card_for_external_token(card: Dict[str, Any]) -> Dict[str, Any]:
+    """外部 Token 读取卡券：剥离明文正文，只返回元数据与库存摘要。"""
+    summarized = dict(card)
+    data_content = summarized.get('data_content')
+    text_content = summarized.get('text_content')
+    card_type = summarized.get('type')
+
+    if card_type == 'data':
+        remaining = sum(bool(line.strip()) for line in (data_content or '').splitlines())
+    elif card_type == 'text':
+        remaining = 1 if (text_content or '').strip() else 0
+    else:
+        remaining = None
+
+    summarized['remaining_stock'] = remaining
+    summarized['has_data_content'] = bool((data_content or '').strip())
+    summarized['has_text_content'] = bool((text_content or '').strip())
+    summarized.pop('data_content', None)
+    summarized.pop('text_content', None)
+    return summarized
 
 
 @app.post("/cards")

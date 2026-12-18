@@ -296,21 +296,27 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         self.assertEqual(r.status_code, 200, r.text)
         tok = r.json()['token_info']['token']
 
-        # accounts:read → /cookies/details 可访问，且 Cookie 值脱敏（不泄露明文 secret）
+        # accounts:read → /cookies/details 可访问，且外部 Token 不返回 Cookie 片段与 username 明文
         fake_manager = mock.MagicMock()
         fake_manager.get_cookie_status.return_value = True
         with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager), \
              mock.patch.object(self.server, '_build_live_runtime_status', return_value={'instance_exists': False}):
             ck = self.client.get('/cookies/details', headers=self._bearer(tok))
             self.assertEqual(ck.status_code, 200, ck.text)
-            self.assertTrue(any(item.get('id') == 'luna_acc_1' for item in ck.json()))
+            luna_entry = next(item for item in ck.json() if item.get('id') == 'luna_acc_1')
+            self.assertEqual(luna_entry.get('value'), '')
+            self.assertEqual(luna_entry.get('username'), '')
             self.assertNotIn('luna_secret', ck.text)
 
-        # cards:read → /cards 可访问
+        # cards:read → /cards 可访问，且外部 Token 剥离卡密正文，仅返回库存摘要
         card_id = self.db.create_card(name='测试卡', card_type='text', text_content='secret-content', user_id=self.luna['id'])
         cards = self.client.get('/cards', headers=self._bearer(tok))
         self.assertEqual(cards.status_code, 200, cards.text)
-        self.assertTrue(any(c.get('id') == card_id for c in cards.json()))
+        card_entry = next(c for c in cards.json() if c.get('id') == card_id)
+        self.assertNotIn('text_content', card_entry)
+        self.assertNotIn('data_content', card_entry)
+        self.assertTrue(card_entry.get('has_text_content'))
+        self.assertEqual(card_entry.get('remaining_stock'), 1)
 
         # delivery:read → /delivery-rules 可访问
         self.db.create_delivery_rule(keyword='测试规则', card_id=card_id, user_id=self.luna['id'])
@@ -337,6 +343,31 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         )
         self.assertEqual(resp.status_code, 200, resp.text)
         self.assertNotIn(resp.json().get('message'), ('API秘钥不能为空', 'API秘钥验证失败'))
+
+        # 缺少 messages:send 的外部 Token 调 /send-message → 403
+        resp_no_scope = self.client.post(
+            '/send-message',
+            headers=self._bearer(ro_tok),
+            json={'cookie_id': 'luna_acc_1', 'chat_id': 'c1', 'to_user_id': 'buyer1', 'message': 'hi'},
+        )
+        self.assertEqual(resp_no_scope.status_code, 403)
+
+        # 外部 Token 跨用户传入他人 cookie_id → 403
+        resp_cross = self.client.post(
+            '/send-message',
+            headers=self._bearer(tok),
+            json={'cookie_id': 'other_acc_1', 'chat_id': 'c1', 'to_user_id': 'buyer1', 'message': 'hi'},
+        )
+        self.assertEqual(resp_cross.status_code, 403)
+
+        # 后台会话 Token 省略 api_key → 仍被拦截（返回「API秘钥不能为空」）
+        resp_session = self.client.post(
+            '/send-message',
+            headers=self._bearer(self.luna_session),
+            json={'cookie_id': 'luna_acc_1', 'chat_id': 'c1', 'to_user_id': 'buyer1', 'message': 'hi'},
+        )
+        self.assertEqual(resp_session.status_code, 200)
+        self.assertIn('API秘钥不能为空', resp_session.json().get('message', ''))
 
     def test_item_sync_endpoints_accept_products_read_scope(self):
         """商品同步/读取接口应接受 products:read 外部 Token，缺 scope 返回 403。"""

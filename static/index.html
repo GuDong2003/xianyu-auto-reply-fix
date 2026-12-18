@@ -3866,7 +3866,7 @@
                     <div class="mb-1"><strong>校验 Token 权限：</strong><code>GET /api/external/token-info</code></div>
                     <div class="mb-1"><strong>商品发布 / 批次与日志查询：</strong><code>POST /product-publish</code> · <code>POST /product-publish/batch</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
                     <div class="mb-1"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
-                    <div class="mb-1"><strong>账号详情 / 卡密 / 发货规则读取：</strong><code>GET /cookies/details</code> · <code>GET /cards</code> · <code>GET /delivery-rules</code>（需勾选 <code>accounts:read</code> / <code>cards:read</code> / <code>delivery:read</code>）</div>
+                    <div class="mb-1"><strong>账号状态 / 卡密元数据与库存 / 发货规则读取：</strong><code>GET /cookies/details</code> · <code>GET /cards</code> · <code>GET /delivery-rules</code>（需勾选 <code>accounts:read</code> / <code>cards:read</code> / <code>delivery:read</code>；前两者仅返回摘要，不含 Cookie 明文与卡密正文）</div>
                     <div class="mb-2"><strong>发送消息：</strong><code>POST /send-message</code>（需勾选 <code>messages:send</code>）</div>
                     <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
                   </div>
@@ -5400,13 +5400,13 @@
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopeAccountsRead" value="accounts:read">
                 <label class="form-check-label" for="externalTokenScopeAccountsRead">
-                  <code>accounts:read</code> — 允许查询账号详情（Cookie 已脱敏）
+                  <code>accounts:read</code> — 允许查询账号运行状态（不含 Cookie 明文与登录账号名）
                 </label>
               </div>
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopeCardsRead" value="cards:read">
                 <label class="form-check-label" for="externalTokenScopeCardsRead">
-                  <code>cards:read</code> — 允许查询卡密列表（敏感头与商户密钥已脱敏）
+                  <code>cards:read</code> — 允许查询卡券元数据与库存摘要（不含卡密明文正文）
                 </label>
               </div>
               <div class="form-check mt-1">

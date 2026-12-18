@@ -5395,6 +5395,30 @@
                   <code>products:read</code> — 允许查询发布记录、统计、批次进度与本人账号ID列表
                 </label>
               </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeAccountsRead" value="accounts:read">
+                <label class="form-check-label" for="externalTokenScopeAccountsRead">
+                  <code>accounts:read</code> — 允许查询账号详情（Cookie 已脱敏）
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeCardsRead" value="cards:read">
+                <label class="form-check-label" for="externalTokenScopeCardsRead">
+                  <code>cards:read</code> — 允许查询卡密列表（敏感头与商户密钥已脱敏）
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeDeliveryRead" value="delivery:read">
+                <label class="form-check-label" for="externalTokenScopeDeliveryRead">
+                  <code>delivery:read</code> — 允许查询发货规则列表
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeMessagesSend" value="messages:send">
+                <label class="form-check-label" for="externalTokenScopeMessagesSend">
+                  <code>messages:send</code> — 允许调用发送消息接口（仍需发送秘钥）
+                </label>
+              </div>
             </div>
           </form>
 

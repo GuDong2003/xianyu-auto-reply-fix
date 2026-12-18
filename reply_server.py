@@ -2702,7 +2702,7 @@ def verify_api_key(api_key: str) -> bool:
 @app.post('/send-message', response_model=SendMessageResponse)
 async def send_message_api(
     request: SendMessageRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:send')),
 ):
     """使用登录凭证和API秘钥发送消息，仅允许操作当前用户自己的账号。"""
     try:
@@ -4926,7 +4926,7 @@ def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external
 
 
 @app.get("/cookies/details")
-def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
     """获取所有Cookie的详细信息（包括值和状态）"""
     if cookie_manager.manager is None:
         return []
@@ -10118,7 +10118,7 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 
 # 卡券管理API
 @app.get("/cards")
-def get_cards(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_cards(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:read'))):
     """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
     try:
         from db_manager import db_manager
@@ -10347,7 +10347,7 @@ async def update_card_with_image(
 
 # 自动发货规则API
 @app.get("/delivery-rules")
-def get_delivery_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_delivery_rules(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:read'))):
     """获取发货规则列表"""
     try:
         from db_manager import db_manager

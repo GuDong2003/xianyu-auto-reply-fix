@@ -191,12 +191,18 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         )
 
         # 4) 管理员生成的 products:publish Token 可以正常管理本人素材、上传图片、触发发品，
-        #    但绝不能访问 /cookies/details（Cookie 明文）、/system-settings、/cards、/verify 或跨租户操作其他用户账号！
-        for forbidden_admin_path in ('/cookies/details', '/system-settings', '/cards', '/delivery-rules'):
+        #    但绝不能访问 /system-settings（仍只认会话）或跨租户操作其他用户账号！
+        #    /cookies/details、/cards、/delivery-rules 已开放给外部 Token，但需对应最小权限 scope，
+        #    本 Token（仅 products:publish+products:read）缺少对应 scope，应 403。
+        self.assertEqual(
+            self.client.get('/system-settings', headers=self._bearer(rw_token)).status_code,
+            401,
+        )
+        for forbidden_admin_path in ('/cookies/details', '/cards', '/delivery-rules'):
             with self.subTest(path=forbidden_admin_path):
                 self.assertEqual(
                     self.client.get(forbidden_admin_path, headers=self._bearer(rw_token)).status_code,
-                    401,
+                    403,
                 )
         verify_resp = self.client.get('/verify', headers=self._bearer(rw_token))
         self.assertFalse(verify_resp.json().get('authenticated', False))
@@ -277,6 +283,60 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         )
         self.assertEqual(self.client.get('/publish-logs/stats', headers=self._bearer(ro_token)).status_code, 401)
         self.assertEqual(self.client.get('/api/external/token-info', headers=self._bearer(rw_token)).status_code, 401)
+
+    def test_new_least_privilege_scopes_for_accounts_cards_delivery_and_send_message(self):
+        """新增 accounts:read / cards:read / delivery:read / messages:send 最小权限：
+        拥有对应 scope 的 Token 可访问对应接口且敏感字段脱敏；缺 scope 返回 403；
+        外部 Token 调 send-message 不再要求 api_key。"""
+        r = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '新权限脚本', 'scopes': ['accounts:read', 'cards:read', 'delivery:read', 'messages:send']},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        tok = r.json()['token_info']['token']
+
+        # accounts:read → /cookies/details 可访问，且 Cookie 值脱敏（不泄露明文 secret）
+        fake_manager = mock.MagicMock()
+        fake_manager.get_cookie_status.return_value = True
+        with mock.patch.object(self.server.cookie_manager, 'manager', fake_manager), \
+             mock.patch.object(self.server, '_build_live_runtime_status', return_value={'instance_exists': False}):
+            ck = self.client.get('/cookies/details', headers=self._bearer(tok))
+            self.assertEqual(ck.status_code, 200, ck.text)
+            self.assertTrue(any(item.get('id') == 'luna_acc_1' for item in ck.json()))
+            self.assertNotIn('luna_secret', ck.text)
+
+        # cards:read → /cards 可访问
+        card_id = self.db.create_card(name='测试卡', card_type='text', text_content='secret-content', user_id=self.luna['id'])
+        cards = self.client.get('/cards', headers=self._bearer(tok))
+        self.assertEqual(cards.status_code, 200, cards.text)
+        self.assertTrue(any(c.get('id') == card_id for c in cards.json()))
+
+        # delivery:read → /delivery-rules 可访问
+        self.db.create_delivery_rule(keyword='测试规则', card_id=card_id, user_id=self.luna['id'])
+        rules = self.client.get('/delivery-rules', headers=self._bearer(tok))
+        self.assertEqual(rules.status_code, 200, rules.text)
+        self.assertTrue(any(rule.get('keyword') == '测试规则' for rule in rules.json()))
+
+        # 缺 scope 的 Token（仅 products:read）访问新接口 → 403
+        r_ro = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '只读发品脚本', 'scopes': ['products:read']},
+        )
+        ro_tok = r_ro.json()['token_info']['token']
+        for path in ('/cookies/details', '/cards', '/delivery-rules'):
+            with self.subTest(path=path):
+                self.assertEqual(self.client.get(path, headers=self._bearer(ro_tok)).status_code, 403)
+
+        # messages:send → /send-message 不再要求 api_key（走到账号实例校验，而非「API秘钥不能为空」）
+        resp = self.client.post(
+            '/send-message',
+            headers=self._bearer(tok),
+            json={'cookie_id': 'luna_acc_1', 'chat_id': 'c1', 'to_user_id': 'buyer1', 'message': 'hi'},
+        )
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertNotIn(resp.json().get('message'), ('API秘钥不能为空', 'API秘钥验证失败'))
 
     def test_frontend_publish_manage_helpers_xss_and_utc8_time(self):
         """前端 pmStatusBadge、pmFormatTime 与 pmFormatItemIdCell 转义与 UTC+8 转换验证。"""

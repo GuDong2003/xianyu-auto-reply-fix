@@ -3865,7 +3865,9 @@
                   <div class="mt-2 external-delivery-example-box">
                     <div class="mb-1"><strong>校验 Token 权限：</strong><code>GET /api/external/token-info</code></div>
                     <div class="mb-1"><strong>商品发布 / 批次与日志查询：</strong><code>POST /product-publish</code> · <code>POST /product-publish/batch</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
-                    <div class="mb-2"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
+                    <div class="mb-1"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
+                    <div class="mb-1"><strong>账号详情 / 卡密 / 发货规则读取：</strong><code>GET /cookies/details</code> · <code>GET /cards</code> · <code>GET /delivery-rules</code>（需勾选 <code>accounts:read</code> / <code>cards:read</code> / <code>delivery:read</code>）</div>
+                    <div class="mb-2"><strong>发送消息：</strong><code>POST /send-message</code>（需勾选 <code>messages:send</code>）</div>
                     <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
                   </div>
                 </details>

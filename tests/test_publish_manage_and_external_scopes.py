@@ -278,6 +278,47 @@ class PublishManageAndExternalScopesTests(unittest.TestCase):
         self.assertEqual(self.client.get('/publish-logs/stats', headers=self._bearer(ro_token)).status_code, 401)
         self.assertEqual(self.client.get('/api/external/token-info', headers=self._bearer(rw_token)).status_code, 401)
 
+    def test_item_sync_endpoints_accept_products_read_scope(self):
+        """商品同步/读取接口应接受 products:read 外部 Token，缺 scope 返回 403。"""
+        r = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '商品同步脚本', 'scopes': ['products:read']},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        tok = r.json()['token_info']['token']
+
+        # /items：纯读，返回当前用户商品（空列表）
+        resp = self.client.get('/items', headers=self._bearer(tok))
+        self.assertEqual(resp.status_code, 200, resp.text)
+        self.assertIn('items', resp.json())
+
+        # /items/{cid}：归属检查通过后返回空列表
+        with mock.patch.object(self.server.cookie_manager, 'manager', mock.MagicMock()):
+            resp = self.client.get('/items/luna_acc_1', headers=self._bearer(tok))
+            self.assertEqual(resp.status_code, 200, resp.text)
+
+        # 缺 products:read scope 的 Token（仅 products:publish）访问商品读取接口 → 403
+        r_w = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '仅发布脚本', 'scopes': ['products:publish']},
+        )
+        w_tok = r_w.json()['token_info']['token']
+        for path, method in [
+            ('/items', 'GET'),
+            ('/items/luna_acc_1', 'GET'),
+            ('/items/get-all-from-account', 'POST'),
+            ('/items/sync-jobs/luna_acc_1/j1', 'GET'),
+            ('/items/get-by-page', 'POST'),
+        ]:
+            with self.subTest(path=path):
+                if method == 'GET':
+                    resp = self.client.get(path, headers=self._bearer(w_tok))
+                else:
+                    resp = self.client.post(path, headers=self._bearer(w_tok), json={})
+                self.assertEqual(resp.status_code, 403)
+
     def test_frontend_publish_manage_helpers_xss_and_utc8_time(self):
         """前端 pmStatusBadge、pmFormatTime 与 pmFormatItemIdCell 转义与 UTC+8 转换验证。"""
         node_script = r"""

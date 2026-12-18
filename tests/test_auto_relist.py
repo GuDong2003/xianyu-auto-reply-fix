@@ -156,6 +156,89 @@ class AutoRelistTests(IsolatedDatabaseMixin, unittest.IsolatedAsyncioTestCase):
         self.assertEqual(await self.service.associate_result(event['id'],self.owner,'new'),'completed')
         self.publish.assert_awaited_once()
 
+    async def test_explicit_item_id_bound_rule_appends_new_id_without_duplicate_keyword_rule(self):
+        with self.db.conn:
+            self.db.conn.execute(
+                """INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,trigger_mode,item_id,user_id)
+                   VALUES ('',?,2,1,'manual_only','keep_other\nold',?)""",
+                (self.card_id, self.owner),
+            )
+        self.assertEqual(await self.run_rule(), 'completed')
+        rows = self.db.conn.execute(
+            "SELECT keyword,card_id,delivery_count,enabled,trigger_mode,item_id FROM delivery_rules ORDER BY id"
+        ).fetchall()
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0], ('', self.card_id, 2, 1, 'manual_only', 'keep_other\nold\nnew'))
+
+    async def test_explicit_item_id_bound_rule_conflict_rolls_back_to_migration_retry(self):
+        with self.db.conn:
+            other_card = self.db.conn.execute(
+                "INSERT INTO cards (name,type,data_content,user_id) VALUES ('ConflictItem','text','ok',?)",
+                (self.owner,),
+            ).lastrowid
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'old',?)",
+                (self.card_id, self.owner),
+            )
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'new',?)",
+                (other_card, self.owner),
+            )
+        self.assertEqual(await self.run_rule(), 'migration_retry')
+        self.assertIsNone(self.db.get_item_info('a', 'new'))
+        old_bound = self.db.conn.execute(
+            "SELECT item_id FROM delivery_rules WHERE card_id=?",
+            (self.card_id,),
+        ).fetchone()[0]
+        self.assertEqual(old_bound, 'old')
+
+    async def test_explicit_item_id_bound_rule_validates_card_and_stock(self):
+        with self.db.conn:
+            empty_card = self.db.conn.execute(
+                "INSERT INTO cards (name,type,data_content,user_id) VALUES ('EmptySKU','data','',?)",
+                (self.owner,),
+            ).lastrowid
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'old',?)",
+                (self.card_id, self.owner),
+            )
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'old',?)",
+                (empty_card, self.owner),
+            )
+        self.assertEqual(await self.run_rule(), 'paused')
+        self.publish.assert_not_awaited()
+        self.assertIn('库存不足', self.store.rule(self.rule_id)['last_error'])
+
+    async def test_explicit_item_id_bound_rule_isolates_other_user_and_handles_null_rule_user_id(self):
+        other_user = self.owner + 99
+        with self.db.conn:
+            other_card = self.db.conn.execute(
+                "INSERT INTO cards (name,type,data_content,user_id) VALUES ('Foreign','text','x',?)",
+                (other_user,),
+            ).lastrowid
+            # 另一用户的显式绑定不应被当前用户续售修改
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'old',?)",
+                (other_card, other_user),
+            )
+            # 历史遗留 delivery_rules.user_id IS NULL 但卡券归属当前用户的规则应正常迁移
+            self.db.conn.execute(
+                "INSERT INTO delivery_rules (keyword,card_id,item_id,user_id) VALUES ('',?,'old',NULL)",
+                (self.card_id,),
+            )
+        self.assertEqual(await self.run_rule(), 'completed')
+        foreign_item_id = self.db.conn.execute(
+            "SELECT item_id FROM delivery_rules WHERE card_id=?",
+            (other_card,),
+        ).fetchone()[0]
+        own_item_id = self.db.conn.execute(
+            "SELECT item_id FROM delivery_rules WHERE card_id=?",
+            (self.card_id,),
+        ).fetchone()[0]
+        self.assertEqual(foreign_item_id, 'old')
+        self.assertEqual(own_item_id, 'old\nnew')
+
 
 if __name__ == '__main__':
     unittest.main()

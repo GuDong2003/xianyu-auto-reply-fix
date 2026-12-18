@@ -12128,7 +12128,7 @@ def update_item_detail(
     cookie_id: str,
     item_id: str,
     update_data: ItemDetailUpdate,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """更新商品详情"""
     try:
@@ -12155,7 +12155,7 @@ def update_item_detail(
 def delete_item_info(
     cookie_id: str,
     item_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """删除商品信息"""
     try:

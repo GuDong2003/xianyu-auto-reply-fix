@@ -2669,7 +2669,7 @@ _INSECURE_SEND_API_KEYS = frozenset({
 })
 
 class SendMessageRequest(BaseModel):
-    api_key: str
+    api_key: Optional[str] = None
     cookie_id: str
     chat_id: str
     to_user_id: str
@@ -2720,21 +2720,22 @@ async def send_message_api(
         cleaned_to_user_id = clean_param(request.to_user_id)
         cleaned_message = clean_param(request.message)
 
-        # 验证API秘钥不能为空
-        if not cleaned_api_key:
-            logger.warning("API秘钥为空")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥不能为空"
-            )
-
-        # 验证API秘钥
-        if not verify_api_key(cleaned_api_key):
-            logger.warning("API秘钥验证失败")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥验证失败"
-            )
+        # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
+        # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验，行为不变。
+        is_external = current_user.get('auth_type') == 'external_token'
+        if not is_external:
+            if not cleaned_api_key:
+                logger.warning("API秘钥为空")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥不能为空"
+                )
+            if not verify_api_key(cleaned_api_key):
+                logger.warning("API秘钥验证失败")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥验证失败"
+                )
 
         # 验证必需参数不能为空
         required_params = {

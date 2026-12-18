@@ -39,6 +39,28 @@ class RelistStore:
         names = [c[0] for c in cursor.description]
         return [dict(zip(names, row)) for row in cursor.fetchall()]
 
+    @staticmethod
+    def _split_bound_item_ids(raw):
+        seen = []
+        for part in str(raw or '').splitlines():
+            cleaned = part.strip()
+            if cleaned and cleaned not in seen:
+                seen.append(cleaned)
+        return seen
+
+    def _explicit_bound_rules(self, user_id, item_id):
+        target = str(item_id or '').strip()
+        if not target:
+            return []
+        rows = self._all(
+            '''SELECT d.* FROM delivery_rules d JOIN cards c ON c.id=d.card_id
+               WHERE c.user_id=? AND (d.user_id IS NULL OR d.user_id=?)
+                 AND d.item_id IS NOT NULL AND TRIM(d.item_id)!=''
+               ORDER BY d.id''',
+            (user_id, user_id),
+        )
+        return [row for row in rows if target in self._split_bound_item_ids(row.get('item_id'))]
+
     def validate_resources(self, rule, *, stock=True):
         with self.db.lock:
             account = self._one('SELECT user_id FROM cookies WHERE id=?', (rule['cookie_id'],))
@@ -54,9 +76,17 @@ class RelistStore:
                 remaining = sum(bool(line.strip()) for line in (card['data_content'] or '').splitlines())
                 if remaining < rule['min_stock']:
                     raise ValueError('卡密库存不足，等待补充库存')
-            mapped = self._all('''SELECT DISTINCT c.* FROM cards c JOIN delivery_rules d ON d.card_id=c.id
-                WHERE c.user_id=? AND d.keyword=?''', (rule['user_id'],rule['current_item_id']))
-            if stock and mapped and rule['card_id'] not in {row['id'] for row in mapped}:
+            keyword_mapped = self._all('''SELECT DISTINCT c.* FROM cards c JOIN delivery_rules d ON d.card_id=c.id
+                WHERE c.user_id=? AND (d.user_id IS NULL OR d.user_id=?) AND d.keyword=?''',
+                (rule['user_id'], rule['user_id'], rule['current_item_id']))
+            mapped_by_id = {row['id']: row for row in keyword_mapped}
+            for bound in self._explicit_bound_rules(rule['user_id'], rule['current_item_id']):
+                if bound['card_id'] not in mapped_by_id:
+                    bound_card = self._one('SELECT * FROM cards WHERE id=? AND user_id=?', (bound['card_id'], rule['user_id']))
+                    if bound_card:
+                        mapped_by_id[bound_card['id']] = bound_card
+            mapped = list(mapped_by_id.values())
+            if stock and mapped and rule['card_id'] not in mapped_by_id:
                 raise ValueError('所选卡券不在原商品ID的发货规则中，请核对卡券关联')
             if stock:
                 for mapped_card in mapped:
@@ -237,14 +267,45 @@ class RelistStore:
                 selection = ['?' if name == 'item_id' else name for name in columns]
                 self.db.conn.execute(f"INSERT OR IGNORE INTO {table} ({','.join(columns)}) SELECT {','.join(selection)} FROM {table} WHERE {where}", (new,*values))
             target = self._all('''SELECT d.card_id FROM delivery_rules d JOIN cards c ON c.id=d.card_id
-                WHERE d.keyword=? AND c.user_id=?''', (new,rule['user_id']))
+                WHERE d.keyword=? AND c.user_id=? AND (d.user_id IS NULL OR d.user_id=?)''',
+                (new, rule['user_id'], rule['user_id']))
+            bound_targets = self._explicit_bound_rules(rule['user_id'], new)
             sources = self._all('''SELECT d.* FROM delivery_rules d JOIN cards c ON c.id=d.card_id
-                WHERE d.keyword=? AND c.user_id=? ORDER BY d.id''', (old,rule['user_id']))
-            expected_cards = {row['card_id'] for row in sources} if sources else {rule['card_id']}
-            if any(row['card_id'] not in expected_cards for row in target):
+                WHERE d.keyword=? AND c.user_id=? AND (d.user_id IS NULL OR d.user_id=?) ORDER BY d.id''',
+                (old, rule['user_id'], rule['user_id']))
+            bound_sources = self._explicit_bound_rules(rule['user_id'], old)
+            bound_source_ids = {row['id'] for row in bound_sources}
+            expected_cards = (
+                {row['card_id'] for row in sources} | {row['card_id'] for row in bound_sources}
+                if (sources or bound_sources)
+                else {rule['card_id']}
+            )
+            existing_target_cards = {row['card_id'] for row in target} | {row['card_id'] for row in bound_targets}
+            if any(card_id not in expected_cards for card_id in existing_target_cards):
                 raise ValueError('新商品已有冲突发货规则，请人工核对')
-            for source in sources or [{'card_id':rule['card_id'],'delivery_count':1,'enabled':1,'trigger_mode':'auto','description':'自动续售关联'}]:
-                if any(row['card_id'] == source['card_id'] for row in target):
+            # 续售新商品ID：把显式绑定到旧商品ID的发货规则也追加关联到新商品ID。
+            # 只做显式追加（old→new 映射来自续售流程本身，不按标题猜测），保留旧绑定与原触发模式/状态。
+            for bound in bound_sources:
+                ids = self._split_bound_item_ids(bound.get('item_id'))
+                if new not in ids:
+                    ids.append(new)
+                    self.db.conn.execute(
+                        "UPDATE delivery_rules SET item_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        ('\n'.join(ids), bound['id']))
+            # 仅复制未通过 item_id 显式绑定的旧式 keyword=old 规则；
+            # 若旧商品已命中显式 item_id 规则，不再额外插入默认 keyword=new 的冗余自动规则。
+            keyword_only_sources = [row for row in sources if row['id'] not in bound_source_ids]
+            if keyword_only_sources:
+                to_insert = keyword_only_sources
+                covered_cards = {row['card_id'] for row in target}
+            elif not bound_sources:
+                to_insert = [{'card_id':rule['card_id'],'delivery_count':1,'enabled':1,'trigger_mode':'auto','description':'自动续售关联'}]
+                covered_cards = existing_target_cards
+            else:
+                to_insert = []
+                covered_cards = set()
+            for source in to_insert:
+                if source['card_id'] in covered_cards:
                     continue
                 self.db.conn.execute('''INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,trigger_mode,description,user_id)
                     VALUES (?,?,?,?,?,?,?)''', (
@@ -256,7 +317,7 @@ class RelistStore:
                     source['description'],
                     rule['user_id'],
                 ))
-                target.append({'card_id':source['card_id']})
+                covered_cards.add(source['card_id'])
             self.db.conn.execute('UPDATE item_info SET is_listed=0 WHERE cookie_id=? AND item_id=?', (account,old))
             self.db.conn.execute("UPDATE auto_relist_rules SET current_item_id=?,status='watching',last_error='',next_run=0,updated_at=CURRENT_TIMESTAMP WHERE id=?", (new,rule['id']))
             self.db.conn.execute("UPDATE auto_relist_events SET state='completed',error='',updated_at=? WHERE id=?", (time.time(),event_id))

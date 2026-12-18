@@ -1264,10 +1264,34 @@ Cookie数量: {cookie_count}
                 logger.info("添加chat_messages表的extra_json列...")
                 cursor.execute("ALTER TABLE chat_messages ADD COLUMN extra_json TEXT")
 
+            # delivery_rules 的 trigger_mode / item_id 等后加字段，必须在此无条件补列：
+            # 之前挂在 update_admin_user_id（只在 db_version=='1.0' 时执行）里，
+            # 老库升级后 db_version 早已超过 1.0，这些列永远不会被补上。
+            self._ensure_delivery_rule_columns(cursor)
+
         except Exception as e:
             logger.error(f"数据库迁移失败: {e}")
             # 迁移失败不应该阻止程序启动
             pass
+
+    def _ensure_delivery_rule_columns(self, cursor):
+        """无条件确保 delivery_rules 表存在 trigger_mode / item_id 列（幂等）。"""
+        # trigger_mode：触发模式（auto/manual_only/external_only），默认 auto 兼容既有规则
+        try:
+            self._execute_sql(cursor, "SELECT trigger_mode FROM delivery_rules LIMIT 1")
+        except sqlite3.OperationalError:
+            self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'auto'")
+            self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
+            logger.info("已添加 trigger_mode 字段到 delivery_rules 表")
+        else:
+            self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
+
+        # item_id：商品ID精确绑定发货规则（换行分隔多个 item_id，可空）
+        try:
+            self._execute_sql(cursor, "SELECT item_id FROM delivery_rules LIMIT 1")
+        except sqlite3.OperationalError:
+            self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN item_id TEXT")
+            logger.info("已添加 item_id 字段到 delivery_rules 表")
 
     def _ensure_orders_platform_time_columns(self, cursor):
         """确保 orders 表存在平台时间字段。"""
@@ -1748,24 +1772,6 @@ Cookie数量: {cookie_count}
                     self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN last_delivery_date DATE")
                     self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN today_delivery_times INTEGER DEFAULT 0")
                     logger.info("已添加 last_delivery_date 和 today_delivery_times 字段到 delivery_rules 表")
-
-                # 为delivery_rules表添加触发模式字段（如果不存在，默认 auto 兼容既有规则）
-                try:
-                    self._execute_sql(cursor, "SELECT trigger_mode FROM delivery_rules LIMIT 1")
-                except sqlite3.OperationalError:
-                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN trigger_mode TEXT NOT NULL DEFAULT 'auto'")
-                    self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
-                    logger.info("已添加 trigger_mode 字段到 delivery_rules 表")
-                else:
-                    self._execute_sql(cursor, "UPDATE delivery_rules SET trigger_mode = 'auto' WHERE trigger_mode IS NULL OR TRIM(trigger_mode) = ''")
-
-                # 为delivery_rules表添加item_id字段（如果不存在）——商品ID精确绑定发货规则
-                # 存储格式：换行分隔多个 item_id（一规则可绑定多个商品），无绑定时为 NULL/空串
-                try:
-                    self._execute_sql(cursor, "SELECT item_id FROM delivery_rules LIMIT 1")
-                except sqlite3.OperationalError:
-                    self._execute_sql(cursor, "ALTER TABLE delivery_rules ADD COLUMN item_id TEXT")
-                    logger.info("已添加 item_id 字段到 delivery_rules 表")
 
                 # 为notification_channels表添加user_id字段（如果不存在）
                 try:

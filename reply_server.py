@@ -2699,6 +2699,129 @@ def verify_api_key(api_key: str) -> bool:
         return False
 
 
+class SendImageRequest(BaseModel):
+    api_key: str
+    cookie_id: str
+    chat_id: str
+    to_user_id: str
+    image_data: str  # base64 或 data URI
+
+
+@app.post('/send-image', response_model=SendMessageResponse)
+async def send_image_api(
+    request: SendImageRequest,
+    current_user: Dict[str, Any] = Depends(get_current_user),
+):
+    """使用登录凭证和API秘钥发送图片消息，仅允许操作当前用户自己的账号。"""
+    try:
+        # 清理所有参数中的换行符
+        def clean_param(param_str):
+            """清理参数中的换行符"""
+            if isinstance(param_str, str):
+                return param_str.replace('\\n', '').replace('\n', '')
+            return param_str
+
+        # 秘钥必须精确匹配，仅清理业务参数
+        cleaned_api_key = request.api_key
+        cleaned_cookie_id = clean_param(request.cookie_id)
+        cleaned_chat_id = clean_param(request.chat_id)
+        cleaned_to_user_id = clean_param(request.to_user_id)
+
+        # 验证API秘钥不能为空
+        if not cleaned_api_key:
+            logger.warning("API秘钥为空")
+            return SendMessageResponse(success=False, message="API秘钥不能为空")
+
+        # 验证API秘钥
+        if not verify_api_key(cleaned_api_key):
+            logger.warning("API秘钥验证失败")
+            return SendMessageResponse(success=False, message="API秘钥验证失败")
+
+        # 验证必需参数不能为空
+        required_params = {
+            'cookie_id': cleaned_cookie_id,
+            'chat_id': cleaned_chat_id,
+            'to_user_id': cleaned_to_user_id,
+            'image_data': request.image_data,
+        }
+        for param_name, param_value in required_params.items():
+            if not param_value:
+                logger.warning(f"必需参数 {param_name} 为空")
+                return SendMessageResponse(success=False, message=f"参数 {param_name} 不能为空")
+
+        # 必须在黑名单查询、实例查找和发送之前验证账号归属。
+        cleaned_cookie_id = _ensure_cookie_access(cleaned_cookie_id, current_user)
+
+        blacklist_hit = _get_blacklist_block_by_cookie(cleaned_cookie_id, cleaned_to_user_id)
+        if blacklist_hit:
+            block_message = _format_blacklist_block_message(blacklist_hit)
+            logger.warning(f"API发送图片被黑名单拦截: cookie_id={cleaned_cookie_id}, buyer_id={cleaned_to_user_id}, scope={blacklist_hit.get('scope')}")
+            return SendMessageResponse(success=False, message=block_message)
+
+        # 仅查找已经通过当前用户归属检查的账号实例
+        from XianyuAutoAsync import XianyuLive, ConnectionState
+        live_instance = XianyuLive.get_instance(cleaned_cookie_id)
+
+        if not live_instance:
+            logger.warning(f"账号实例不存在或未连接: {cleaned_cookie_id}")
+            return SendMessageResponse(success=False, message="账号实例不存在或未连接，请检查账号状态")
+
+        if live_instance.connection_state != ConnectionState.CONNECTED:
+            logger.warning(f"账号WebSocket连接状态异常: {cleaned_cookie_id}, 状态: {live_instance.connection_state}")
+            return SendMessageResponse(success=False, message=f"账号WebSocket连接状态异常({live_instance.connection_state.value})，请等待重连")
+
+        if not live_instance.ws:
+            logger.warning(f"账号WebSocket对象不存在: {cleaned_cookie_id}")
+            return SendMessageResponse(success=False, message="账号WebSocket连接未就绪，请等待重连")
+
+        # 解码图片（data URI 或纯 base64）存临时文件
+        import base64
+        import os
+        import tempfile
+
+        image_data = (request.image_data or "").strip()
+        if image_data.startswith("data:"):
+            image_data = image_data.split(",", 1)[1]
+        try:
+            img_bytes = base64.b64decode(image_data)
+        except Exception:
+            logger.warning("图片数据解码失败，请检查 base64 内容")
+            return SendMessageResponse(success=False, message="图片数据解码失败")
+
+        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
+        image_path = tmp.name
+        try:
+            tmp.write(img_bytes)
+            tmp.close()
+            result = await _run_live_instance_on_manager_loop(
+                cleaned_cookie_id,
+                lambda: live_instance.send_image_from_file(
+                    live_instance.ws, cleaned_chat_id, cleaned_to_user_id, image_path),
+                timeout=60,
+            )
+        finally:
+            try:
+                os.remove(image_path)
+            except Exception:
+                pass
+
+        if result:
+            log_with_user('info', f"API成功发送图片: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
+            return SendMessageResponse(success=True, message="图片发送成功")
+        return SendMessageResponse(success=False, message="图片发送失败")
+
+    except HTTPException as e:
+        cookie_id_for_log = clean_param(request.cookie_id) if 'clean_param' in locals() else request.cookie_id
+        to_user_id_for_log = clean_param(request.to_user_id) if 'clean_param' in locals() else request.to_user_id
+        logger.warning(f"API发送图片被拒绝: {cookie_id_for_log} -> {to_user_id_for_log}, 原因: {mask_sensitive_text(e.detail)}")
+        raise
+    except Exception as e:
+        cookie_id_for_log = clean_param(request.cookie_id) if 'clean_param' in locals() else request.cookie_id
+        to_user_id_for_log = clean_param(request.to_user_id) if 'clean_param' in locals() else request.to_user_id
+        logger.error(f"API发送图片异常: {cookie_id_for_log} -> {to_user_id_for_log}, 错误: {mask_sensitive_text(e)}")
+        return SendMessageResponse(success=False, message="发送图片失败，请稍后重试")
+
+
 @app.post('/send-message', response_model=SendMessageResponse)
 async def send_message_api(
     request: SendMessageRequest,

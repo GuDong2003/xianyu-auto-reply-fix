@@ -9718,8 +9718,22 @@ async function loadDeliveryRules() {
 
     if (response.ok) {
         const rules = await response.json();
+        const renderSeq = (window._deliveryRulesRenderSeq || 0) + 1;
+        window._deliveryRulesRenderSeq = renderSeq;
+
+        // 立即渲染规则列表，不阻塞在全量商品拉取上
         renderDeliveryRulesList(rules);
         updateDeliveryStats(rules);
+
+        // 仅当存在绑定商品的规则时，异步刷新标题映射并回填显示
+        const hasBoundItems = Array.isArray(rules) && rules.some(rule => String(rule.item_id || '').trim());
+        if (hasBoundItems) {
+            loadItemTitleMap({ forceRefresh: true }).then(updated => {
+                if (updated && window._deliveryRulesRenderSeq === renderSeq) {
+                    renderDeliveryRulesList(rules);
+                }
+            });
+        }
 
         // 同时加载卡券列表用于下拉选择
         loadCardsForSelect();
@@ -9739,7 +9753,7 @@ function renderDeliveryRulesList(rules) {
     if (rules.length === 0) {
     tbody.innerHTML = `
         <tr>
-        <td colspan="7" class="text-center py-4 text-muted">
+        <td colspan="6" class="text-center py-4 text-muted">
             <i class="bi bi-truck fs-1 d-block mb-3"></i>
             <h5>暂无发货规则</h5>
             <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -9796,9 +9810,13 @@ function renderDeliveryRulesList(rules) {
 
     const keywordText = String(rule.keyword || '').trim();
     const boundItems = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
-    const boundItemsHtml = boundItems.length
-        ? `<div class="${keywordText ? 'mt-1' : ''}">${boundItems.map(id => `<span class="badge bg-light text-dark border me-1" title="绑定商品 ${escapeHtml(id)}">${escapeHtml(id)}</span>`).join('')}</div>`
-        : '';
+    const titleMap = window._itemTitleMap || {};
+    const boundBadges = boundItems.map(id => {
+        const title = titleMap[id];
+        const label = title ? (title.length > 18 ? title.slice(0, 18) + '…' : title) : id;
+        return `<span class="badge bg-light text-dark border me-1 mb-1" title="商品 ${escapeHtml(id)}${title ? ' · ' + escapeHtml(title) : ''}">${escapeHtml(label)}</span>`;
+    }).join('');
+    const boundItemsHtml = boundBadges ? `<div class="${keywordText ? 'mt-1' : ''}">${boundBadges}</div>` : '';
 
     tr.innerHTML = `
         <td>
@@ -9809,10 +9827,10 @@ function renderDeliveryRulesList(rules) {
         <td>
         <div>
             <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
+            ${cardTypeBadge}
             ${specDetailsHtml}
         </div>
         </td>
-        <td class="text-nowrap">${cardTypeBadge}</td>
         <td class="text-nowrap">${triggerModeBadge}</td>
         <!-- 隐藏发货数量列 -->
         <!-- <td><span class="badge bg-info">${rule.delivery_count || 1}</span></td> -->
@@ -9888,49 +9906,227 @@ function updateDeliveryTriggerModeHint(selectId, hintId) {
     }
 }
 
-// 加载商品列表用于绑定多选下拉框
-async function loadItemsForSelect(selectId, selectedItemIds) {
-    const select = document.getElementById(selectId);
-    if (!select) return;
+// 获取商品列表与标题映射（短时缓存 + 并发去重，供发货规则列表和绑定商品选择器复用）
+async function fetchDeliveryItemsCached(options = {}) {
+    const forceRefresh = Boolean(options.forceRefresh);
+    const ttlMs = 15000;
+    const tokenKey = String(authToken || '');
+    const cache = window._deliveryItemsCache || {
+        token: '',
+        items: null,
+        titleMap: {},
+        fetchedAt: 0,
+        promise: null,
+    };
+    window._deliveryItemsCache = cache;
+
+    if (cache.token !== tokenKey) {
+        cache.token = tokenKey;
+        cache.items = null;
+        cache.titleMap = {};
+        cache.fetchedAt = 0;
+        cache.promise = null;
+        window._itemTitleMap = {};
+    }
+
+    if (!forceRefresh && Array.isArray(cache.items) && (Date.now() - cache.fetchedAt) < ttlMs) {
+        return { items: cache.items, titleMap: cache.titleMap, ok: true };
+    }
+
+    if (cache.promise) {
+        return cache.promise;
+    }
+
+    const requestToken = tokenKey;
+    const reqPromise = (async () => {
+        try {
+            const response = await fetch(`${apiBase}/items`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (!response.ok) {
+                return { items: cache.items || [], titleMap: cache.titleMap || {}, ok: false };
+            }
+            const data = await response.json();
+            const rawItems = Array.isArray(data.items) ? data.items : [];
+            const seenIds = new Set();
+            const normalizedItems = [];
+            const titleMap = {};
+            for (const item of rawItems) {
+                const id = String(item.item_id || '').trim();
+                if (!id || seenIds.has(id)) continue;
+                seenIds.add(id);
+                const title = String(item.item_title || '').trim();
+                normalizedItems.push({ id, title });
+                titleMap[id] = title;
+            }
+            if (cache.token === requestToken) {
+                cache.items = normalizedItems;
+                cache.titleMap = titleMap;
+                cache.fetchedAt = Date.now();
+                window._itemTitleMap = titleMap;
+            }
+            return { items: normalizedItems, titleMap, ok: true };
+        } catch (e) {
+            console.error('加载商品列表失败:', e);
+            return { items: cache.items || [], titleMap: cache.titleMap || {}, ok: false };
+        } finally {
+            if (cache.promise === reqPromise) {
+                cache.promise = null;
+            }
+        }
+    })();
+
+    cache.promise = reqPromise;
+    return reqPromise;
+}
+
+// 加载商品标题映射（用于发货规则列表显示绑定商品的标题）
+async function loadItemTitleMap(options = {}) {
+    const result = await fetchDeliveryItemsCached(options);
+    return Boolean(result && result.ok);
+}
+
+// 获取绑定商品选择器中已勾选的商品ID列表
+function getSelectedBoundItemIds(containerId) {
+    const container = document.getElementById(containerId);
+    if (!container) return [];
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]:checked');
+    if (checkboxes.length > 0 || container.tagName !== 'SELECT') {
+        return Array.from(checkboxes).map(cb => String(cb.value || '').trim()).filter(Boolean);
+    }
+    return Array.from(container.selectedOptions || []).map(o => String(o.value || '').trim()).filter(Boolean);
+}
+
+// 按搜索词过滤绑定商品复选框列表（通过隐藏外层选项容器兼容所有浏览器，不清空已勾选状态）
+function filterBoundItems(containerId, searchId) {
+    const container = document.getElementById(containerId);
+    const search = document.getElementById(searchId);
+    if (!container) return;
+    const q = (search ? search.value : '').trim().toLowerCase();
+    const rows = Array.from(container.querySelectorAll('.bound-item-option'));
+    let visibleCount = 0;
+    rows.forEach(row => {
+        const text = row.dataset.searchText || (row.textContent || '').toLowerCase();
+        const matched = !q || text.includes(q);
+        row.classList.toggle('d-none', !matched);
+        if (matched) visibleCount += 1;
+    });
+    const emptyEl = container.querySelector('.bound-item-empty');
+    if (emptyEl) {
+        if (rows.length === 0) {
+            emptyEl.textContent = '暂无可选商品';
+            emptyEl.classList.remove('d-none');
+        } else if (visibleCount === 0) {
+            emptyEl.textContent = '未找到匹配商品';
+            emptyEl.classList.remove('d-none');
+        } else {
+            emptyEl.classList.add('d-none');
+        }
+    }
+    updateBoundItemCount(containerId);
+}
+
+// 刷新已选商品计数（count 元素 id 约定为 containerId + 'Count'）
+function updateBoundItemCount(containerId) {
+    const countEl = document.getElementById(containerId + 'Count');
+    if (!countEl) return;
+    const count = getSelectedBoundItemIds(containerId).length;
+    countEl.textContent = `已选 ${count}`;
+    countEl.classList.toggle('bg-primary', count > 0);
+    countEl.classList.toggle('bg-secondary', count === 0);
+}
+
+// 渲染单个绑定商品复选框项
+function createBoundItemOptionNode(containerId, itemId, labelText, isSelected) {
+    const label = document.createElement('label');
+    label.className = 'bound-item-option' + (isSelected ? ' is-selected' : '');
+    label.setAttribute('role', 'option');
+    label.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    label.dataset.itemId = itemId;
+    label.dataset.searchText = `${labelText} ${itemId}`.toLowerCase();
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'form-check-input';
+    checkbox.value = itemId;
+    checkbox.checked = isSelected;
+    checkbox.addEventListener('change', () => {
+        label.classList.toggle('is-selected', checkbox.checked);
+        label.setAttribute('aria-selected', checkbox.checked ? 'true' : 'false');
+        updateBoundItemCount(containerId);
+    });
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'bound-item-option-text';
+    textSpan.textContent = labelText;
+
+    label.appendChild(checkbox);
+    label.appendChild(textSpan);
+    return label;
+}
+
+// 加载商品列表用于绑定商品复选框选择器
+async function loadItemsForSelect(containerId, selectedItemIds) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    const searchId = containerId + 'Search';
+    const searchEl = document.getElementById(searchId);
+    if (searchEl) searchEl.value = '';
+
+    const loadSeq = String((parseInt(container.dataset.loadSeq || '0', 10) || 0) + 1);
+    container.dataset.loadSeq = loadSeq;
+
     const normalizedSelected = Array.isArray(selectedItemIds)
         ? Array.from(new Set(selectedItemIds.map(x => String(x || '').trim()).filter(Boolean)))
         : [];
-    const seenIds = new Set();
-    select.innerHTML = '';
+    const selectedSet = new Set(normalizedSelected);
 
-    try {
-        const response = await fetch(`${apiBase}/items`, {
-            headers: { 'Authorization': `Bearer ${authToken}` }
-        });
-        if (response.ok) {
-            const data = await response.json();
-            const items = Array.isArray(data.items) ? data.items : [];
-            items.forEach(item => {
-                const itemId = String(item.item_id || '').trim();
-                if (!itemId || seenIds.has(itemId)) return;
-                seenIds.add(itemId);
-                const title = String(item.item_title || '').trim();
-                const opt = document.createElement('option');
-                opt.value = itemId;
-                opt.textContent = title ? `${title}（${itemId}）` : itemId;
-                opt.selected = normalizedSelected.includes(itemId);
-                select.appendChild(opt);
-            });
+    container.innerHTML = '<div class="bound-item-empty">正在加载商品列表…</div>';
+    updateBoundItemCount(containerId);
+
+    const { items } = await fetchDeliveryItemsCached();
+    if (container.dataset.loadSeq !== loadSeq) return;
+
+    container.innerHTML = '';
+    const seenIds = new Set();
+    const selectedNodes = [];
+    const unselectedNodes = [];
+
+    (Array.isArray(items) ? items : []).forEach(item => {
+        const itemId = String(item.id || '').trim();
+        if (!itemId || seenIds.has(itemId)) return;
+        seenIds.add(itemId);
+        const title = String(item.title || '').trim();
+        const labelText = title ? `${title}（${itemId}）` : itemId;
+        const isSelected = selectedSet.has(itemId);
+        const node = createBoundItemOptionNode(containerId, itemId, labelText, isSelected);
+        if (isSelected) {
+            selectedNodes.push(node);
+        } else {
+            unselectedNodes.push(node);
         }
-    } catch (e) {
-        console.error('加载商品列表失败:', e);
-    }
+    });
 
     // 保留已绑定但当前未在在售列表中的商品ID（如已下架/已售出或列表加载失败），避免编辑保存时静默丢失
     normalizedSelected.forEach(itemId => {
         if (seenIds.has(itemId)) return;
         seenIds.add(itemId);
-        const opt = document.createElement('option');
-        opt.value = itemId;
-        opt.textContent = `${itemId}（当前未在在售列表）`;
-        opt.selected = true;
-        select.appendChild(opt);
+        selectedNodes.push(
+            createBoundItemOptionNode(containerId, itemId, `${itemId}（当前未在在售列表）`, true)
+        );
     });
+
+    const fragment = document.createDocumentFragment();
+    selectedNodes.forEach(node => fragment.appendChild(node));
+    unselectedNodes.forEach(node => fragment.appendChild(node));
+
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'bound-item-empty d-none';
+    fragment.appendChild(emptyEl);
+
+    container.appendChild(fragment);
+    filterBoundItems(containerId, searchId);
 }
 
 // 显示添加发货规则模态框
@@ -10017,8 +10213,7 @@ async function saveDeliveryRule() {
     const enabled = document.getElementById('ruleEnabled').checked;
     const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
-    const boundSelect = document.getElementById('boundItem');
-    const itemIds = boundSelect ? Array.from(boundSelect.selectedOptions).map(o => o.value) : [];
+    const itemIds = getSelectedBoundItemIds('boundItem');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
@@ -10457,7 +10652,9 @@ async function editDeliveryRule(ruleId) {
         await loadCardsForEditSelect();
         document.getElementById('editSelectedCard').value = rule.card_id;
 
-        // 加载商品多选列表并回填已绑定的商品
+        // 加载商品多选列表并回填已绑定的商品（先重置搜索词避免残留上次过滤状态）
+        const editSearchEl = document.getElementById('editBoundItemSearch');
+        if (editSearchEl) editSearchEl.value = '';
         const boundIds = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
         await loadItemsForSelect('editBoundItem', boundIds);
 
@@ -10546,8 +10743,7 @@ async function updateDeliveryRule() {
     const enabled = document.getElementById('editRuleEnabled').checked;
     const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
-    const boundSelect = document.getElementById('editBoundItem');
-    const itemIds = boundSelect ? Array.from(boundSelect.selectedOptions).map(o => o.value) : [];
+    const itemIds = getSelectedBoundItemIds('editBoundItem');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');

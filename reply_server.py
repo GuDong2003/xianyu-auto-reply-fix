@@ -2805,15 +2805,7 @@ async def send_message_api(
             timeout=15,
         )
 
-        if is_external:
-            log_with_user(
-                'info',
-                f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id} "
-                f"(external_token_id={current_user.get('external_token_id')})",
-                current_user,
-            )
-        else:
-            log_with_user('info', f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
+        log_with_user('info', f"API成功发送消息: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)
 
         return SendMessageResponse(
             success=True,
@@ -8689,7 +8681,7 @@ def get_default_notification_template(template_type: str, current_user: Dict[str
 
 @app.get('/system-settings')
 def get_system_settings(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
-    """获取系统设置（非管理员仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
+    """获取系统设置（非管理员与外部 API Token 仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
     from db_manager import db_manager
     try:
         settings = db_manager.get_all_system_settings()
@@ -8697,7 +8689,10 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(require_user_or_e
         settings['registration_enabled'] = 'true' if is_registration_enabled(settings.get('registration_enabled')) else 'false'
         settings['show_default_login_info'] = 'true' if is_show_login_info_enabled(settings.get('show_default_login_info')) else 'false'
 
-        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        is_external = current_user.get('auth_type') == 'external_token'
+        is_admin = (not is_external) and bool(
+            current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME
+        )
         if not is_admin:
             return {
                 key: value
@@ -10201,6 +10196,16 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_
             if not card_data.get('spec_name') or not card_data.get('spec_value'):
                 raise HTTPException(status_code=400, detail="多规格卡券必须提供规格名称和规格值")
 
+        # 外部 Token 请求同步自动创建发货规则时，必须同时具备 delivery:write 权限，避免借 cards:write 跨权写规则
+        generate_delivery_rule = bool(card_data.get('generate_delivery_rule', False))
+        if generate_delivery_rule and current_user.get('auth_type') == 'external_token':
+            external_scopes = set(current_user.get('external_scopes') or [])
+            if 'delivery:write' not in external_scopes:
+                raise HTTPException(
+                    status_code=403,
+                    detail="外部授权 API Token 缺少所需权限: delivery:write",
+                )
+
         card_id = db_manager.create_card(
             name=card_data.get('name'),
             card_type=card_data.get('type'),
@@ -10220,7 +10225,6 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_
         )
 
         # 检查是否需要生成对应发货规则
-        generate_delivery_rule = card_data.get('generate_delivery_rule', False)
         if generate_delivery_rule:
             try:
                 # 生成发货规则
@@ -10239,6 +10243,8 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_
 
         log_with_user('info', f"卡券创建成功: {card_name} (ID: {card_id})", current_user)
         return {"id": card_id, "message": "卡券创建成功"}
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"创建卡券失败: {card_data.get('name', '未知')} - {str(e)}", current_user)
         raise HTTPException(status_code=500, detail=str(e))

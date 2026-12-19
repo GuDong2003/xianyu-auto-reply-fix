@@ -3895,7 +3895,7 @@
                     <div class="mb-1"><strong>商品发布 / 商品同步与管理：</strong><code>POST /product-publish</code> · <code>PUT/DELETE /items/{cookie_id}/{item_id}</code> · <code>GET /items</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
                     <div class="mb-1"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
                     <div class="mb-1"><strong>账号状态 / 系统公开配置 / 卡密与发货规则：</strong><code>GET /cookies/details</code> · <code>GET /system-settings</code> · <code>GET/POST/PUT/DELETE /cards</code> · <code>GET/POST/PUT/DELETE /delivery-rules</code>（需勾选对应 <code>accounts:read</code> / <code>cards:read|write</code> / <code>delivery:read|write</code>；读取接口不含 Cookie 明文、敏感系统配置与卡密正文）</div>
-                    <div class="mb-2"><strong>会话列表 / 发送消息：</strong><code>GET /api/chat/sessions</code> · <code>POST /send-message</code>（需勾选 <code>messages:read</code> / <code>messages:send</code>）</div>
+                    <div class="mb-2"><strong>会话列表 / 发送消息与图片：</strong><code>GET /api/chat/sessions</code> · <code>POST /send-message</code> · <code>POST /send-image</code>（需勾选 <code>messages:read</code> / <code>messages:send</code>）</div>
                     <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
                   </div>
                 </details>
@@ -5474,7 +5474,7 @@
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopeMessagesSend" value="messages:send">
                 <label class="form-check-label" for="externalTokenScopeMessagesSend">
-                  <code>messages:send</code> — 允许调用发送消息接口
+                  <code>messages:send</code> — 允许调用发送消息与发送图片接口
                 </label>
               </div>
             </div>

@@ -2716,20 +2716,64 @@ def verify_api_key(api_key: str) -> bool:
         return False
 
 
+MAX_SEND_IMAGE_BYTES = 10 * 1024 * 1024  # 10 MB
+MAX_SEND_IMAGE_B64_CHARS = (MAX_SEND_IMAGE_BYTES * 4) // 3 + 1024
+
+
 class SendImageRequest(BaseModel):
-    api_key: str
+    api_key: Optional[str] = None
     cookie_id: str
     chat_id: str
     to_user_id: str
     image_data: str  # base64 或 data URI
 
 
+def _decode_and_validate_send_image(raw_image_data: str) -> Tuple[Optional[bytes], Optional[str]]:
+    """解析并校验 /send-image 提交的 base64 / data URI 图片数据。"""
+    import base64
+    import io
+    from PIL import Image
+
+    image_data = (raw_image_data or "").strip()
+    if not image_data:
+        return None, "参数 image_data 不能为空"
+
+    if image_data.startswith("data:"):
+        if "," not in image_data:
+            return None, "图片数据格式错误"
+        image_data = image_data.split(",", 1)[1]
+
+    b64_payload = "".join(image_data.split())
+    if not b64_payload:
+        return None, "图片数据不能为空"
+    if len(b64_payload) > MAX_SEND_IMAGE_B64_CHARS:
+        return None, "图片大小超过限制（最大 10MB）"
+
+    try:
+        img_bytes = base64.b64decode(b64_payload, validate=True)
+    except Exception:
+        return None, "图片数据解码失败"
+
+    if not img_bytes:
+        return None, "图片数据不能为空"
+    if len(img_bytes) > MAX_SEND_IMAGE_BYTES:
+        return None, "图片大小超过限制（最大 10MB）"
+
+    try:
+        with Image.open(io.BytesIO(img_bytes)) as img:
+            img.verify()
+    except Exception:
+        return None, "无效的图片文件，请提供有效的图片数据"
+
+    return img_bytes, None
+
+
 @app.post('/send-image', response_model=SendMessageResponse)
 async def send_image_api(
     request: SendImageRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:send')),
 ):
-    """使用登录凭证和API秘钥发送图片消息，仅允许操作当前用户自己的账号。"""
+    """使用登录凭证（会话+API秘钥，或带 messages:send 的外部 Token）发送图片消息，仅允许操作当前用户自己的账号。"""
     try:
         # 清理所有参数中的换行符
         def clean_param(param_str):
@@ -2744,15 +2788,16 @@ async def send_image_api(
         cleaned_chat_id = clean_param(request.chat_id)
         cleaned_to_user_id = clean_param(request.to_user_id)
 
-        # 验证API秘钥不能为空
-        if not cleaned_api_key:
-            logger.warning("API秘钥为空")
-            return SendMessageResponse(success=False, message="API秘钥不能为空")
-
-        # 验证API秘钥
-        if not verify_api_key(cleaned_api_key):
-            logger.warning("API秘钥验证失败")
-            return SendMessageResponse(success=False, message="API秘钥验证失败")
+        # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
+        # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验。
+        is_external = current_user.get('auth_type') == 'external_token'
+        if not is_external:
+            if not cleaned_api_key:
+                logger.warning("API秘钥为空")
+                return SendMessageResponse(success=False, message="API秘钥不能为空")
+            if not verify_api_key(cleaned_api_key):
+                logger.warning("API秘钥验证失败")
+                return SendMessageResponse(success=False, message="API秘钥验证失败")
 
         # 验证必需参数不能为空
         required_params = {
@@ -2766,7 +2811,7 @@ async def send_image_api(
                 logger.warning(f"必需参数 {param_name} 为空")
                 return SendMessageResponse(success=False, message=f"参数 {param_name} 不能为空")
 
-        # 必须在黑名单查询、实例查找和发送之前验证账号归属。
+        # 必须在黑名单查询、图片解码、实例查找和发送之前验证账号归属。
         cleaned_cookie_id = _ensure_cookie_access(cleaned_cookie_id, current_user)
 
         blacklist_hit = _get_blacklist_block_by_cookie(cleaned_cookie_id, cleaned_to_user_id)
@@ -2774,6 +2819,11 @@ async def send_image_api(
             block_message = _format_blacklist_block_message(blacklist_hit)
             logger.warning(f"API发送图片被黑名单拦截: cookie_id={cleaned_cookie_id}, buyer_id={cleaned_to_user_id}, scope={blacklist_hit.get('scope')}")
             return SendMessageResponse(success=False, message=block_message)
+
+        img_bytes, image_error = _decode_and_validate_send_image(request.image_data)
+        if image_error:
+            logger.warning(f"API发送图片数据校验失败: cookie_id={cleaned_cookie_id}, 原因: {image_error}")
+            return SendMessageResponse(success=False, message=image_error)
 
         # 仅查找已经通过当前用户归属检查的账号实例
         from XianyuAutoAsync import XianyuLive, ConnectionState
@@ -2791,25 +2841,13 @@ async def send_image_api(
             logger.warning(f"账号WebSocket对象不存在: {cleaned_cookie_id}")
             return SendMessageResponse(success=False, message="账号WebSocket连接未就绪，请等待重连")
 
-        # 解码图片（data URI 或纯 base64）存临时文件
-        import base64
-        import os
         import tempfile
 
-        image_data = (request.image_data or "").strip()
-        if image_data.startswith("data:"):
-            image_data = image_data.split(",", 1)[1]
+        image_path = None
         try:
-            img_bytes = base64.b64decode(image_data)
-        except Exception:
-            logger.warning("图片数据解码失败，请检查 base64 内容")
-            return SendMessageResponse(success=False, message="图片数据解码失败")
-
-        tmp = tempfile.NamedTemporaryFile(suffix=".jpg", delete=False)
-        image_path = tmp.name
-        try:
-            tmp.write(img_bytes)
-            tmp.close()
+            with tempfile.NamedTemporaryFile(suffix=".jpg", delete=False) as tmp:
+                tmp.write(img_bytes)
+                image_path = tmp.name
             result = await _run_live_instance_on_manager_loop(
                 cleaned_cookie_id,
                 lambda: live_instance.send_image_from_file(
@@ -2817,10 +2855,11 @@ async def send_image_api(
                 timeout=60,
             )
         finally:
-            try:
-                os.remove(image_path)
-            except Exception:
-                pass
+            if image_path:
+                try:
+                    os.remove(image_path)
+                except OSError:
+                    pass
 
         if result:
             log_with_user('info', f"API成功发送图片: {cleaned_cookie_id} -> {cleaned_to_user_id}", current_user)

@@ -300,6 +300,11 @@ class XianyuLive:
     # 类级别的密码登录时间记录，用于防止重复登录
     _last_password_login_time = {}  # {cookie_id: timestamp}
     _password_login_cooldown = 60  # 密码登录冷却时间：60秒
+
+    # 类级别的消息通知去重（跨账号共享，避免同一买家消息被多账号重复通知）
+    _notification_last_time = {}
+    _notification_pending = set()
+    _notification_lock = asyncio.Lock()
     _password_login_failure_backoff = {}  # {cookie_id: {'until': float, 'reason': str, 'seconds': int}}
 
     # 手动刷新状态：用于避免手动刷新与自动滑块/自动Cookie刷新互相踩踏
@@ -1849,11 +1854,11 @@ class XianyuLive:
             # 清理过期的通知记录（保留30分钟内的，从1小时优化）
             max_notification_age = 1800  # 30分钟（从3600优化）
             expired_notifications = [
-                key for key, last_time in self.last_notification_time.items()
+                key for key, last_time in self._notification_last_time.items()
                 if current_time - last_time > max_notification_age
             ]
             for key in expired_notifications:
-                del self.last_notification_time[key]
+                del self._notification_last_time[key]
             if expired_notifications:
                 cleaned_total += len(expired_notifications)
                 logger.warning(f"【{self.cookie_id}】清理了 {len(expired_notifications)} 个过期通知记录")
@@ -1885,7 +1890,7 @@ class XianyuLive:
             # 只有实际清理了内容才记录总数日志
             if cleaned_total > 0:
                 logger.info(f"【{self.cookie_id}】实例缓存清理完成，共清理 {cleaned_total} 条记录")
-                logger.warning(f"【{self.cookie_id}】当前缓存数量 - 通知: {len(self.last_notification_time)}, 发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}")
+                logger.warning(f"【{self.cookie_id}】当前缓存数量 - 通知: {len(self._notification_last_time)}, 发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}")
         
         except Exception as e:
             logger.error(f"【{self.cookie_id}】清理实例缓存时出错: {self._safe_str(e)}")
@@ -2079,12 +2084,9 @@ class XianyuLive:
                 f"【{cookie_id}】已复用认证预热token，来源: {prewarmed_token_info.get('source') or 'unknown'}"
             )
 
-        # 通知防重复机制
-        self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
+        # 通知防重复机制（去重状态在类级共享，跨账号避免重复通知）
         self.notification_cooldown = 300  # 5分钟内不重复发送相同类型的通知
         self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：3小时
-        self.notification_lock = asyncio.Lock()  # 通知防重复机制的异步锁
-        self.pending_notification_keys = set()  # 记录发送中的通知，避免并发重复发送
 
         # 自动发货防重复机制
         self.last_delivery_time = {}  # 记录每个商品的最后发货时间
@@ -11021,19 +11023,19 @@ class XianyuLive:
             reservation_key = f"msg:{notification_hash}"
             
             # 使用异步锁保护防重复检查，确保并发安全
-            async with self.notification_lock:
+            async with self._notification_lock:
                 # 检查是否在冷却时间内已发送过相同的通知
                 current_time = time.time()
-                if notification_hash in self.last_notification_time:
-                    time_since_last = current_time - self.last_notification_time[notification_hash]
+                if notification_hash in self._notification_last_time:
+                    time_since_last = current_time - self._notification_last_time[notification_hash]
                     if time_since_last < self.notification_cooldown:
                         remaining_seconds = int(self.notification_cooldown - time_since_last)
                         logger.warning(f"📱 通知在冷却期内（剩余 {remaining_seconds} 秒），跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}, 消息: {send_message[:30]}...")
                         return
-                if reservation_key in self.pending_notification_keys:
+                if reservation_key in self._notification_pending:
                     logger.warning(f"📱 相同消息通知正在发送中，跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}")
                     return
-                self.pending_notification_keys.add(reservation_key)
+                self._notification_pending.add(reservation_key)
 
             try:
                 logger.info(f"📱 开始发送消息通知 - 账号: {self.cookie_id}, 买家: {send_user_name}")
@@ -11064,18 +11066,18 @@ class XianyuLive:
                     logger.warning(f"📱 消息通知未发送成功，不进入冷却 - 账号: {self.cookie_id}, 买家: {send_user_name}")
                     return
 
-                async with self.notification_lock:
+                async with self._notification_lock:
                     sent_time = time.time()
-                    self.last_notification_time[notification_hash] = sent_time
+                    self._notification_last_time[notification_hash] = sent_time
                     expired_keys = [
-                        key for key, timestamp in self.last_notification_time.items()
+                        key for key, timestamp in self._notification_last_time.items()
                         if sent_time - timestamp > 3600
                     ]
                     for key in expired_keys:
-                        del self.last_notification_time[key]
+                        del self._notification_last_time[key]
             finally:
-                async with self.notification_lock:
-                    self.pending_notification_keys.discard(reservation_key)
+                async with self._notification_lock:
+                    self._notification_pending.discard(reservation_key)
 
         except Exception as e:
             logger.error(f"📱 处理消息通知失败: {self._safe_str(e)}")
@@ -11671,10 +11673,10 @@ class XianyuLive:
                 cooldown_time = self.notification_cooldown
                 cooldown_desc = f"{self.notification_cooldown // 60}分钟"
 
-            async with self.notification_lock:
+            async with self._notification_lock:
                 current_time = time.time()
-                last_time = self.last_notification_time.get(notification_key, 0)
-                if notification_key in self.pending_notification_keys:
+                last_time = self._notification_last_time.get(notification_key, 0)
+                if notification_key in self._notification_pending:
                     logger.warning(f"Token刷新通知正在发送中，跳过重复发送: {notification_type}")
                     return
                 if current_time - last_time < cooldown_time:
@@ -11692,7 +11694,7 @@ class XianyuLive:
 
                     logger.warning(f"Token刷新通知在冷却期内，跳过发送: {notification_type} (还需等待 {time_desc})")
                     return
-                self.pending_notification_keys.add(notification_key)
+                self._notification_pending.add(notification_key)
 
             # 构造通知消息（使用模板）
             if notification_type in ("slider_success", "slider_recovered_success"):
@@ -11761,8 +11763,8 @@ class XianyuLive:
             # 如果成功发送了通知，更新最后发送时间
             if notification_sent:
                 current_time = time.time()
-                async with self.notification_lock:
-                    self.last_notification_time[notification_key] = current_time
+                async with self._notification_lock:
+                    self._notification_last_time[notification_key] = current_time
 
                 # 根据错误消息内容使用不同的冷却时间
                 if notification_type == "message_stream_stale":
@@ -11783,8 +11785,8 @@ class XianyuLive:
         except Exception as e:
             logger.error(f"处理Token刷新通知失败: {self._safe_str(e)}")
         finally:
-            async with self.notification_lock:
-                self.pending_notification_keys.discard(f"token:{notification_type}")
+            async with self._notification_lock:
+                self._notification_pending.discard(f"token:{notification_type}")
 
     def _is_normal_token_expiry(self, error_message: str) -> bool:
         """检查是否是正常的令牌过期或其他不需要通知的情况"""

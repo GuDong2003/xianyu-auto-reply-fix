@@ -10874,7 +10874,7 @@ function renderExternalApiTokens(tokens) {
                     <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
                     <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
                 </td>
-                <td class="text-nowrap">${scopesHtml}</td>
+                <td>${scopesHtml}</td>
                 <td class="text-nowrap">${statusBadge}</td>
                 <td class="text-nowrap"><small>${lastUsed}</small></td>
                 <td class="text-nowrap">${actionsHtml}</td>
@@ -10896,7 +10896,14 @@ function showCreateExternalTokenModal(defaultScopes) {
         ['externalTokenScopeDeliver', 'orders:deliver'],
         ['externalTokenScopeRead', 'orders:read'],
         ['externalTokenScopePublish', 'products:publish'],
-        ['externalTokenScopeProductsRead', 'products:read']
+        ['externalTokenScopeProductsRead', 'products:read'],
+        ['externalTokenScopeAccountsRead', 'accounts:read'],
+        ['externalTokenScopeCardsRead', 'cards:read'],
+        ['externalTokenScopeCardsWrite', 'cards:write'],
+        ['externalTokenScopeDeliveryRead', 'delivery:read'],
+        ['externalTokenScopeDeliveryWrite', 'delivery:write'],
+        ['externalTokenScopeMessagesRead', 'messages:read'],
+        ['externalTokenScopeMessagesSend', 'messages:send']
     ];
     scopeCheckboxes.forEach(([elId, scopeVal]) => {
         const el = document.getElementById(elId);
@@ -10924,6 +10931,13 @@ async function createExternalApiToken() {
     if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
     if (document.getElementById('externalTokenScopePublish')?.checked) scopes.push('products:publish');
     if (document.getElementById('externalTokenScopeProductsRead')?.checked) scopes.push('products:read');
+    if (document.getElementById('externalTokenScopeAccountsRead')?.checked) scopes.push('accounts:read');
+    if (document.getElementById('externalTokenScopeCardsRead')?.checked) scopes.push('cards:read');
+    if (document.getElementById('externalTokenScopeCardsWrite')?.checked) scopes.push('cards:write');
+    if (document.getElementById('externalTokenScopeDeliveryRead')?.checked) scopes.push('delivery:read');
+    if (document.getElementById('externalTokenScopeDeliveryWrite')?.checked) scopes.push('delivery:write');
+    if (document.getElementById('externalTokenScopeMessagesRead')?.checked) scopes.push('messages:read');
+    if (document.getElementById('externalTokenScopeMessagesSend')?.checked) scopes.push('messages:send');
     if (!scopes.length) {
         showToast('请至少勾选一项权限', 'warning');
         return;
@@ -13470,7 +13484,141 @@ async function toggleItemMultiQuantityDelivery(cookieId, itemId, multiQuantityDe
     }
 }
 
+// 查重复商品
+let currentDuplicateData = null;
+let duplicateItemsRequestSeq = 0;
+
+function filterDuplicateItemsForDisplay(dups, filterAcct, sameAccountOnly) {
+    if (!filterAcct) {
+        return dups;
+    }
+    const filtered = [];
+    for (const d of dups) {
+        const myItems = (d.items || []).filter(it => (it.cookie_id || '') === filterAcct);
+        if (sameAccountOnly) {
+            if (myItems.length > 1) {
+                filtered.push({
+                    item_title: d.item_title,
+                    count: myItems.length,
+                    accounts: { [filterAcct]: myItems.length },
+                    items: myItems,
+                });
+            }
+        } else if (myItems.length > 0) {
+            filtered.push(d);
+        }
+    }
+    filtered.sort((a, b) => (b.count || 0) - (a.count || 0));
+    return filtered;
+}
+
+function buildDuplicateItemLineHtml(it) {
+    const cookieId = String(it?.cookie_id || '');
+    const itemId = String(it?.item_id || '').trim();
+    const itemIdHtml = itemId
+        ? `<a href="https://www.goofish.com/item?id=${encodeURIComponent(itemId)}" target="_blank" rel="noopener noreferrer" class="font-monospace text-decoration-none">${escapeHtml(itemId)}</a>`
+        : '<span class="font-monospace">-</span>';
+    return `<div><span class="text-muted">${escapeHtml(cookieId)}</span> / ${itemIdHtml}</div>`;
+}
+
+async function loadDuplicateItems() {
+    const requestSeq = ++duplicateItemsRequestSeq;
+    const statsEl = document.getElementById('duplicateItemsStats');
+    if (statsEl) {
+        statsEl.textContent = '正在查询重复商品...';
+    }
+    try {
+        const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+        const scope = sameAccountOnly ? 'same_account' : 'all';
+        const response = await fetch(`${apiBase}/items/duplicates?scope=${encodeURIComponent(scope)}`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('请求失败 ' + response.status);
+        const data = await response.json();
+        if (requestSeq !== duplicateItemsRequestSeq) return false;
+        renderDuplicateItems(data);
+        return true;
+    } catch (e) {
+        if (requestSeq !== duplicateItemsRequestSeq) return false;
+        console.error('查重复商品失败:', e);
+        if (statsEl) {
+            statsEl.textContent = '查询失败，请稍后重试';
+        }
+        showToast('查重复商品失败: ' + e.message, 'danger');
+        return false;
+    }
+}
+
+async function showDuplicateItems() {
+    const modalEl = document.getElementById('duplicateItemsModal');
+    if (modalEl) {
+        const modal = bootstrap.Modal.getInstance(modalEl) || new bootstrap.Modal(modalEl);
+        modal.show();
+    }
+    await loadDuplicateItems();
+}
+
+function renderDuplicateItems(data) {
+    currentDuplicateData = data || currentDuplicateData;
+    const dups = (currentDuplicateData && currentDuplicateData.duplicates) || [];
+    const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+
+    const allAccounts = new Set();
+    for (const d of dups) for (const k of Object.keys(d.accounts || {})) allAccounts.add(k);
+    const sel = document.getElementById('dupAccountFilter');
+    if (sel) {
+        const prev = sel.value;
+        const options = ['<option value="">全部账号</option>'];
+        for (const a of [...allAccounts].sort()) {
+            options.push('<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>');
+        }
+        sel.innerHTML = options.join('');
+        if (allAccounts.has(prev)) sel.value = prev;
+    }
+    const filterAcct = sel ? sel.value : '';
+
+    const shown = filterDuplicateItemsForDisplay(dups, filterAcct, sameAccountOnly);
+
+    const statsEl = document.getElementById('duplicateItemsStats');
+    if (statsEl) {
+        statsEl.textContent =
+            (sameAccountOnly ? '同一账号内重复：' : '在售商品中标题重复：') + shown.length + ' 个';
+    }
+    const listEl = document.getElementById('duplicateItemsList');
+    if (!listEl) return;
+    if (!shown.length) {
+        listEl.innerHTML = '<div class="text-muted">没有重复的在售商品</div>';
+        return;
+    }
+    let html = '';
+    for (const d of shown) {
+        const count = Number(d.count) || 0;
+        const accounts = Object.entries(d.accounts || {})
+            .map(([k, v]) => v > 1 ? k + '×' + v : k)
+            .join('、');
+        const itemLines = (d.items || [])
+            .map(buildDuplicateItemLineHtml)
+            .join('');
+        html += `
+        <div class="card mb-2">
+          <div class="card-body py-2">
+            <div class="d-flex justify-content-between align-items-start">
+              <strong class="me-2">${escapeHtml(d.item_title)}</strong>
+              <span class="badge bg-warning text-dark text-nowrap">${count} 次</span>
+            </div>
+            <div class="text-muted small mt-1">账号：${escapeHtml(accounts)}</div>
+            <details class="small mt-1">
+              <summary class="text-muted" style="cursor:pointer;">查看 item_id（${count} 个）</summary>
+              <div class="mt-1">${itemLines}</div>
+            </details>
+          </div>
+        </div>`;
+    }
+    listEl.innerHTML = html;
+}
+
 // 加载商品列表
+
 async function loadItems() {
     try {
     // 先加载Cookie列表用于筛选
@@ -16080,6 +16228,10 @@ function bindPasswordLoginQRModalEvents(modalElement) {
     }
 
     modalElement.addEventListener('hidden.bs.modal', function () {
+        if (typeof stopAccountVerificationPolling === 'function') {
+            stopAccountVerificationPolling();
+        }
+
         if (passwordLoginQRModalState.systemClosing) {
             passwordLoginQRModalState.systemClosing = false;
             return;
@@ -16116,6 +16268,9 @@ function bindPasswordLoginQRModalEvents(modalElement) {
 
 // 显示账号密码登录验证
 function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationType) {
+    if (typeof stopAccountVerificationPolling === 'function') {
+        stopAccountVerificationPolling();
+    }
     // 使用现有的二维码登录模态框
     let modal = document.getElementById('passwordLoginQRModal');
     if (!modal) {
@@ -16200,6 +16355,9 @@ function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationTy
 }
 
 function closePasswordLoginQRModal() {
+    if (typeof stopAccountVerificationPolling === 'function') {
+        stopAccountVerificationPolling();
+    }
     const modalElement = document.getElementById('passwordLoginQRModal');
     if (!modalElement) {
         passwordLoginQRModalState.systemClosing = false;
@@ -22611,7 +22769,7 @@ async function showFaceVerification(accountId) {
         }
         
         // 使用与密码登录相同的弹窗显示验证截图
-        showAccountFaceVerificationModal(accountId, data.screenshot);
+        showAccountFaceVerificationModal(accountId, data.screenshot, data.stale, data.stale_message, data.session_id);
         
     } catch (error) {
         toggleLoading(false);
@@ -22620,52 +22778,197 @@ async function showFaceVerification(accountId) {
     }
 }
 
+function buildAccountFaceVerificationInitialStatusHtml(screenshot, stale, staleMessage) {
+    const createdTime = escapeHtml(screenshot?.created_time_str || '');
+    if (stale) {
+        const reason = escapeHtml(staleMessage || '');
+        return `<span class="text-warning">⚠️ 该截图可能已过期，仅供参考</span><br><small class="text-muted">创建时间: ${createdTime}</small>${reason ? `<br><small class="text-muted">${reason}</small>` : ''}`;
+    }
+    return `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${createdTime}</small>`;
+}
+
+function buildAccountVerificationStatusHtml(status, message, createdTimeStr) {
+    const createdLine = createdTimeStr
+        ? `<br><small class="text-muted">创建时间: ${escapeHtml(createdTimeStr)}</small>`
+        : '';
+    switch (status) {
+        case 'verification_required':
+            return `等待扫码，请用手机闲鱼APP扫描二维码完成验证...${createdLine}`;
+        case 'processing':
+            return `验证处理中，请稍候...${createdLine}`;
+        case 'success':
+            return '验证成功！';
+        case 'failed': {
+            const reason = String(message || '').trim();
+            return reason
+                ? `<span class="text-danger">验证失败：${escapeHtml(reason)}</span>${createdLine}`
+                : `<span class="text-danger">验证失败</span>${createdLine}`;
+        }
+        case 'cancelled':
+            return `已取消登录${createdLine}`;
+        case 'forbidden':
+            return `<span class="text-warning">无权查看该验证会话进度</span>${createdLine}`;
+        default:
+            return '';
+    }
+}
+
 // 显示账号列表的验证截图弹窗（使用与密码登录相同的样式）
-function showAccountFaceVerificationModal(accountId, screenshot) {
+function showAccountFaceVerificationModal(accountId, screenshot, stale, staleMessage, sessionId) {
+    // 无论本次是否有 sessionId，打开前都先停止上一轮验证轮询，防止串弹窗
+    stopAccountVerificationPolling();
+
     // 复用密码登录的弹窗
     let modal = document.getElementById('passwordLoginQRModal');
     if (!modal) {
         createPasswordLoginQRModal();
         modal = document.getElementById('passwordLoginQRModal');
     }
-    
+    bindPasswordLoginQRModalEvents(modal);
+
+    // 隐藏可能残留的二维码加载容器
+    const qrContainer = document.getElementById('passwordLoginQRContainer');
+    if (qrContainer) {
+        qrContainer.style.display = 'none';
+    }
+
     // 更新模态框标题
     const modalTitle = document.getElementById('passwordLoginQRModalLabel');
     if (modalTitle) {
-        modalTitle.innerHTML = `<i class="bi bi-shield-exclamation text-warning me-2"></i>账号验证 - 账号 ${accountId}`;
+        modalTitle.innerHTML = `<i class="bi bi-shield-exclamation text-warning me-2"></i>账号验证 - 账号 ${escapeHtml(accountId || '')}`;
     }
-    
+
     // 显示截图
     const screenshotImg = document.getElementById('passwordLoginScreenshotImg');
     const linkButton = document.getElementById('passwordLoginVerificationLink');
     const statusText = document.getElementById('passwordLoginQRStatusText');
-    
+
     if (screenshotImg) {
         screenshotImg.src = `${screenshot.path}?t=${new Date().getTime()}`;
         screenshotImg.style.display = 'block';
         screenshotImg.alt = '验证截图';
     }
-    
+
     // 隐藏链接按钮
     if (linkButton) {
         linkButton.style.display = 'none';
     }
-    
+
     // 更新状态文本
     if (statusText) {
-        statusText.innerHTML = `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${screenshot.created_time_str}</small>`;
+        statusText.innerHTML = buildAccountFaceVerificationInitialStatusHtml(screenshot, stale, staleMessage);
     }
-    
+
     // 获取或创建模态框实例
     let modalInstance = bootstrap.Modal.getInstance(modal);
     if (!modalInstance) {
         modalInstance = new bootstrap.Modal(modal);
     }
-    
+
     // 显示弹窗
     modalInstance.show();
-    
+
+    // 如果有 session_id，启动轮询检查验证进度（扫码后显示进度，成功后自动关闭）
+    if (sessionId) {
+        startAccountVerificationPolling(sessionId, screenshot?.created_time_str || '');
+    }
+
     // 注意：截图删除由后端在验证完成或失败时自动处理，前端不需要手动删除
+}
+
+let accountVerificationPollingSeq = 0;
+let accountVerificationPollingState = { inFlight: false, completed: true, interval: null, token: 0 };
+
+function stopAccountVerificationPolling() {
+    accountVerificationPollingSeq++;
+    if (accountVerificationPollingState.interval) {
+        clearInterval(accountVerificationPollingState.interval);
+        accountVerificationPollingState.interval = null;
+    }
+    accountVerificationPollingState.completed = true;
+    accountVerificationPollingState.inFlight = false;
+}
+
+async function startAccountVerificationPolling(sessionId, createdTimeStr = '') {
+    stopAccountVerificationPolling();
+    const pollToken = ++accountVerificationPollingSeq;
+    accountVerificationPollingState = { inFlight: false, completed: false, interval: null, token: pollToken };
+    const statusText = document.getElementById('passwordLoginQRStatusText');
+    let checkCount = 0;
+
+    const poll = async () => {
+        if (
+            accountVerificationPollingState.completed ||
+            accountVerificationPollingState.inFlight ||
+            pollToken !== accountVerificationPollingSeq
+        ) {
+            return;
+        }
+        accountVerificationPollingState.inFlight = true;
+        checkCount++;
+        if (checkCount > 180) {
+            stopAccountVerificationPolling();
+            return;
+        }
+        try {
+            const response = await fetch(`${apiBase}/password-login/check/${encodeURIComponent(sessionId)}`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (!response.ok) {
+                if (response.status === 401 || response.status === 403 || response.status === 404) {
+                    stopAccountVerificationPolling();
+                }
+                return;
+            }
+            const data = await response.json();
+            if (accountVerificationPollingState.completed || pollToken !== accountVerificationPollingSeq) return;
+
+            const status = data?.status;
+            const statusHtml = buildAccountVerificationStatusHtml(status, data?.message || data?.error, createdTimeStr);
+            switch (status) {
+                case 'verification_required':
+                case 'processing':
+                    if (statusText && statusHtml) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    break;
+                case 'success':
+                    stopAccountVerificationPolling();
+                    if (statusText) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    closePasswordLoginQRModal();
+                    showToast('验证成功，账号已恢复', 'success');
+                    if (typeof loadCookies === 'function') loadCookies();
+                    break;
+                case 'failed':
+                    stopAccountVerificationPolling();
+                    if (statusText) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    showToast(data?.message || data?.error || '验证失败', 'danger');
+                    break;
+                case 'cancelled':
+                case 'forbidden':
+                    stopAccountVerificationPolling();
+                    if (statusText && statusHtml) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    break;
+                case 'not_found':
+                    stopAccountVerificationPolling();
+                    break;
+            }
+        } catch (e) { }
+        finally {
+            if (pollToken === accountVerificationPollingSeq) {
+                accountVerificationPollingState.inFlight = false;
+            }
+        }
+    };
+
+    accountVerificationPollingState.interval = setInterval(poll, 2000);
+    void poll();
 }
 
 // 注：人脸验证弹窗已复用密码登录的 passwordLoginQRModal，不再需要单独的弹窗

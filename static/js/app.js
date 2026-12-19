@@ -22611,7 +22611,7 @@ async function showFaceVerification(accountId) {
         }
         
         // 使用与密码登录相同的弹窗显示验证截图
-        showAccountFaceVerificationModal(accountId, data.screenshot);
+        showAccountFaceVerificationModal(accountId, data.screenshot, data.stale, data.stale_message, data.session_id);
         
     } catch (error) {
         toggleLoading(false);
@@ -22621,7 +22621,7 @@ async function showFaceVerification(accountId) {
 }
 
 // 显示账号列表的验证截图弹窗（使用与密码登录相同的样式）
-function showAccountFaceVerificationModal(accountId, screenshot) {
+function showAccountFaceVerificationModal(accountId, screenshot, stale, staleMessage, sessionId) {
     // 复用密码登录的弹窗
     let modal = document.getElementById('passwordLoginQRModal');
     if (!modal) {
@@ -22653,7 +22653,11 @@ function showAccountFaceVerificationModal(accountId, screenshot) {
     
     // 更新状态文本
     if (statusText) {
-        statusText.innerHTML = `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${screenshot.created_time_str}</small>`;
+        if (stale) {
+            statusText.innerHTML = `<span class="text-warning">⚠️ 该截图可能已过期，仅供参考</span><br><small class="text-muted">创建时间: ${screenshot.created_time_str}</small><br><small class="text-muted">${staleMessage || ''}</small>`;
+        } else {
+            statusText.innerHTML = `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${screenshot.created_time_str}</small>`;
+        }
     }
     
     // 获取或创建模态框实例
@@ -22664,8 +22668,86 @@ function showAccountFaceVerificationModal(accountId, screenshot) {
     
     // 显示弹窗
     modalInstance.show();
-    
+
+    // 如果有 session_id，启动轮询检查验证进度（扫码后显示进度，成功后自动关闭）
+    if (sessionId) {
+        startAccountVerificationPolling(sessionId);
+    }
+
     // 注意：截图删除由后端在验证完成或失败时自动处理，前端不需要手动删除
+}
+
+let accountVerificationPollingState = { inFlight: false, completed: false, interval: null };
+
+function stopAccountVerificationPolling() {
+    if (accountVerificationPollingState.interval) {
+        clearInterval(accountVerificationPollingState.interval);
+        accountVerificationPollingState.interval = null;
+    }
+    accountVerificationPollingState.completed = true;
+}
+
+async function startAccountVerificationPolling(sessionId) {
+    stopAccountVerificationPolling();
+    accountVerificationPollingState = { inFlight: false, completed: false, interval: null };
+    const statusText = document.getElementById('passwordLoginQRStatusText');
+    let checkCount = 0;
+
+    const poll = async () => {
+        if (accountVerificationPollingState.completed || accountVerificationPollingState.inFlight) return;
+        accountVerificationPollingState.inFlight = true;
+        checkCount++;
+        if (checkCount > 180) {
+            stopAccountVerificationPolling();
+            return;
+        }
+        try {
+            const response = await fetch(`${apiBase}/password-login/check/${sessionId}`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            const data = await response.json();
+            if (accountVerificationPollingState.completed) return;
+            if (statusText) {
+                switch (data.status) {
+                    case 'verification_required':
+                        statusText.innerHTML = '等待扫码，请用手机闲鱼APP扫描二维码完成验证...';
+                        break;
+                    case 'processing':
+                        statusText.innerHTML = '验证处理中，请稍候...';
+                        break;
+                    case 'success':
+                        stopAccountVerificationPolling();
+                        statusText.innerHTML = '验证成功！';
+                        const modal = document.getElementById('passwordLoginQRModal');
+                        if (modal) {
+                            const inst = bootstrap.Modal.getInstance(modal);
+                            if (inst) inst.hide();
+                        }
+                        showToast('验证成功，账号已恢复', 'success');
+                        if (typeof loadCookies === 'function') loadCookies();
+                        break;
+                    case 'failed':
+                        stopAccountVerificationPolling();
+                        statusText.innerHTML = '验证失败';
+                        showToast(data.message || '验证失败', 'danger');
+                        break;
+                    case 'cancelled':
+                        stopAccountVerificationPolling();
+                        statusText.innerHTML = '已取消登录';
+                        break;
+                    case 'not_found':
+                        stopAccountVerificationPolling();
+                        break;
+                }
+            }
+        } catch (e) { }
+        finally {
+            accountVerificationPollingState.inFlight = false;
+        }
+    };
+
+    poll();
+    accountVerificationPollingState.interval = setInterval(poll, 2000);
 }
 
 // 注：人脸验证弹窗已复用密码登录的 passwordLoginQRModal，不再需要单独的弹窗

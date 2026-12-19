@@ -5679,13 +5679,18 @@ def _get_latest_password_login_session_for_account(
     if not matched_sessions:
         return None
 
-    return max(
+    best = max(
         matched_sessions,
         key=lambda item: (
             float(item.get('timestamp') or 0),
             float(item.get('completed_at') or 0),
         ),
     )
+    for sid, s in password_login_sessions.items():
+        if s is best:
+            best['session_id'] = sid
+            break
+    return best
 
 
 def _is_timed_out_verification_risk_log(log: Optional[Dict[str, Any]]) -> bool:
@@ -7031,7 +7036,8 @@ async def get_account_face_verification_screenshot(
                 log_with_user('info', f"优先返回账号 {account_id} 当前登录会话的验证截图", current_user)
                 return {
                     'success': True,
-                    'screenshot': screenshot_info
+                    'screenshot': screenshot_info,
+                    'session_id': latest_password_login_session.get('session_id'),
                 }
 
             if session_status == 'failed':
@@ -7096,8 +7102,12 @@ async def get_account_face_verification_screenshot(
             log_with_user('warning', f"账号 {account_id} 截图不可用: {freshness_message}", current_user)
             return {'success': False, 'message': freshness_message}
         if freshness_status == 'stale':
-            log_with_user('info', f"账号 {account_id} 最新风控事件晚于历史截图，判定截图已过期，不展示", current_user)
-            return {'success': False, 'message': freshness_message}
+            # 截图可能已过期，仍返回供参考（附 stale 标记，前端提示），方便用户查看排查
+            screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
+            screenshot_info['stale'] = True
+            screenshot_info['stale_message'] = freshness_message
+            log_with_user('info', f"账号 {account_id} 截图可能已过期，仍返回供参考", current_user)
+            return {'success': True, 'screenshot': screenshot_info, 'stale': True, 'stale_message': freshness_message}
 
         screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
 

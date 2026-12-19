@@ -1235,6 +1235,9 @@
                 <option value="unlisted">非在售商品</option>
                 <option value="all">所有商品</option>
               </select>
+              <button type="button" class="btn btn-sm btn-outline-secondary" onclick="showDuplicateItems()">
+                <i class="bi bi-exclamation-triangle me-1"></i>查重复商品
+              </button>
             </div>
             <p class="text-muted small mb-0">完整同步所有页后，平台未返回的旧商品会标记为非在售并保留历史关联；分页失败不会更新下架状态。“刷新列表”只重载本地内容。</p>
             <div id="itemSyncProgress" class="small text-primary mt-2" style="display: none;" aria-live="polite"></div>
@@ -1405,6 +1408,32 @@
         </div>
       </div>
     </div>
+
+      <!-- 查重复商品弹窗 -->
+  <div class="modal fade" id="duplicateItemsModal" tabindex="-1" aria-hidden="true">
+    <div class="modal-dialog modal-xl">
+      <div class="modal-content">
+        <div class="modal-header">
+          <h5 class="modal-title"><i class="bi bi-exclamation-triangle text-warning me-1"></i>在售商品重复排查</h5>
+          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+        </div>
+        <div class="modal-body">
+          <div class="form-check mb-2">
+            <input class="form-check-input" type="checkbox" id="dupSameAccountOnly" onchange="loadDuplicateItems()">
+            <label class="form-check-label" for="dupSameAccountOnly">只看同一账号内的重复（过滤跨账号正常覆盖）</label>
+          </div>
+          <div class="d-flex gap-2 align-items-center mb-2">
+            <label for="dupAccountFilter" class="form-label mb-0 text-nowrap">账号筛选</label>
+            <select id="dupAccountFilter" class="form-select form-select-sm" style="width:240px;" onchange="renderDuplicateItems(currentDuplicateData)">
+              <option value="">全部账号</option>
+            </select>
+          </div>
+          <div id="duplicateItemsStats" class="text-muted mb-2"></div>
+          <div id="duplicateItemsList" style="max-height: 65vh; overflow-y: auto;"></div>
+        </div>
+      </div>
+    </div>
+  </div>
 
       <!-- 商品回复弹框 -->
   <!-- 添加/编辑商品回复模态框 -->

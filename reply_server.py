@@ -11237,7 +11237,7 @@ async def _publish_product_to_account(
 
         publish_succeeded = True
         item_url = _build_published_item_url(published_item_id)
-        if created_log_id:
+        if created_log_id and not on_sale_reconciled:
             db_manager.update_publish_log(
                 created_log_id,
                 status='success',
@@ -11261,45 +11261,68 @@ async def _publish_product_to_account(
                 f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(format_publish_error(cookie_exc))}"
             )
 
-        current_stage = "同步商品列表"
-        try:
-            sync_result = await asyncio.wait_for(
-                _sync_items_after_publish(
-                    cleaned_account_id,
-                    latest_cookies_str or cookies_str,
-                    published_item_id=published_item_id,
-                ),
-                timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
-            )
-        except Exception as sync_exc:
-            sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
-            logger.warning(
-                f"{user_prefix} 商品发布成功但同步商品列表失败: "
-                f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
-            )
+        if on_sale_reconciled:
+            # 提交阶段网络异常对账时已完成在售列表全量同步并确认该新商品，
+            # 跳过二次同步并保留对账说明，避免重复请求或二次抖动反写 sync_status='failed'。
+            reconciled_sync_message = "发布提交后网络异常，已按在售差集确认发布成功"
             sync_result = {
-                "success": False,
-                "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
+                "success": True,
+                "message": reconciled_sync_message,
                 "published_item_id": published_item_id,
-                "item_synced": False,
-                "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
-                "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
+                "item_synced": True,
+                "reconciled": True,
             }
+            if created_log_id:
+                db_manager.update_publish_log(
+                    created_log_id,
+                    status='success',
+                    item_url=item_url,
+                    item_id=published_item_id,
+                    sync_status='success',
+                    sync_message=reconciled_sync_message,
+                    error_message=None,
+                    raw_response=publish_result,
+                )
+        else:
+            current_stage = "同步商品列表"
+            try:
+                sync_result = await asyncio.wait_for(
+                    _sync_items_after_publish(
+                        cleaned_account_id,
+                        latest_cookies_str or cookies_str,
+                        published_item_id=published_item_id,
+                    ),
+                    timeout=POST_PUBLISH_SYNC_TIMEOUT_SECONDS,
+                )
+            except Exception as sync_exc:
+                sync_err_msg = format_publish_error(sync_exc, step="同步商品列表")
+                logger.warning(
+                    f"{user_prefix} 商品发布成功但同步商品列表失败: "
+                    f"cookie_id={cleaned_account_id}, error={mask_sensitive_text(sync_err_msg)}"
+                )
+                sync_result = {
+                    "success": False,
+                    "message": f"发布成功，但同步最新商品列表失败: {sync_err_msg}",
+                    "published_item_id": published_item_id,
+                    "item_synced": False,
+                    "page_sync": {"success": False, "current_count": 0, "saved_count": 0, "error": sync_err_msg},
+                    "full_sync": {"used": False, "success": False, "total_count": 0, "total_saved": 0, "error": None},
+                }
 
-        sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
+            sync_status, sync_message, sync_total_count, sync_saved_count = _summarize_publish_sync(sync_result)
 
-        if created_log_id:
-            db_manager.update_publish_log(
-                created_log_id,
-                status='success',
-                item_url=item_url,
-                item_id=published_item_id,
-                sync_status=sync_status,
-                sync_message=sync_message,
-                sync_total_count=sync_total_count,
-                sync_saved_count=sync_saved_count,
-                raw_response=publish_result,
-            )
+            if created_log_id:
+                db_manager.update_publish_log(
+                    created_log_id,
+                    status='success',
+                    item_url=item_url,
+                    item_id=published_item_id,
+                    sync_status=sync_status,
+                    sync_message=sync_message,
+                    sync_total_count=sync_total_count,
+                    sync_saved_count=sync_saved_count,
+                    raw_response=publish_result,
+                )
 
         sync_success = bool(sync_result.get('success'))
         success_message = "商品发布成功"

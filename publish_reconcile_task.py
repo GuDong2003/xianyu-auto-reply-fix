@@ -36,22 +36,24 @@ async def reconcile_publish_log_after_submit_network_error(
         if not ok:
             return None
         after_ids = db_manager.get_listed_item_ids(account_id)
-        diff = after_ids - before_ids
+        bound_ids = db_manager.get_bound_publish_item_ids(account_id)
+        diff = (after_ids - set(before_ids or ())) - bound_ids
         if len(diff) != 1:
             return None
         new_item_id = next(iter(diff))
         new_title = db_manager.get_listed_item_title(account_id, new_item_id)
         if not new_title or new_title != str(title or '').strip():
             return None
-        db_manager.update_publish_log(
-            log_id,
-            status='success',
-            item_id=new_item_id,
-            item_url=f"https://www.goofish.com/item?id={new_item_id}",
-            sync_status='success',
-            sync_message='发布提交后网络异常，已按在售差集确认发布成功',
-            error_message=None,
-        )
+        if log_id:
+            db_manager.update_publish_log(
+                log_id,
+                status='success',
+                item_id=new_item_id,
+                item_url=f"https://www.goofish.com/item?id={new_item_id}",
+                sync_status='success',
+                sync_message='发布提交后网络异常，已按在售差集确认发布成功',
+                error_message=None,
+            )
         return new_item_id
     except Exception:
         return None

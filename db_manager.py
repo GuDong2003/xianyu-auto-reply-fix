@@ -11823,12 +11823,42 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取在售商品标题失败: {e}")
                 return None
 
+    def get_bound_publish_item_ids(self, account_id: str) -> Set[str]:
+        """返回该账号已被 publish_logs 绑定过的 item_id 集合，用于对账防误回填旧商品。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    """
+                    SELECT DISTINCT item_id FROM publish_logs
+                    WHERE account_id = ? AND item_id IS NOT NULL AND item_id != ''
+                    """,
+                    (account_id,),
+                )
+                return {str(row[0]) for row in cursor.fetchall() if row and row[0]}
+            except Exception as e:
+                logger.error(f"获取已绑定发布商品ID失败: {e}")
+                return set()
+
+    @staticmethod
+    def _parse_sqlite_utc_timestamp(value: Any) -> Optional[datetime]:
+        if not value:
+            return None
+        text = str(value).strip()
+        for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
+            try:
+                return datetime.strptime(text[:19], fmt)
+            except ValueError:
+                continue
+        return None
+
     def reconcile_interrupted_publish_logs(self, log_ids: List[int]) -> Dict[str, int]:
         """对启动快照中的中断发布记录做只读对账：命中唯一同名在售商品才回填 item_id 标成功。
 
         调用前须先同步对应账号在售列表（item_info 的 is_listed/title 已刷新）。
-        只处理传入的 log_ids，不扫描新的 publishing；不自动重发。
-        多个同名在售 → 保持 failed（待人工）；查不到 → 保持 failed（确认为未发布）。
+        只处理传入的 log_ids 中仍处于 failed 且未回填 item_id 的记录，不扫描新的 publishing；不自动重发。
+        排除已被其他 publish_logs 绑定的 item_id 及明显早于本条发布日志的既有旧商品；
+        同一账号快照中若存在多条同名中断记录，一律保持 failed 待人工确认，避免多个记录串填同一 item_id。
         """
         if not log_ids:
             return {'success': 0, 'ambiguous': 0, 'kept_failed': 0}
@@ -11837,31 +11867,86 @@ Cookie数量: {cookie_count}
                 cursor = self.conn.cursor()
                 placeholders = ','.join('?' for _ in log_ids)
                 cursor.execute(
-                    f"SELECT id, account_id, title FROM publish_logs WHERE id IN ({placeholders})",
+                    f"""
+                    SELECT id, account_id, title, created_at FROM publish_logs
+                    WHERE id IN ({placeholders})
+                      AND status = 'failed'
+                      AND (item_id IS NULL OR item_id = '')
+                    ORDER BY id ASC
+                    """,
                     log_ids,
                 )
                 rows = cursor.fetchall()
+                if not rows:
+                    return {'success': 0, 'ambiguous': 0, 'kept_failed': 0}
 
-                # 按账号聚合在售标题 → item_id 列表
+                # 统计同账号、同标题在本次快照中出现的次数；多条同名中断不自动归属
+                snapshot_title_counts: Dict[Tuple[str, str], int] = {}
+                for _, account_id, title, _ in rows:
+                    acct = str(account_id or '')
+                    key = str(title or '').strip()
+                    if key:
+                        snapshot_title_counts[(acct, key)] = snapshot_title_counts.get((acct, key), 0) + 1
+
+                # 按账号聚合未被其他发布日志占用的在售候选商品 (item_id, created_at)
                 accounts = {str(row[1] or '') for row in rows}
-                title_to_ids = {}
+                title_to_candidates: Dict[Tuple[str, str], List[Tuple[str, Optional[datetime]]]] = {}
                 for account_id in accounts:
                     cursor.execute(
                         """
-                        SELECT item_id, item_title FROM item_info
-                        WHERE cookie_id = ? AND is_listed != 0 AND item_id IS NOT NULL
+                        SELECT DISTINCT item_id FROM publish_logs
+                        WHERE account_id = ? AND item_id IS NOT NULL AND item_id != ''
                         """,
                         (account_id,),
                     )
-                    for item_id, item_title in cursor.fetchall():
+                    bound_ids = {str(r[0]) for r in cursor.fetchall() if r and r[0]}
+
+                    cursor.execute(
+                        """
+                        SELECT item_id, item_title, created_at FROM item_info
+                        WHERE cookie_id = ? AND is_listed != 0 AND item_id IS NOT NULL AND item_id != ''
+                        """,
+                        (account_id,),
+                    )
+                    for item_id, item_title, item_created_at in cursor.fetchall():
+                        item_id_str = str(item_id)
+                        if item_id_str in bound_ids:
+                            continue
                         key = str(item_title or '').strip()
                         if key:
-                            title_to_ids.setdefault((account_id, key), []).append(item_id)
+                            title_to_candidates.setdefault((account_id, key), []).append(
+                                (item_id_str, self._parse_sqlite_utc_timestamp(item_created_at))
+                            )
 
                 success = ambiguous = kept_failed = 0
-                for log_id, account_id, title in rows:
+                claimed_item_ids: Set[Tuple[str, str]] = set()
+                for log_id, account_id, title, log_created_at in rows:
+                    acct = str(account_id or '')
                     key = str(title or '').strip()
-                    candidates = title_to_ids.get((str(account_id or ''), key)) or []
+                    if not key:
+                        kept_failed += 1
+                        continue
+
+                    if snapshot_title_counts.get((acct, key), 0) > 1:
+                        self._execute_sql(cursor, """
+                            UPDATE publish_logs
+                            SET status = 'failed',
+                                error_message = '重启对账：存在多条同名中断发布记录，请人工确认实际在售商品'
+                            WHERE id = ? AND status = 'failed' AND (item_id IS NULL OR item_id = '')
+                        """, (log_id,))
+                        ambiguous += 1
+                        continue
+
+                    log_dt = self._parse_sqlite_utc_timestamp(log_created_at)
+                    raw_candidates = title_to_candidates.get((acct, key)) or []
+                    candidates = []
+                    for item_id_str, item_dt in raw_candidates:
+                        if (acct, item_id_str) in claimed_item_ids:
+                            continue
+                        if log_dt is not None and item_dt is not None and item_dt < (log_dt - timedelta(seconds=5)):
+                            continue
+                        candidates.append(item_id_str)
+
                     if len(candidates) == 1:
                         item_id = candidates[0]
                         self._execute_sql(cursor, """
@@ -11870,15 +11955,17 @@ Cookie数量: {cookie_count}
                                 sync_status = 'success',
                                 sync_message = '重启对账：已在在售列表确认发布成功',
                                 error_message = NULL
-                            WHERE id = ?
+                            WHERE id = ? AND status = 'failed' AND (item_id IS NULL OR item_id = '')
                         """, (item_id, f"https://www.goofish.com/item?id={item_id}", log_id))
-                        success += 1
+                        if cursor.rowcount > 0:
+                            claimed_item_ids.add((acct, item_id))
+                            success += 1
                     elif len(candidates) > 1:
                         self._execute_sql(cursor, """
                             UPDATE publish_logs
                             SET status = 'failed',
                                 error_message = '重启对账：发现多个同名在售商品，请人工确认是否重复发布'
-                            WHERE id = ?
+                            WHERE id = ? AND status = 'failed' AND (item_id IS NULL OR item_id = '')
                         """, (log_id,))
                         ambiguous += 1
                     else:

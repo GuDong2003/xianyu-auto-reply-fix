@@ -17923,6 +17923,17 @@ class XianyuLive:
                 f"direction={message_direction}, contentType={content_type}"
             )
 
+            # 多账号共享会话时，其他账号发出的消息也会回推到本账号，
+            # 需按「平台内所有账号的 myid」排除，避免误判成买家消息触发通知。
+            _other_account_myids = set()
+            try:
+                for _inst in self.get_all_instances().values():
+                    _m = getattr(_inst, 'myid', None)
+                    if _m is not None:
+                        _other_account_myids.add(str(_m))
+            except Exception:
+                pass
+
             if send_user_id == self.myid and not is_system_message:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】[{msg_id}] 【手动发出】 商品({item_id}): {send_message}")
 
@@ -17967,6 +17978,9 @@ class XianyuLive:
                 pause_manager.pause_after_manual_reply(chat_id,self.cookie_id,item_id=item_id)
 
                 logger.info(f"【{self.cookie_id}】[{msg_id}] ⏹️ 处理结束（手动发出消息）")
+                return
+            elif str(send_user_id) in _other_account_myids and str(send_user_id) != str(self.myid) and not is_system_message:
+                logger.info(f"[{msg_time}] 【{self.cookie_id}】[{msg_id}] ⏹️ 其他平台账号发出的消息，跳过（sender={send_user_id}）")
                 return
             elif send_user_id == self.myid and is_system_message:
                 logger.info(

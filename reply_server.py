@@ -9617,6 +9617,10 @@ def update_keywords_with_item_id(cid: str, body: KeywordWithItemIdIn, current_us
 def get_duplicate_items(scope: str = "all", current_user: Dict[str, Any] = Depends(get_current_user)):
     """查询在售商品里标题重复的分组（用于排查重复上架）。
     scope: all=标题重复（跨账号也算）；same_account=仅同一账号内标题重复。"""
+    normalized_scope = str(scope or "all").strip()
+    if normalized_scope not in {"all", "same_account"}:
+        raise HTTPException(status_code=400, detail="无效的 scope 参数，仅支持 all 或 same_account")
+
     try:
         user_id = current_user['user_id']
         from db_manager import db_manager
@@ -9636,7 +9640,7 @@ def get_duplicate_items(scope: str = "all", current_user: Dict[str, Any] = Depen
                 })
 
         dup_by_title = {}
-        if scope == "same_account":
+        if normalized_scope == "same_account":
             by_key = {}
             for it in all_items:
                 key = (it['cookie_id'], it['item_title'])
@@ -9663,10 +9667,13 @@ def get_duplicate_items(scope: str = "all", current_user: Dict[str, Any] = Depen
                 'accounts': acct,
                 'items': [{'cookie_id': x['cookie_id'], 'item_id': x['item_id']} for x in lst],
             })
-        duplicates.sort(key=lambda x: -x['count'])
+        duplicates.sort(key=lambda x: (-x['count'], x['item_title']))
         return {'total': len(duplicates), 'duplicates': duplicates}
+    except HTTPException:
+        raise
     except Exception as e:
-        raise HTTPException(status_code=500, detail=f"查询重复商品失败: {str(e)}")
+        logger.error(f"查询重复商品失败: {e}")
+        raise HTTPException(status_code=500, detail="查询重复商品失败")
 
 
 @app.get("/items/{cid}")

@@ -1148,6 +1148,9 @@ def get_current_user_optional(user_info: Optional[Dict[str, Any]] = Depends(veri
 def get_user_log_prefix(user_info: Dict[str, Any] = None) -> str:
     """获取用户日志前缀"""
     if user_info:
+        ext_tok = user_info.get('external_token_id')
+        if ext_tok:
+            return f"【{user_info['username']}#{user_info['user_id']} ext_tok={ext_tok}】"
         return f"【{user_info['username']}#{user_info['user_id']}】"
     return "【系统】"
 
@@ -2683,7 +2686,7 @@ _INSECURE_SEND_API_KEYS = frozenset({
 })
 
 class SendMessageRequest(BaseModel):
-    api_key: str
+    api_key: Optional[str] = None
     cookie_id: str
     chat_id: str
     to_user_id: str
@@ -2716,7 +2719,7 @@ def verify_api_key(api_key: str) -> bool:
 @app.post('/send-message', response_model=SendMessageResponse)
 async def send_message_api(
     request: SendMessageRequest,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:send')),
 ):
     """使用登录凭证和API秘钥发送消息，仅允许操作当前用户自己的账号。"""
     try:
@@ -2734,21 +2737,22 @@ async def send_message_api(
         cleaned_to_user_id = clean_param(request.to_user_id)
         cleaned_message = clean_param(request.message)
 
-        # 验证API秘钥不能为空
-        if not cleaned_api_key:
-            logger.warning("API秘钥为空")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥不能为空"
-            )
-
-        # 验证API秘钥
-        if not verify_api_key(cleaned_api_key):
-            logger.warning("API秘钥验证失败")
-            return SendMessageResponse(
-                success=False,
-                message="API秘钥验证失败"
-            )
+        # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
+        # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验，行为不变。
+        is_external = current_user.get('auth_type') == 'external_token'
+        if not is_external:
+            if not cleaned_api_key:
+                logger.warning("API秘钥为空")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥不能为空"
+                )
+            if not verify_api_key(cleaned_api_key):
+                logger.warning("API秘钥验证失败")
+                return SendMessageResponse(
+                    success=False,
+                    message="API秘钥验证失败"
+                )
 
         # 验证必需参数不能为空
         required_params = {
@@ -3239,6 +3243,9 @@ PUBLIC_READABLE_SYSTEM_SETTING_KEYS = frozenset({
     'show_default_login_info',
     'login_captcha_enabled',
     'message_debounce_delay',
+    'risk_control_night_mode_enabled',
+    'risk_control_night_start_hour',
+    'risk_control_night_end_hour',
 })
 
 ADMIN_MUTABLE_SYSTEM_SETTING_KEYS = frozenset({
@@ -4940,12 +4947,17 @@ def list_cookies(current_user: Dict[str, Any] = Depends(require_user_or_external
 
 
 @app.get("/cookies/details")
-def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取所有Cookie的详细信息（包括值和状态）"""
+def get_cookies_details(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
+    """获取所有Cookie的详细信息（包括值和状态）。
+
+    外部 API Token 路径不返回 username 明文与 Cookie 首尾片段，只暴露账号 id、启停状态、
+    备注、has_cookie_value、has_password 与运行状态等。
+    """
     if cookie_manager.manager is None:
         return []
 
     user_cookies = _get_user_cookies_map(current_user)
+    is_external = current_user.get('auth_type') == 'external_token'
 
     result = []
     for cookie_id, cookie_value in user_cookies.items():
@@ -4962,7 +4974,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
 
         result.append({
             'id': cookie_id,
-            'value': mask_cookie_value(cookie_value),
+            'value': '' if is_external else mask_cookie_value(cookie_value),
             'has_cookie_value': bool(cookie_value),
             'enabled': cookie_enabled,
             'auto_confirm': auto_confirm,
@@ -4970,7 +4982,7 @@ def get_cookies_details(current_user: Dict[str, Any] = Depends(get_current_user)
             'auto_red_flower': auto_red_flower,
             'remark': remark,
             'status_note': status_note,
-            'username': username,
+            'username': '' if is_external else username,
             'has_password': has_password,
             'pause_duration': cookie_details.get('pause_duration', 10) if cookie_details else 10,
             'runtime_status': _build_live_runtime_status(cookie_id),
@@ -8689,8 +8701,8 @@ def get_default_notification_template(template_type: str, current_user: Dict[str
 # ------------------------- 系统设置接口 -------------------------
 
 @app.get('/system-settings')
-def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取系统设置（非管理员仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
+def get_system_settings(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('accounts:read'))):
+    """获取系统设置（非管理员与外部 API Token 仅返回非敏感公开配置，管理员也不下发 SMTP 明文密码）"""
     from db_manager import db_manager
     try:
         settings = db_manager.get_all_system_settings()
@@ -8698,7 +8710,10 @@ def get_system_settings(current_user: Dict[str, Any] = Depends(get_current_user)
         settings['registration_enabled'] = 'true' if is_registration_enabled(settings.get('registration_enabled')) else 'false'
         settings['show_default_login_info'] = 'true' if is_show_login_info_enabled(settings.get('show_default_login_info')) else 'false'
 
-        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        is_external = current_user.get('auth_type') == 'external_token'
+        is_admin = (not is_external) and bool(
+            current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME
+        )
         if not is_admin:
             return {
                 key: value
@@ -9698,7 +9713,7 @@ def get_duplicate_items(scope: str = "all", current_user: Dict[str, Any] = Depen
 
 
 @app.get("/items/{cid}")
-def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_items_list(cid: str, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取指定账号的商品列表"""
     if cookie_manager.manager is None:
         raise HTTPException(status_code=500, detail="CookieManager 未就绪")
@@ -10202,19 +10217,48 @@ def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current
 
 # 卡券管理API
 @app.get("/cards")
-def get_cards(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）"""
+def get_cards(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:read'))):
+    """获取当前用户的卡券列表（敏感请求头与商户密钥脱敏后返回）。
+
+    外部 API Token 路径额外剥离卡密正文（data_content / text_content），只返回库存摘要，
+    避免把未发出的全部卡密整库明文暴露给外部脚本。
+    """
     try:
         from db_manager import db_manager
         user_id = current_user['user_id']
         cards = db_manager.get_all_cards(user_id)
-        return [sanitize_card_for_response(card) for card in cards]
+        sanitized = [sanitize_card_for_response(card) for card in cards]
+        if current_user.get('auth_type') == 'external_token':
+            return [_summarize_card_for_external_token(card) for card in sanitized]
+        return sanitized
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
 
+def _summarize_card_for_external_token(card: Dict[str, Any]) -> Dict[str, Any]:
+    """外部 Token 读取卡券：剥离明文正文，只返回元数据与库存摘要。"""
+    summarized = dict(card)
+    data_content = summarized.get('data_content')
+    text_content = summarized.get('text_content')
+    card_type = summarized.get('type')
+
+    if card_type == 'data':
+        remaining = sum(bool(line.strip()) for line in (data_content or '').splitlines())
+    elif card_type == 'text':
+        remaining = 1 if (text_content or '').strip() else 0
+    else:
+        remaining = None
+
+    summarized['remaining_stock'] = remaining
+    summarized['has_data_content'] = bool((data_content or '').strip())
+    summarized['has_text_content'] = bool((text_content or '').strip())
+    summarized.pop('data_content', None)
+    summarized.pop('text_content', None)
+    return summarized
+
+
 @app.post("/cards")
-def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """创建新卡券"""
     try:
         from db_manager import db_manager
@@ -10236,6 +10280,16 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
             if not card_data.get('spec_name') or not card_data.get('spec_value'):
                 raise HTTPException(status_code=400, detail="多规格卡券必须提供规格名称和规格值")
 
+        # 外部 Token 请求同步自动创建发货规则时，必须同时具备 delivery:write 权限，避免借 cards:write 跨权写规则
+        generate_delivery_rule = bool(card_data.get('generate_delivery_rule', False))
+        if generate_delivery_rule and current_user.get('auth_type') == 'external_token':
+            external_scopes = set(current_user.get('external_scopes') or [])
+            if 'delivery:write' not in external_scopes:
+                raise HTTPException(
+                    status_code=403,
+                    detail="外部授权 API Token 缺少所需权限: delivery:write",
+                )
+
         card_id = db_manager.create_card(
             name=card_data.get('name'),
             card_type=card_data.get('type'),
@@ -10255,7 +10309,6 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
         )
 
         # 检查是否需要生成对应发货规则
-        generate_delivery_rule = card_data.get('generate_delivery_rule', False)
         if generate_delivery_rule:
             try:
                 # 生成发货规则
@@ -10274,6 +10327,8 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(get_curr
 
         log_with_user('info', f"卡券创建成功: {card_name} (ID: {card_id})", current_user)
         return {"id": card_id, "message": "卡券创建成功"}
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"创建卡券失败: {card_data.get('name', '未知')} - {str(e)}", current_user)
         raise HTTPException(status_code=500, detail=str(e))
@@ -10297,7 +10352,7 @@ def get_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_us
 
 
 @app.put("/cards/{card_id}")
-def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """更新卡券"""
     try:
         from db_manager import db_manager
@@ -10431,7 +10486,7 @@ async def update_card_with_image(
 
 # 自动发货规则API
 @app.get("/delivery-rules")
-def get_delivery_rules(current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_delivery_rules(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:read'))):
     """获取发货规则列表"""
     try:
         from db_manager import db_manager
@@ -10554,7 +10609,7 @@ def _normalize_delivery_item_ids(value):
 
 
 @app.post("/delivery-rules")
-def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """创建新发货规则"""
     try:
         from db_manager import db_manager
@@ -10606,7 +10661,7 @@ def get_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_c
 
 
 @app.put("/delivery-rules/{rule_id}")
-def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """更新发货规则"""
     try:
         from db_manager import db_manager
@@ -10664,7 +10719,7 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
 
 
 @app.delete("/cards/{card_id}")
-def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('cards:write'))):
     """删除卡券"""
     try:
         from db_manager import db_manager
@@ -10681,7 +10736,7 @@ def delete_card(card_id: int, current_user: Dict[str, Any] = Depends(get_current
 
 
 @app.delete("/delivery-rules/{rule_id}")
-def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(get_current_user)):
+def delete_delivery_rule(rule_id: int, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """删除发货规则"""
     try:
         from db_manager import db_manager
@@ -10791,7 +10846,7 @@ def reload_cache(current_user: Dict[str, Any] = Depends(get_current_user)):
 # ==================== 商品管理 API ====================
 
 @app.get("/items")
-def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(get_current_user)):
+def get_all_items(include_unlisted: bool = False, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """获取当前用户的所有商品信息"""
     try:
         # 只返回当前用户的商品信息
@@ -12226,7 +12281,7 @@ def update_item_detail(
     cookie_id: str,
     item_id: str,
     update_data: ItemDetailUpdate,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """更新商品详情"""
     try:
@@ -12253,7 +12308,7 @@ def update_item_detail(
 def delete_item_info(
     cookie_id: str,
     item_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user)
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish'))
 ):
     """删除商品信息"""
     try:
@@ -12794,7 +12849,7 @@ async def _execute_item_sync_all(cookie_id: str, cookies_str: str, on_progress=N
 async def get_all_items_from_account(
     request: dict,
     background: bool = False,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """从指定账号获取所有商品信息（支持后台异步执行以避免反代超时）"""
     try:
@@ -12837,7 +12892,7 @@ async def get_all_items_from_account(
 async def get_item_sync_job(
     cookie_id: str,
     job_id: str,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read')),
 ):
     """查询指定账号的商品全量同步后台任务进度"""
     cookie_id = _ensure_cookie_access(cookie_id, current_user)
@@ -12851,7 +12906,7 @@ async def get_item_sync_job(
 
 
 @app.post("/items/get-by-page")
-async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+async def get_items_by_page(request: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:read'))):
     """从指定账号按页获取商品信息"""
     try:
         # 验证参数
@@ -15301,7 +15356,7 @@ async def get_chat_sessions(
     limit: int = 100,
     cursor: Optional[int] = None,
     remote: bool = True,
-    current_user: Dict[str, Any] = Depends(get_current_user),
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:read')),
 ):
     """获取指定账号的会话列表，优先直连IM，失败时回退本地缓存。"""
     try:

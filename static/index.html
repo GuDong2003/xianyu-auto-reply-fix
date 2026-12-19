@@ -3892,8 +3892,10 @@
                   <summary class="fw-semibold text-muted" style="cursor: pointer;">查看外部程序调用示例（商品发布 / 外部发货 / Token 自检）</summary>
                   <div class="mt-2 external-delivery-example-box">
                     <div class="mb-1"><strong>校验 Token 权限：</strong><code>GET /api/external/token-info</code></div>
-                    <div class="mb-1"><strong>商品发布 / 批次与日志查询：</strong><code>POST /product-publish</code> · <code>POST /product-publish/batch</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
-                    <div class="mb-2"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
+                    <div class="mb-1"><strong>商品发布 / 商品同步与管理：</strong><code>POST /product-publish</code> · <code>PUT/DELETE /items/{cookie_id}/{item_id}</code> · <code>GET /items</code> · <code>GET /publish-logs</code>（需勾选 <code>products:publish</code> / <code>products:read</code>）</div>
+                    <div class="mb-1"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
+                    <div class="mb-1"><strong>账号状态 / 系统公开配置 / 卡密与发货规则：</strong><code>GET /cookies/details</code> · <code>GET /system-settings</code> · <code>GET/POST/PUT/DELETE /cards</code> · <code>GET/POST/PUT/DELETE /delivery-rules</code>（需勾选对应 <code>accounts:read</code> / <code>cards:read|write</code> / <code>delivery:read|write</code>；读取接口不含 Cookie 明文、敏感系统配置与卡密正文）</div>
+                    <div class="mb-2"><strong>会话列表 / 发送消息：</strong><code>GET /api/chat/sessions</code> · <code>POST /send-message</code>（需勾选 <code>messages:read</code> / <code>messages:send</code>）</div>
                     <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
                   </div>
                 </details>
@@ -5424,13 +5426,55 @@
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopePublish" value="products:publish">
                 <label class="form-check-label" for="externalTokenScopePublish">
-                  <code>products:publish</code> — 允许调用商品发布、素材管理与图片上传接口
+                  <code>products:publish</code> — 允许调用商品发布、素材管理、图片上传及商品详情更新/删除接口
                 </label>
               </div>
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopeProductsRead" value="products:read">
                 <label class="form-check-label" for="externalTokenScopeProductsRead">
-                  <code>products:read</code> — 允许查询发布记录、统计、批次进度与本人账号ID列表
+                  <code>products:read</code> — 允许查询发布记录、统计、批次进度、商品列表/同步与本人账号ID列表
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeAccountsRead" value="accounts:read">
+                <label class="form-check-label" for="externalTokenScopeAccountsRead">
+                  <code>accounts:read</code> — 允许查询账号运行状态与系统公开配置（不含 Cookie 明文、登录账号名与敏感系统设置）
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeCardsRead" value="cards:read">
+                <label class="form-check-label" for="externalTokenScopeCardsRead">
+                  <code>cards:read</code> — 允许查询卡券元数据与库存摘要（不含卡密明文正文）
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeCardsWrite" value="cards:write">
+                <label class="form-check-label" for="externalTokenScopeCardsWrite">
+                  <code>cards:write</code> — 允许创建、修改、删除卡券
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeDeliveryRead" value="delivery:read">
+                <label class="form-check-label" for="externalTokenScopeDeliveryRead">
+                  <code>delivery:read</code> — 允许查询发货规则列表
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeDeliveryWrite" value="delivery:write">
+                <label class="form-check-label" for="externalTokenScopeDeliveryWrite">
+                  <code>delivery:write</code> — 允许创建、修改、删除发货规则
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeMessagesRead" value="messages:read">
+                <label class="form-check-label" for="externalTokenScopeMessagesRead">
+                  <code>messages:read</code> — 允许查询会话列表
+                </label>
+              </div>
+              <div class="form-check mt-1">
+                <input class="form-check-input" type="checkbox" id="externalTokenScopeMessagesSend" value="messages:send">
+                <label class="form-check-label" for="externalTokenScopeMessagesSend">
+                  <code>messages:send</code> — 允许调用发送消息接口
                 </label>
               </div>
             </div>

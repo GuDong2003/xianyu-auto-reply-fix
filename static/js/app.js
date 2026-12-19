@@ -10874,7 +10874,7 @@ function renderExternalApiTokens(tokens) {
                     <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
                     <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
                 </td>
-                <td class="text-nowrap">${scopesHtml}</td>
+                <td>${scopesHtml}</td>
                 <td class="text-nowrap">${statusBadge}</td>
                 <td class="text-nowrap"><small>${lastUsed}</small></td>
                 <td class="text-nowrap">${actionsHtml}</td>
@@ -10896,7 +10896,14 @@ function showCreateExternalTokenModal(defaultScopes) {
         ['externalTokenScopeDeliver', 'orders:deliver'],
         ['externalTokenScopeRead', 'orders:read'],
         ['externalTokenScopePublish', 'products:publish'],
-        ['externalTokenScopeProductsRead', 'products:read']
+        ['externalTokenScopeProductsRead', 'products:read'],
+        ['externalTokenScopeAccountsRead', 'accounts:read'],
+        ['externalTokenScopeCardsRead', 'cards:read'],
+        ['externalTokenScopeCardsWrite', 'cards:write'],
+        ['externalTokenScopeDeliveryRead', 'delivery:read'],
+        ['externalTokenScopeDeliveryWrite', 'delivery:write'],
+        ['externalTokenScopeMessagesRead', 'messages:read'],
+        ['externalTokenScopeMessagesSend', 'messages:send']
     ];
     scopeCheckboxes.forEach(([elId, scopeVal]) => {
         const el = document.getElementById(elId);
@@ -10924,6 +10931,13 @@ async function createExternalApiToken() {
     if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
     if (document.getElementById('externalTokenScopePublish')?.checked) scopes.push('products:publish');
     if (document.getElementById('externalTokenScopeProductsRead')?.checked) scopes.push('products:read');
+    if (document.getElementById('externalTokenScopeAccountsRead')?.checked) scopes.push('accounts:read');
+    if (document.getElementById('externalTokenScopeCardsRead')?.checked) scopes.push('cards:read');
+    if (document.getElementById('externalTokenScopeCardsWrite')?.checked) scopes.push('cards:write');
+    if (document.getElementById('externalTokenScopeDeliveryRead')?.checked) scopes.push('delivery:read');
+    if (document.getElementById('externalTokenScopeDeliveryWrite')?.checked) scopes.push('delivery:write');
+    if (document.getElementById('externalTokenScopeMessagesRead')?.checked) scopes.push('messages:read');
+    if (document.getElementById('externalTokenScopeMessagesSend')?.checked) scopes.push('messages:send');
     if (!scopes.length) {
         showToast('请至少勾选一项权限', 'warning');
         return;

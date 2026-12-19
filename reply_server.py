@@ -5669,23 +5669,24 @@ def _get_latest_password_login_session_for_account(
     target_account_id = str(account_id)
     matched_sessions = []
 
-    for session in password_login_sessions.values():
+    for sid, session in password_login_sessions.items():
         if str(session.get('account_id')) != target_account_id:
             continue
         if user_id is not None and session.get('user_id') != user_id:
             continue
-        matched_sessions.append(session)
+        matched_sessions.append((sid, session))
 
     if not matched_sessions:
         return None
 
-    return max(
+    best_sid, best = max(
         matched_sessions,
-        key=lambda item: (
-            float(item.get('timestamp') or 0),
-            float(item.get('completed_at') or 0),
+        key=lambda pair: (
+            float(pair[1].get('timestamp') or 0),
+            float(pair[1].get('completed_at') or 0),
         ),
     )
+    return {**best, 'session_id': best_sid}
 
 
 def _is_timed_out_verification_risk_log(log: Optional[Dict[str, Any]]) -> bool:
@@ -6879,8 +6880,9 @@ async def check_password_login_status(
         
         session = password_login_sessions[session_id]
         
-        # 检查用户权限
-        if session['user_id'] != current_user['user_id']:
+        # 检查用户权限（管理员与会话所属用户均可查询进度，与验证截图查看权限对齐）
+        is_admin = bool(current_user.get('is_admin') or current_user.get('username') == ADMIN_USERNAME)
+        if not is_admin and session['user_id'] != current_user['user_id']:
             return {'status': 'forbidden', 'message': '无权限访问该会话'}
         
         status = session['status']
@@ -6998,7 +7000,7 @@ async def get_account_face_verification_screenshot(
         username = current_user['username']
         
         # 如果是管理员，允许访问所有账号
-        is_admin = username == 'admin'
+        is_admin = bool(current_user.get('is_admin') or username == ADMIN_USERNAME)
         
         if not is_admin:
             cookie_info = db_manager.get_cookie_details(account_id)
@@ -7031,7 +7033,8 @@ async def get_account_face_verification_screenshot(
                 log_with_user('info', f"优先返回账号 {account_id} 当前登录会话的验证截图", current_user)
                 return {
                     'success': True,
-                    'screenshot': screenshot_info
+                    'screenshot': screenshot_info,
+                    'session_id': latest_password_login_session.get('session_id'),
                 }
 
             if session_status == 'failed':
@@ -7096,8 +7099,12 @@ async def get_account_face_verification_screenshot(
             log_with_user('warning', f"账号 {account_id} 截图不可用: {freshness_message}", current_user)
             return {'success': False, 'message': freshness_message}
         if freshness_status == 'stale':
-            log_with_user('info', f"账号 {account_id} 最新风控事件晚于历史截图，判定截图已过期，不展示", current_user)
-            return {'success': False, 'message': freshness_message}
+            # 截图可能已过期，仍返回供参考（附 stale 标记，前端提示），方便用户查看排查
+            screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
+            screenshot_info['stale'] = True
+            screenshot_info['stale_message'] = freshness_message
+            log_with_user('info', f"账号 {account_id} 截图可能已过期，仍返回供参考", current_user)
+            return {'success': True, 'screenshot': screenshot_info, 'stale': True, 'stale_message': freshness_message}
 
         screenshot_info = _build_face_verification_screenshot_info(account_id, latest_file)
 

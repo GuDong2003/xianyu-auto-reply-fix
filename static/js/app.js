@@ -13471,6 +13471,97 @@ async function toggleItemMultiQuantityDelivery(cookieId, itemId, multiQuantityDe
 }
 
 // 加载商品列表
+async function showDuplicateItems() {
+    try {
+        const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+        const scope = sameAccountOnly ? 'same_account' : 'all';
+        const response = await fetch(`${apiBase}/items/duplicates?scope=${scope}`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('请求失败 ' + response.status);
+        const data = await response.json();
+        renderDuplicateItems(data);
+        const modalEl = document.getElementById('duplicateItemsModal');
+        const modal = bootstrap.Modal.getInstance(modalEl) || new bootstrap.Modal(modalEl);
+        modal.show();
+    } catch (e) {
+        console.error('查重复商品失败:', e);
+        showToast('查重复商品失败: ' + e.message, 'danger');
+    }
+}
+
+let currentDuplicateData = null;
+
+function renderDuplicateItems(data) {
+    currentDuplicateData = data || currentDuplicateData;
+    const dups = (currentDuplicateData && currentDuplicateData.duplicates) || [];
+    const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+
+    const allAccounts = new Set();
+    for (const d of dups) for (const k of Object.keys(d.accounts || {})) allAccounts.add(k);
+    const sel = document.getElementById('dupAccountFilter');
+    if (sel) {
+        const prev = sel.value;
+        const options = ['<option value="">全部账号</option>'];
+        for (const a of [...allAccounts].sort()) {
+            options.push('<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>');
+        }
+        sel.innerHTML = options.join('');
+        if ([...allAccounts].includes(prev)) sel.value = prev;
+    }
+    const filterAcct = sel ? sel.value : '';
+
+    let shown = dups;
+    if (filterAcct) {
+        const filtered = [];
+        for (const d of dups) {
+            const myItems = (d.items || []).filter(it => (it.cookie_id || '') === filterAcct);
+            if (myItems.length > 1) {
+                filtered.push({
+                    item_title: d.item_title,
+                    count: myItems.length,
+                    accounts: { [filterAcct]: myItems.length },
+                    items: myItems,
+                });
+            }
+        }
+        filtered.sort((a, b) => b.count - a.count);
+        shown = filtered;
+    }
+
+    document.getElementById('duplicateItemsStats').textContent =
+        (sameAccountOnly ? '同一账号内重复：' : '在售商品中标题重复：') + shown.length + ' 个';
+    if (!shown.length) {
+        document.getElementById('duplicateItemsList').innerHTML =
+            '<div class="text-muted">没有重复的在售商品</div>';
+        return;
+    }
+    let html = '';
+    for (const d of shown) {
+        const accounts = Object.entries(d.accounts || {})
+            .map(([k, v]) => v > 1 ? k + '×' + v : k)
+            .join('、');
+        const itemLines = (d.items || [])
+            .map(it => '<div><span class="text-muted">' + escapeHtml(it.cookie_id || '') + '</span> / <span class="font-monospace">' + escapeHtml(it.item_id || '') + '</span></div>')
+            .join('');
+        html += `
+        <div class="card mb-2">
+          <div class="card-body py-2">
+            <div class="d-flex justify-content-between align-items-start">
+              <strong class="me-2">${escapeHtml(d.item_title)}</strong>
+              <span class="badge bg-warning text-dark text-nowrap">${d.count} 次</span>
+            </div>
+            <div class="text-muted small mt-1">账号：${escapeHtml(accounts)}</div>
+            <details class="small mt-1">
+              <summary class="text-muted" style="cursor:pointer;">查看 item_id（${d.count} 个）</summary>
+              <div class="mt-1">${itemLines}</div>
+            </details>
+          </div>
+        </div>`;
+    }
+    document.getElementById('duplicateItemsList').innerHTML = html;
+}
+
 async function loadItems() {
     try {
     // 先加载Cookie列表用于筛选

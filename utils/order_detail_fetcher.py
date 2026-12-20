@@ -2915,14 +2915,14 @@ class OrderDetailFetcher:
             await self._wait_for_response_capture_tasks(timeout=0.2)
             self._clear_response_capture_handler()
             if self.page:
-                await self.page.close()
+                await asyncio.wait_for(self.page.close(), timeout=3)
             if self.context:
-                await self.context.close()
+                await asyncio.wait_for(self.context.close(), timeout=3)
             if self.browser:
-                await self.browser.close()
+                await asyncio.wait_for(self.browser.close(), timeout=3)
             # 停止Playwright driver，回收底层server进程
             if self._playwright:
-                await self._playwright.stop()
+                await asyncio.wait_for(self._playwright.stop(), timeout=5)
                 self._playwright = None
             self._active_order_id = ''
             logger.info("浏览器已关闭")
@@ -3030,12 +3030,17 @@ async def fetch_order_detail_simple(
     print(f"🔍 订单 {order_id} 开始浏览器获取详情...")
 
     fetcher = OrderDetailFetcher(cookie_string, headless, cookie_id_for_log=cookie_id_for_log)
+    result = None
     try:
         if await fetcher.init_browser(headless=headless):
-            return await fetcher.fetch_order_detail(order_id, force_refresh=force_refresh)
+            result = await fetcher.fetch_order_detail(order_id, force_refresh=force_refresh)
     finally:
-        await fetcher.close()
-    return None
+        # close 已内置各操作超时（卡不住）；这里仍捕获异常，避免覆盖已抓到的 result
+        try:
+            await fetcher.close()
+        except Exception as e:
+            logger.warning(f"关闭订单详情浏览器异常(不影响结果返回): {e}")
+    return result
 
 
 # 测试代码

@@ -16082,7 +16082,7 @@ async def chat_send_message(
 
 
 @app.get('/api/chat/stream')
-def stream_chat_messages(current_user: Dict[str, Any] = Depends(get_current_user)):
+def stream_chat_messages(current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:stream'))):
     """聊天消息实时事件流"""
     user_id = current_user['user_id']
     subscriber = chat_event_hub.subscribe(user_id)

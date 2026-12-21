@@ -5383,6 +5383,200 @@ class XianyuLive:
         return recovered_count
 
 
+    def _normalize_remote_message_for_recovery(self, model: Dict[str, Any], chat_id: str, myid: str):
+        """把 REST userMessageModels 单条归一化成补回复所需字段，并提取内部 messageId（与 ws 路径共用去重）。
+
+        返回 dict(sender_id, sender_name, content, direction, created_at, message_id) 或 None。
+        direction: 1=自己/系统，2=买家。
+        """
+        try:
+            if not isinstance(model, dict):
+                return None
+            message = model.get('message', {}) if isinstance(model.get('message'), dict) else {}
+            extension = message.get('extension', {}) if isinstance(message.get('extension'), dict) else {}
+            if isinstance(extension, str):
+                try:
+                    extension = json.loads(extension) if extension else {}
+                except Exception:
+                    extension = {}
+            content = message.get('content', {}) if isinstance(message.get('content'), dict) else {}
+            custom = content.get('custom', {}) if isinstance(content.get('custom'), dict) else {}
+
+            payload = {}
+            try:
+                raw = str(custom.get('data') or '').strip()
+                if raw:
+                    decoded = json.loads(base64.b64decode(raw).decode('utf-8'))
+                    if isinstance(decoded, dict):
+                        payload = decoded
+            except Exception:
+                payload = {}
+
+            sender_id = str(extension.get('senderUserId') or '').strip()
+            if not sender_id:
+                return None
+
+            message_id = ''
+            try:
+                mid = self._extract_message_id_from_chat_payload(payload.get('1'), payload.get('10'))
+                message_id = str(mid or '').strip()
+            except Exception:
+                message_id = ''
+            if not message_id:
+                message_id = str(
+                    (message.get('id') if isinstance(message, dict) else None)
+                    or model.get('messageId') or model.get('msgId') or ''
+                ).strip()
+
+            text = ''
+            t = payload.get('text')
+            if isinstance(t, dict):
+                text = str(t.get('text') or '').strip()
+            elif t:
+                text = str(t).strip()
+            if not text:
+                try:
+                    m10 = payload.get('10', {})
+                    if isinstance(m10, dict):
+                        text = str(m10.get('reminderContent') or '').strip()
+                except Exception:
+                    pass
+            if not text:
+                text = str(extension.get('reminderContent') or '').strip()
+
+            clean_sender = sender_id.split('@')[0].strip()
+            clean_myid = str(myid or '').split('@')[0].strip()
+            direction = 1 if (clean_myid and clean_sender == clean_myid) else 2
+
+            ts = None
+            for k in ('createTime', 'gmtCreate', 'messageTime', 'sendTime', 'timestamp'):
+                v = model.get(k)
+                if v not in (None, '', 0, '0'):
+                    try:
+                        ts = float(v)
+                        break
+                    except Exception:
+                        ts = None
+            if ts and ts > 1e12:
+                ts = ts / 1000.0
+            created_at = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(ts)) if ts else ''
+
+            return {
+                'message_id': message_id,
+                'sender_id': sender_id,
+                'sender_name': str(extension.get('senderNick') or '').strip() or sender_id,
+                'content': text,
+                'direction': direction,
+                'created_at': created_at,
+            }
+        except Exception as e:
+            logger.debug(f"【{self.cookie_id}】归一化远端消息失败: {self._safe_str(e)}")
+            return None
+
+    async def _recover_recent_missing_chats(self, max_conversations: int = 20, per_conversation_limit: int = 30) -> int:
+        """近期会话巡检：补偿 WebSocket 漏消息导致的「买家消息没收到、没回复」。
+
+        与订单巡检 _recover_recent_missing_orders 同一思路：用 REST 接口
+        (listNewestPagination + listUserMessages) 对账，把断连窗口内漏掉的买家消息补进
+        自动回复流程。去重靠 processed_message_ids（1 小时过期），ws 已收到的自动跳过。
+        """
+        safe_convs = max(1, min(int(max_conversations or 20), 50))
+        safe_limit = max(1, min(int(per_conversation_limit or 30), 100))
+
+        disabled_until = getattr(self, '_recent_chat_watchdog_disabled_until', 0)
+        if disabled_until and time.time() < disabled_until:
+            remaining_minutes = int((disabled_until - time.time()) / 60)
+            logger.info(f"【{self.cookie_id}】近期会话巡检退避中，剩余约 {remaining_minutes} 分钟")
+            return 0
+
+        if not self.ws:
+            logger.info(f"【{self.cookie_id}】近期会话巡检跳过：当前无活跃 WebSocket")
+            return 0
+
+        recovered_count = 0
+        try:
+            myid = str(getattr(self, 'myid', '') or '')
+            conv_body = await self.list_newest_conversations(limit=safe_convs)
+            convs = (conv_body or {}).get('userConvs', []) if isinstance(conv_body, dict) else []
+            if not convs:
+                logger.info(f"【{self.cookie_id}】近期会话巡检：无最近会话")
+                return 0
+
+            checked = set()
+            for item in convs:
+                if not isinstance(item, dict):
+                    continue
+                conv = item.get('singleChatUserConversation', item)
+                if not isinstance(conv, dict):
+                    continue
+                sc = conv.get('singleChatConversation', {}) if isinstance(conv.get('singleChatConversation'), dict) else {}
+                cid = str(sc.get('cid') or conv.get('cid') or '').strip()
+                if not cid:
+                    continue
+                if '@' in cid:
+                    cid = cid.split('@')[0]
+                if cid in checked:
+                    continue
+                checked.add(cid)
+
+                try:
+                    msg_body = await self.list_conversation_messages_page(cid, limit=safe_limit)
+                except Exception as msg_e:
+                    logger.warning(f"【{self.cookie_id}】近期会话巡检拉取消息失败: chat_id={cid}, error={self._safe_str(msg_e)}")
+                    continue
+
+                models = (msg_body or {}).get('userMessageModels', []) if isinstance(msg_body, dict) else []
+                for model in models:
+                    norm = self._normalize_remote_message_for_recovery(model, cid, myid)
+                    if not norm:
+                        continue
+                    if norm.get('direction') != 2:
+                        continue
+                    message_id = str(norm.get('message_id') or '').strip()
+                    content = str(norm.get('content') or '').strip()
+                    if not content or content in ('[图片]', '[语音消息]', '[系统消息]'):
+                        continue
+                    if not message_id:
+                        continue
+                    if not await self._reserve_message_reply(message_id):
+                        continue
+
+                    try:
+                        await self._process_chat_message_reply(
+                            None,
+                            self.ws,
+                            str(norm.get('sender_name') or ''),
+                            str(norm.get('sender_id') or ''),
+                            content,
+                            '',
+                            cid,
+                            str(norm.get('created_at') or '') or time.strftime("%Y-%m-%d %H:%M:%S", time.localtime()),
+                        )
+                        recovered_count += 1
+                        await self._finalize_message_reply(message_id, 'recent_chat_watchdog')
+                        logger.info(f"【{self.cookie_id}】近期会话巡检补回复: chat_id={cid}, msg_id={message_id[:40]}")
+                    except asyncio.CancelledError:
+                        await self._release_message_reply(message_id, 'cancelled')
+                        raise
+                    except Exception as reply_e:
+                        await self._release_message_reply(message_id, self._safe_str(reply_e)[:80])
+                        logger.warning(f"【{self.cookie_id}】近期会话巡检补回复失败: chat_id={cid}, msg_id={message_id[:40]}, error={self._safe_str(reply_e)}")
+
+                await asyncio.sleep(0)
+
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            text = self._safe_str(e)
+            if '400600001' in text or '频繁' in text or '流控' in text:
+                self._recent_chat_watchdog_disabled_until = time.time() + 1800
+                logger.warning(f"【{self.cookie_id}】近期会话巡检触发流控，30 分钟退避: {text[:100]}")
+            else:
+                logger.warning(f"【{self.cookie_id}】近期会话巡检失败: {text[:120]}")
+
+        return recovered_count
+
+
     def _load_json_dict(self, raw_value: Any) -> Dict[str, Any]:
         """安全解析 JSON 对象。"""
         if isinstance(raw_value, dict):
@@ -15079,6 +15273,24 @@ class XianyuLive:
                         raise
                     except Exception as recent_order_recovery_e:
                         logger.error(f"【{self.cookie_id}】近期订单巡检补偿出错: {self._safe_str(recent_order_recovery_e)}")
+
+                    # 近期会话巡检：补偿 WebSocket 漏消息导致的「买家消息没收到、没回复」。
+                    try:
+                        last_recent_chat_recovery = getattr(self, '_last_recent_chat_recovery_time', 0)
+                        current_time = time.time()
+                        if current_time - last_recent_chat_recovery > 600:
+                            chat_recovered_count = await self._recover_recent_missing_chats(
+                                max_conversations=20, per_conversation_limit=30
+                            )
+                            if chat_recovered_count > 0:
+                                logger.warning(
+                                    f"【{self.cookie_id}】近期会话巡检补偿完成，补回复 {chat_recovered_count} 条买家消息"
+                                )
+                            self._last_recent_chat_recovery_time = current_time
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception as recent_chat_recovery_e:
+                        logger.error(f"【{self.cookie_id}】近期会话巡检补偿出错: {self._safe_str(recent_chat_recovery_e)}")
 
                     # 清理数据库历史数据（每天一次，保留90天数据）
                     # 为避免所有实例同时执行，只让第一个实例执行

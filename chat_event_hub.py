@@ -1,3 +1,4 @@
+import asyncio
 import queue
 import threading
 import time
@@ -9,6 +10,20 @@ from loguru import logger
 
 
 _BEIJING_TZ = timezone(timedelta(hours=8))
+STREAM_CLOSE_SENTINEL = object()
+
+
+class ChatStreamLimitExceeded(Exception):
+    """单用户聊天事件流并发订阅数超过上限。"""
+
+
+class _AsyncChatSubscriber:
+    """绑定事件循环的异步聊天事件订阅者。"""
+
+    def __init__(self, loop: asyncio.AbstractEventLoop, maxsize: int = 200, token_id: Optional[int] = None):
+        self.loop = loop
+        self.queue: asyncio.Queue = asyncio.Queue(maxsize=maxsize)
+        self.token_id = token_id
 
 
 def _now_beijing_str() -> str:
@@ -19,13 +34,25 @@ def _now_beijing_str() -> str:
 class ChatEventHub:
     """进程内聊天事件中心，按 user_id 广播聊天消息。"""
 
-    def __init__(self):
+    DEFAULT_MAX_SUBSCRIBERS_PER_USER = 20
+
+    def __init__(self, max_subscribers_per_user: int = DEFAULT_MAX_SUBSCRIBERS_PER_USER):
         self._lock = threading.RLock()
         self._subscribers = defaultdict(set)
+        self._async_subscribers = defaultdict(set)
+        self.max_subscribers_per_user = max_subscribers_per_user
+
+    def _count_user_subscribers_locked(self, user_id: int) -> int:
+        return len(self._subscribers.get(user_id, ())) + len(self._async_subscribers.get(user_id, ()))
+
+    def _ensure_capacity_locked(self, user_id: int) -> None:
+        if self.max_subscribers_per_user > 0 and self._count_user_subscribers_locked(user_id) >= self.max_subscribers_per_user:
+            raise ChatStreamLimitExceeded(f"user_id={user_id} 聊天事件流订阅数已达上限({self.max_subscribers_per_user})")
 
     def subscribe(self, user_id: int, maxsize: int = 200):
         subscriber = queue.Queue(maxsize=maxsize)
         with self._lock:
+            self._ensure_capacity_locked(user_id)
             self._subscribers[user_id].add(subscriber)
         return subscriber
 
@@ -38,11 +65,67 @@ class ChatEventHub:
             if not subscribers:
                 self._subscribers.pop(user_id, None)
 
+    def subscribe_async(
+        self,
+        user_id: int,
+        loop: Optional[asyncio.AbstractEventLoop] = None,
+        maxsize: int = 200,
+        token_id: Optional[int] = None,
+    ) -> _AsyncChatSubscriber:
+        target_loop = loop or asyncio.get_running_loop()
+        subscriber = _AsyncChatSubscriber(target_loop, maxsize=maxsize, token_id=token_id)
+        with self._lock:
+            self._ensure_capacity_locked(user_id)
+            self._async_subscribers[user_id].add(subscriber)
+        return subscriber
+
+    def unsubscribe_async(self, user_id: int, subscriber: _AsyncChatSubscriber):
+        with self._lock:
+            subscribers = self._async_subscribers.get(user_id)
+            if not subscribers:
+                return
+            subscribers.discard(subscriber)
+            if not subscribers:
+                self._async_subscribers.pop(user_id, None)
+
+    @staticmethod
+    def _put_async_drop_oldest(q: asyncio.Queue, item: Any, user_id: int) -> None:
+        try:
+            q.put_nowait(item)
+        except asyncio.QueueFull:
+            try:
+                q.get_nowait()
+            except asyncio.QueueEmpty:
+                pass
+            try:
+                q.put_nowait(item)
+            except asyncio.QueueFull:
+                logger.warning(f"异步聊天事件队列仍然已满，丢弃事件: user_id={user_id}")
+
+    def disconnect_external_token(self, user_id: int, token_id: int) -> int:
+        """外部 API Token 被吊销或删除时，立即通知该 Token 关联的活跃 SSE 流结束。"""
+        if token_id is None:
+            return 0
+        with self._lock:
+            targets = [
+                sub for sub in self._async_subscribers.get(user_id, set())
+                if sub.token_id == token_id
+            ]
+        notified = 0
+        for sub in targets:
+            try:
+                sub.loop.call_soon_threadsafe(self._put_async_drop_oldest, sub.queue, STREAM_CLOSE_SENTINEL, user_id)
+                notified += 1
+            except RuntimeError:
+                pass
+        return notified
+
     def publish(self, user_id: int, event: Dict[str, Any]):
         with self._lock:
-            subscribers = list(self._subscribers.get(user_id, set()))
+            sync_subscribers = list(self._subscribers.get(user_id, set()))
+            async_subscribers = list(self._async_subscribers.get(user_id, set()))
 
-        for subscriber in subscribers:
+        for subscriber in sync_subscribers:
             try:
                 subscriber.put_nowait(event)
             except queue.Full:
@@ -55,6 +138,12 @@ class ChatEventHub:
                     subscriber.put_nowait(event)
                 except queue.Full:
                     logger.warning(f"聊天事件队列仍然已满，丢弃事件: user_id={user_id}")
+
+        for sub in async_subscribers:
+            try:
+                sub.loop.call_soon_threadsafe(self._put_async_drop_oldest, sub.queue, event, user_id)
+            except RuntimeError:
+                pass
 
 
 chat_event_hub = ChatEventHub()

@@ -3896,7 +3896,7 @@
                     <div class="mb-1"><strong>外部授权发货 / 状态查询：</strong><code>POST /api/external/orders/{order_id}/deliver</code> · <code>GET /api/external/orders/{order_id}/delivery-status</code>（需勾选 <code>orders:deliver</code> / <code>orders:read</code>）</div>
                     <div class="mb-1"><strong>账号状态 / 系统公开配置 / 卡密与发货规则：</strong><code>GET /cookies/details</code> · <code>GET /system-settings</code> · <code>GET/POST/PUT/DELETE /cards</code> · <code>GET/POST/PUT/DELETE /delivery-rules</code>（需勾选对应 <code>accounts:read</code> / <code>cards:read|write</code> / <code>delivery:read|write</code>；读取接口不含 Cookie 明文、敏感系统配置与卡密正文）</div>
                     <div class="mb-1"><strong>会话列表 / 发送消息与图片：</strong><code>GET /api/chat/sessions</code> · <code>POST /send-message</code> · <code>POST /send-image</code>（需勾选 <code>messages:read</code> / <code>messages:send</code>）</div>
-                    <div class="mb-2"><strong>实时消息流：</strong><code>GET /api/chat/stream</code>（需勾选 <code>messages:stream</code>）</div>
+                    <div class="mb-2"><strong>实时消息流：</strong><code>GET /api/chat/stream</code>（需勾选 <code>messages:stream</code>；推送实时收发聊天事件，含系统/自动回复发出内容）</div>
                     <pre class="mb-0 p-2 rounded bg-dark text-light" style="font-size: 12px; white-space: pre-wrap;">curl -H "Authorization: Bearer xyext_你的外部Token" "&lt;服务地址&gt;/api/external/token-info"</pre>
                   </div>
                 </details>
@@ -5475,7 +5475,7 @@
               <div class="form-check mt-1">
                 <input class="form-check-input" type="checkbox" id="externalTokenScopeMessagesStream" value="messages:stream">
                 <label class="form-check-label" for="externalTokenScopeMessagesStream">
-                  <code>messages:stream</code> — 允许订阅实时消息流
+                  <code>messages:stream</code> — 允许订阅实时消息流（含实时收发消息正文）
                 </label>
               </div>
               <div class="form-check mt-1">

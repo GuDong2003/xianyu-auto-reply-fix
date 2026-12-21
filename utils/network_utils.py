@@ -3,11 +3,18 @@
 原则：只探测一次「本机是否具备 IPv6 出网」，作为唯一事实源缓存起来，
 由 aiohttp（detect_aiohttp_family）和 requests/urllib3（configure_urllib3_ip_family）
 两个入口共享；有 IPv6 出网的环境保持默认 happy-eyeballs，不受影响。
+
+环境变量 AIOHTTP_IP_FAMILY 覆盖开关（两个客户端共享）：
+  - ipv4：强制 IPv4（跳过探测）
+  - auto：自动（按探测结果，默认）
 """
 import asyncio
+import logging
 import os
 import socket
 import time
+
+log = logging.getLogger(__name__)
 
 # 优先探测国内阿里公共 DNS IPv6（与闲鱼同属阿里系网络），再兜底 Cloudflare
 _IPV6_PROBE_HOSTS = ("2400:3200::1", "2606:4700:4700::1111")
@@ -16,6 +23,9 @@ _CACHE_TTL_SECONDS = 300.0
 # 唯一事实源：本机是否具备 IPv6 出网能力（None=未探测）
 _ipv6_available = None
 _ipv6_available_at = 0.0
+
+# urllib3 allowed_gai_family 原始实现（用于恢复）
+_original_gai_family = None
 
 
 def reset_ip_family_cache() -> None:
@@ -82,25 +92,45 @@ async def detect_aiohttp_family() -> int:
 
     global _ipv6_available, _ipv6_available_at
     now = time.monotonic()
-    if _ipv6_available is None or (now - _ipv6_available_at) >= _CACHE_TTL_SECONDS:
-        # 缓存 miss：用线程池跑同步探测，避免阻塞事件循环
-        await asyncio.to_thread(ipv6_available)
+    if _ipv6_available is not None and (now - _ipv6_available_at) < _CACHE_TTL_SECONDS:
+        return socket.AF_INET if not _ipv6_available else socket.AF_UNSPEC
 
-    return socket.AF_INET if not ipv6_available() else socket.AF_UNSPEC
+    # 缓存 miss：用线程池跑同步探测，直接接住返回值，避免事件循环内二次同步调用
+    ok = await asyncio.to_thread(ipv6_available)
+    return socket.AF_INET if not ok else socket.AF_UNSPEC
+
+
+def _restore_urllib3_gai(_urllib3_conn) -> None:
+    """恢复 urllib3 原始的 allowed_gai_family。"""
+    global _original_gai_family
+    if _original_gai_family is not None:
+        _urllib3_conn.allowed_gai_family = _original_gai_family
+        _original_gai_family = None
 
 
 def configure_urllib3_ip_family() -> None:
     """本机无 IPv6 出网时，强制 urllib3(requests) 走 IPv4。
 
-    与 detect_aiohttp_family 共享同一份 IPv6 探测结果；
-    通过 urllib3 官方的 allowed_gai_family() 扩展点实现，不全局 monkeypatch socket。
-    有 IPv6 出网的环境保持默认 happy-eyeballs，不受影响。
+    与 detect_aiohttp_family 共享同一份 IPv6 探测结果；通过替换 urllib3 的
+    allowed_gai_family() 扩展点实现（保留原始实现，支持恢复），不全局 monkeypatch socket。
+    环境变量 AIOHTTP_IP_FAMILY=ipv4 强制降级，auto 恢复默认探测。有 IPv6 出网不受影响。
     """
-    if ipv6_available():
-        return
     try:
         from urllib3.util import connection as _urllib3_conn
-        if getattr(_urllib3_conn, "HAS_IPV6", True):
-            _urllib3_conn.HAS_IPV6 = False
     except Exception:
-        pass
+        return
+
+    override = str(os.getenv("AIOHTTP_IP_FAMILY", "")).strip().lower()
+    if override in ("auto", "unspec", "any"):
+        _restore_urllib3_gai(_urllib3_conn)
+        return
+
+    force_ipv4 = override in ("ipv4", "4", "inet") or not ipv6_available()
+    if force_ipv4:
+        global _original_gai_family
+        if _original_gai_family is None:
+            _original_gai_family = _urllib3_conn.allowed_gai_family
+        _urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
+        log.info("本机无 IPv6 出网，urllib3 已降级走 IPv4")
+    else:
+        _restore_urllib3_gai(_urllib3_conn)

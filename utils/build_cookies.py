@@ -57,16 +57,26 @@ def _build_retry_session(proxies=None) -> requests.Session:
     闲鱼网关（mmstat/h5api/passport）偶发 connect 超时（CDN 节点抖动），
     挂 urllib3 Retry 让整条链路（build_initial_session + 后续扫码登录请求）自动重试，
     避免偶发抖动导致扫码登录失败。有 proxies 时透传代理。
+
+    只重试建连（connect），不放开 read/status 重放：POST（如消费一次性 login_token）
+    和 5xx 不重试，避免重放登录 token 或把偶发 5xx 放大成长阻塞。
     """
+    # 独立入口（python -m utils.build_cookies / qr_login_lite）也会触发 IPv6 降级，
+    # 不依赖 Start.py 顶层导入。
+    try:
+        from utils.network_utils import configure_urllib3_ip_family
+        configure_urllib3_ip_family()
+    except Exception:
+        pass
     s = requests.Session()
     if proxies:
         s.proxies.update(proxies)
     retry = Retry(
+        total=2,
         connect=2,
-        read=1,
+        read=0,
+        status=0,
         backoff_factor=0.3,
-        status_forcelist=(500, 502, 503, 504),
-        allowed_methods=frozenset(["GET", "POST"]),
     )
     adapter = HTTPAdapter(max_retries=retry)
     s.mount("https://", adapter)

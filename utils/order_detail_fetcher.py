@@ -2871,64 +2871,64 @@ class OrderDetailFetcher:
             logger.error(f"确保浏览器就绪失败: {e}")
             return False
 
+    CLOSE_STEP_TIMEOUT = 3.0
+    PLAYWRIGHT_STOP_TIMEOUT = 5.0
+    CLOSE_TOTAL_TIMEOUT = 15.0
+
+    async def _close_resource_with_timeout(self, attr_name: str, close_method: str, timeout: float, *, force: bool = False) -> bool:
+        """带超时的单步资源关闭；无论成功、超时还是报错都清空引用，避免后续重复关闭或僵死。"""
+        resource = getattr(self, attr_name, None)
+        if not resource:
+            return True
+        setattr(self, attr_name, None)
+        try:
+            await asyncio.wait_for(getattr(resource, close_method)(), timeout=timeout)
+            return True
+        except asyncio.TimeoutError:
+            log_fn = logger.warning if not force else logger.debug
+            log_fn(f"关闭订单详情浏览器资源超时: {attr_name}.{close_method}() (>{timeout}s)")
+            return False
+        except Exception as e:
+            log_fn = logger.warning if not force else logger.debug
+            log_fn(f"关闭订单详情浏览器资源异常: {attr_name}.{close_method}() - {e}")
+            return False
+
     async def _force_close_browser(self):
-        """强制关闭浏览器，忽略所有错误"""
+        """强制关闭浏览器，带单步超时并忽略所有错误"""
         try:
             self._clear_response_capture_handler()
-            if self.page:
-                try:
-                    await self.page.close()
-                except:
-                    pass
-                self.page = None
-
-            if self.context:
-                try:
-                    await self.context.close()
-                except:
-                    pass
-                self.context = None
-
-            if self.browser:
-                try:
-                    await self.browser.close()
-                except:
-                    pass
-                self.browser = None
-
+            await self._close_resource_with_timeout('page', 'close', self.CLOSE_STEP_TIMEOUT, force=True)
+            await self._close_resource_with_timeout('context', 'close', self.CLOSE_STEP_TIMEOUT, force=True)
+            await self._close_resource_with_timeout('browser', 'close', self.CLOSE_STEP_TIMEOUT, force=True)
             # 必须停止Playwright driver，否则底层server进程和chrome子进程会泄漏
-            if self._playwright:
-                try:
-                    await self._playwright.stop()
-                except:
-                    pass
-                self._playwright = None
-
+            await self._close_resource_with_timeout('_playwright', 'stop', self.PLAYWRIGHT_STOP_TIMEOUT, force=True)
             self._active_order_id = ''
-
         except Exception as e:
             logger.debug(f"强制关闭浏览器过程中的异常（可忽略）: {e}")
 
     async def close(self):
-        """关闭浏览器"""
+        """关闭浏览器（每步独立超时且清理引用，某一步卡死不阻断后续资源回收）"""
         try:
             await self._wait_for_response_capture_tasks(timeout=0.2)
             self._clear_response_capture_handler()
-            if self.page:
-                await asyncio.wait_for(self.page.close(), timeout=3)
-            if self.context:
-                await asyncio.wait_for(self.context.close(), timeout=3)
-            if self.browser:
-                await asyncio.wait_for(self.browser.close(), timeout=3)
+            all_ok = True
+            if not await self._close_resource_with_timeout('page', 'close', self.CLOSE_STEP_TIMEOUT):
+                all_ok = False
+            if not await self._close_resource_with_timeout('context', 'close', self.CLOSE_STEP_TIMEOUT):
+                all_ok = False
+            if not await self._close_resource_with_timeout('browser', 'close', self.CLOSE_STEP_TIMEOUT):
+                all_ok = False
             # 停止Playwright driver，回收底层server进程
-            if self._playwright:
-                await asyncio.wait_for(self._playwright.stop(), timeout=5)
-                self._playwright = None
+            if not await self._close_resource_with_timeout('_playwright', 'stop', self.PLAYWRIGHT_STOP_TIMEOUT):
+                all_ok = False
             self._active_order_id = ''
-            logger.info("浏览器已关闭")
+            if all_ok:
+                logger.info("浏览器已关闭")
+            else:
+                logger.warning("浏览器已尽力关闭（部分步骤超时或异常）")
         except Exception as e:
             logger.error(f"关闭浏览器失败: {e}")
-            # 如果正常关闭失败，尝试强制关闭
+            # 如果外层清理出现意外异常，尝试强制关闭剩余尚未清理的资源
             await self._force_close_browser()
 
     async def __aenter__(self):
@@ -3035,11 +3035,13 @@ async def fetch_order_detail_simple(
         if await fetcher.init_browser(headless=headless):
             result = await fetcher.fetch_order_detail(order_id, force_refresh=force_refresh)
     finally:
-        # close 已内置各操作超时（卡不住）；这里仍捕获异常，避免覆盖已抓到的 result
+        # close 已内置各操作超时（卡不住）；外层再加总超时并捕获异常，避免覆盖已抓到的 result
         try:
-            await fetcher.close()
+            await asyncio.wait_for(fetcher.close(), timeout=fetcher.CLOSE_TOTAL_TIMEOUT)
+        except asyncio.TimeoutError:
+            logger.warning(f"关闭订单详情浏览器总超时(>{fetcher.CLOSE_TOTAL_TIMEOUT}s，不影响结果返回)")
         except Exception as e:
-            logger.warning(f"关闭订单详情浏览器异常(不影响结果返回): {e}")
+            logger.warning(f"关闭订单详情浏览器异常(不影响结果返回): {type(e).__name__}: {e}")
     return result
 
 

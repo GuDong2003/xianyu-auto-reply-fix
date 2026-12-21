@@ -2,11 +2,12 @@
 
 原则：只探测一次「本机是否具备 IPv6 出网」，作为唯一事实源缓存起来，
 由 aiohttp（detect_aiohttp_family）和 requests/urllib3（configure_urllib3_ip_family）
-两个入口共享；有 IPv6 出网的环境保持默认 happy-eyeballs，不受影响。
+两个入口共享；有 IPv6 出网的环境保持默认双栈策略，不受影响。
 
 环境变量 AIOHTTP_IP_FAMILY 覆盖开关（两个客户端共享）：
-  - ipv4：强制 IPv4（跳过探测）
-  - auto：自动（按探测结果，默认）
+  - 未设置/为空：按探测结果自动决定，无 IPv6 时降级 IPv4（默认）
+  - ipv4（或 4/inet）：跳过探测，强制走 IPv4
+  - auto（或 unspec/any）：跳过探测，保持默认双栈策略（不降级）
 """
 import asyncio
 import logging
@@ -14,7 +15,13 @@ import os
 import socket
 import time
 
-log = logging.getLogger(__name__)
+
+def _log_info(message: str) -> None:
+    try:
+        from loguru import logger
+        logger.info(message)
+    except Exception:
+        logging.getLogger(__name__).info(message)
 
 # 优先探测国内阿里公共 DNS IPv6（与闲鱼同属阿里系网络），再兜底 Cloudflare
 _IPV6_PROBE_HOSTS = ("2400:3200::1", "2606:4700:4700::1111")
@@ -106,6 +113,7 @@ def _restore_urllib3_gai(_urllib3_conn) -> None:
     if _original_gai_family is not None:
         _urllib3_conn.allowed_gai_family = _original_gai_family
         _original_gai_family = None
+        _log_info("urllib3 已恢复默认地址族")
 
 
 def configure_urllib3_ip_family() -> None:
@@ -113,7 +121,8 @@ def configure_urllib3_ip_family() -> None:
 
     与 detect_aiohttp_family 共享同一份 IPv6 探测结果；通过替换 urllib3 的
     allowed_gai_family() 扩展点实现（保留原始实现，支持恢复），不全局 monkeypatch socket。
-    环境变量 AIOHTTP_IP_FAMILY=ipv4 强制降级，auto 恢复默认探测。有 IPv6 出网不受影响。
+    环境变量 AIOHTTP_IP_FAMILY=ipv4 跳过探测强制降级，auto 跳过探测恢复默认双栈；
+    未设置时按探测结果自动处理，有 IPv6 出网不受影响。
     """
     try:
         from urllib3.util import connection as _urllib3_conn
@@ -125,12 +134,18 @@ def configure_urllib3_ip_family() -> None:
         _restore_urllib3_gai(_urllib3_conn)
         return
 
-    force_ipv4 = override in ("ipv4", "4", "inet") or not ipv6_available()
+    env_force_ipv4 = override in ("ipv4", "4", "inet")
+    force_ipv4 = env_force_ipv4 or not ipv6_available()
     if force_ipv4:
         global _original_gai_family
-        if _original_gai_family is None:
+        first_apply = _original_gai_family is None
+        if first_apply:
             _original_gai_family = _urllib3_conn.allowed_gai_family
         _urllib3_conn.allowed_gai_family = lambda: socket.AF_INET
-        log.info("本机无 IPv6 出网，urllib3 已降级走 IPv4")
+        if first_apply:
+            if env_force_ipv4:
+                _log_info("已按 AIOHTTP_IP_FAMILY=ipv4 强制 urllib3 走 IPv4")
+            else:
+                _log_info("本机无 IPv6 出网，urllib3 已降级走 IPv4")
     else:
         _restore_urllib3_gai(_urllib3_conn)

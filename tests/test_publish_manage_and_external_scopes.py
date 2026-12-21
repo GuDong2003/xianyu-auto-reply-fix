@@ -717,6 +717,70 @@ console.log('PM_FRONTEND_OK');
         self.assertEqual(proc.returncode, 0, f"stdout={proc.stdout}\nstderr={proc.stderr}")
         self.assertIn('PM_FRONTEND_OK', proc.stdout)
 
+    def test_external_orders_count_least_privilege_and_isolation(self):
+        """orders:read → /api/external/orders/count 只返回有效订单数；缺 scope 403；跨账号 403。"""
+        r = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '订单数查询', 'scopes': ['orders:read']},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        tok = r.json()['token_info']['token']
+
+        # 有效订单（待发货数量=2 + 已发货无数量兜底按1计）
+        # 无效订单（待付款、处理中、未知、退款中(无pre_refund_status)、退款中(有pre_refund_status)、已取消）均不计入
+        self.db.insert_or_update_order(order_id='o_valid_pending_ship', item_id='it1', buyer_id='buyer1',
+                                       quantity='2', order_status='pending_ship', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_valid_empty_qty', item_id='it1', buyer_id='buyer1',
+                                       quantity='', order_status='shipped', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_unpaid', item_id='it1', buyer_id='buyer1',
+                                       quantity='3', order_status='pending_payment', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_processing', item_id='it1', buyer_id='buyer1',
+                                       quantity='1', order_status='processing', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_unknown', item_id='it1', buyer_id='buyer1',
+                                       quantity='1', order_status='unknown', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_refunding_no_pre', item_id='it1', buyer_id='buyer1',
+                                       quantity='1', order_status='refunding', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_cancel', item_id='it1', buyer_id='buyer1',
+                                       quantity='1', order_status='cancelled', cookie_id='luna_acc_1')
+        self.db.insert_or_update_order(order_id='o_refund_legacy', item_id='it1', buyer_id='buyer1',
+                                       quantity='1', order_status='completed', pre_refund_status='shipped',
+                                       cookie_id='luna_acc_1')
+
+        c = self.client.get(
+            '/api/external/orders/count?cookie_id=luna_acc_1&item_id=it1&buyer_id=buyer1',
+            headers=self._bearer(tok),
+        )
+        self.assertEqual(c.status_code, 200, c.text)
+        self.assertEqual(c.json()['order_count'], 2)
+        self.assertEqual(c.json()['quantity'], 3)
+
+        # 空参数（仅空白）→ 400
+        self.assertEqual(
+            self.client.get('/api/external/orders/count?cookie_id=luna_acc_1&item_id=%20&buyer_id=buyer1',
+                            headers=self._bearer(tok)).status_code,
+            400,
+        )
+
+        # 缺 scope（仅 products:read）→ 403
+        r_ro = self.client.post(
+            '/api/external-tokens',
+            headers=self._bearer(self.luna_session),
+            json={'name': '只读发品', 'scopes': ['products:read']},
+        )
+        ro_tok = r_ro.json()['token_info']['token']
+        self.assertEqual(
+            self.client.get('/api/external/orders/count?cookie_id=luna_acc_1&item_id=it1&buyer_id=buyer1',
+                            headers=self._bearer(ro_tok)).status_code,
+            403,
+        )
+
+        # 跨账号（查 other 的账号）→ 403
+        self.assertEqual(
+            self.client.get('/api/external/orders/count?cookie_id=other_acc_1&item_id=it1&buyer_id=buyer1',
+                            headers=self._bearer(tok)).status_code,
+            403,
+        )
 
 if __name__ == '__main__':
     unittest.main()

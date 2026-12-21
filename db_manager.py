@@ -8620,6 +8620,34 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取订单信息失败: {order_id} - {e}")
                 return None
 
+    VALID_PAID_ORDER_STATUSES = (
+        'pending_ship',
+        'partial_success',
+        'partial_pending_finalize',
+        'shipped',
+        'completed',
+    )
+
+    def count_valid_orders_by_item_buyer(self, cookie_id: str, item_id: str, buyer_id: str):
+        """统计某买家在某商品下的已付款有效订单数（排除待付款/处理中/退款中/已取消/未知）。返回 (订单数, 总数量)。"""
+        placeholders = ', '.join(['?'] * len(self.VALID_PAID_ORDER_STATUSES))
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT COUNT(*), "
+                    "COALESCE(SUM(CASE WHEN CAST(quantity AS INTEGER) > 0 THEN CAST(quantity AS INTEGER) ELSE 1 END), 0) "
+                    "FROM orders WHERE cookie_id = ? AND item_id = ? AND buyer_id = ? "
+                    f"AND order_status IN ({placeholders}) "
+                    "AND (pre_refund_status IS NULL OR pre_refund_status = '')",
+                    (cookie_id, item_id, buyer_id, *self.VALID_PAID_ORDER_STATUSES),
+                )
+                row = cursor.fetchone()
+                return (int(row[0] or 0), int(row[1] or 0))
+            except Exception as e:
+                logger.error(f"统计有效订单数失败: cookie_id={cookie_id}, item_id={item_id}, buyer_id={buyer_id} - {e}")
+                raise
+
     def get_order_pre_refund_status(self, order_id: str) -> str:
         """获取订单退款前状态，用于退款撤销时跨重启回退。"""
         with self.lock:

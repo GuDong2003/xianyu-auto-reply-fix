@@ -2885,19 +2885,19 @@ async def send_message_api(
 ):
     """使用登录凭证和API秘钥发送消息，仅允许操作当前用户自己的账号。"""
     try:
-        # 清理所有参数中的换行符
+        # 清理 ID 类参数中的换行符（防注入）；正文 message 保留换行
         def clean_param(param_str):
             """清理参数中的换行符"""
             if isinstance(param_str, str):
                 return param_str.replace('\\n', '').replace('\n', '')
             return param_str
 
-        # 秘钥必须精确匹配，仅清理业务参数
+        # 秘钥必须精确匹配，仅清理 ID 类参数；正文 message 保留换行（目录等需换行展示）
         cleaned_api_key = request.api_key
         cleaned_cookie_id = clean_param(request.cookie_id)
         cleaned_chat_id = clean_param(request.chat_id)
         cleaned_to_user_id = clean_param(request.to_user_id)
-        cleaned_message = clean_param(request.message)
+        cleaned_message = request.message
 
         # 外部授权 API Token（messages:send）本身即最小权限凭证，不再叠加发送秘钥；
         # 后台会话 token 调用仍保持原有「会话 + 显式发送秘钥」双重校验，行为不变。

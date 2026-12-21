@@ -68,7 +68,12 @@ from utils.notification_dispatcher import (
     render_notification_template,
     resolve_verification_type_label,
 )
-from chat_event_hub import chat_event_hub, publish_chat_message
+from chat_event_hub import (
+    ChatStreamLimitExceeded,
+    STREAM_CLOSE_SENTINEL,
+    chat_event_hub,
+    publish_chat_message,
+)
 from order_event_hub import order_event_hub, publish_order_update_event
 from utils.security_helpers import (
     INTERNAL_REPLY_TOKEN_HEADER,
@@ -16082,22 +16087,49 @@ async def chat_send_message(
 
 
 @app.get('/api/chat/stream')
-def stream_chat_messages(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """聊天消息实时事件流"""
+async def stream_chat_messages(
+    request: Request,
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('messages:stream')),
+):
+    """聊天消息实时事件流（异步 SSE，支持后台会话与 messages:stream 外部 Token）。"""
     user_id = current_user['user_id']
-    subscriber = chat_event_hub.subscribe(user_id)
+    external_token_id = (
+        current_user.get('external_token_id')
+        if current_user.get('auth_type') == 'external_token' else None
+    )
+    loop = asyncio.get_running_loop()
+    try:
+        subscriber = chat_event_hub.subscribe_async(
+            user_id,
+            loop=loop,
+            token_id=external_token_id,
+        )
+    except ChatStreamLimitExceeded:
+        raise HTTPException(status_code=429, detail="当前账号实时消息流并发连接数已达上限，请关闭闲置连接后重试")
 
-    def event_generator():
+    async def event_generator():
         try:
             yield format_sse_event('stream.ready', {'type': 'stream.ready', 'timestamp': int(time.time() * 1000)})
             while True:
+                if await request.is_disconnected():
+                    break
                 try:
-                    event = subscriber.get(timeout=25)
-                    yield format_sse_event(event.get('type', 'chat.message'), event)
-                except queue.Empty:
+                    event = await asyncio.wait_for(subscriber.queue.get(), timeout=25)
+                except asyncio.TimeoutError:
+                    if await request.is_disconnected():
+                        break
                     yield format_sse_event('ping', {'type': 'ping', 'timestamp': int(time.time() * 1000)})
+                    continue
+                if event is STREAM_CLOSE_SENTINEL:
+                    yield format_sse_event('stream.closed', {
+                        'type': 'stream.closed',
+                        'reason': 'token_revoked',
+                        'timestamp': int(time.time() * 1000),
+                    })
+                    break
+                yield format_sse_event(event.get('type', 'chat.message'), event)
         finally:
-            chat_event_hub.unsubscribe(user_id, subscriber)
+            chat_event_hub.unsubscribe_async(user_id, subscriber)
 
     return StreamingResponse(
         event_generator(),
@@ -16956,6 +16988,7 @@ def revoke_external_token(token_id: int, current_user: Dict[str, Any] = Depends(
     ok = db_manager.revoke_external_api_token(token_id=token_id, user_id=current_user['user_id'])
     if not ok:
         raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    chat_event_hub.disconnect_external_token(current_user['user_id'], token_id)
     return {"success": True, "message": "外部 API Token 已吊销"}
 
 
@@ -16966,6 +16999,7 @@ def delete_external_token(token_id: int, current_user: Dict[str, Any] = Depends(
     ok = db_manager.delete_external_api_token(token_id=token_id, user_id=current_user['user_id'])
     if not ok:
         raise HTTPException(status_code=404, detail="外部 API Token 不存在")
+    chat_event_hub.disconnect_external_token(current_user['user_id'], token_id)
     return {"success": True, "message": "外部 API Token 已删除"}
 
 

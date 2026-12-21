@@ -29,7 +29,7 @@ from config import (
 # from app.logging_config import setup_logging  # 已移除，模块不存在
 import sys
 import aiohttp
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from typing import Any, Dict, Optional, Tuple
 from db_manager import db_manager
 from utils.notification_dispatcher import (
@@ -308,10 +308,12 @@ class XianyuLive:
     _notification_pending = set()
     _notification_lock = threading.Lock()  # 用 threading.Lock 避免 asyncio.Lock 跨事件循环绑定问题
 
-    # 类级：sid(会话ID) -> 卖家myid，从同步包(syncPushPackage)的 '4' 字段维护。
+    # 类级：sid(会话ID) -> (卖家myid, 更新时间戳)，从同步包(syncPushPackage)的 '4' 字段维护。
     # 闲鱼按店铺广播，同步包 '4' 固定指向会话的卖家账号（目标账号），用于串号治本分流。
-    _session_seller_map = {}
+    _session_seller_map = OrderedDict()
     _session_seller_lock = threading.Lock()
+    _session_seller_max_entries = 5000
+    _session_seller_ttl = 86400  # 24小时未更新的会话映射自动过期清理
     _password_login_failure_backoff = {}  # {cookie_id: {'until': float, 'reason': str, 'seconds': int}}
 
     # 手动刷新状态：用于避免手动刷新与自动滑块/自动Cookie刷新互相踩踏
@@ -1858,8 +1860,9 @@ class XianyuLive:
             current_time = time.time()
             cleaned_total = 0
             
-            # 清理过期的 token 通知记录（实例级；token 冷却 3 小时，阈值取 4 小时避免误伤）
-            max_notification_age = 14400  # 4小时（token 通知冷却 3 小时，留余量）
+            # 清理过期的 token 通知记录（实例级；阈值必须大于 token_refresh_notification_cooldown 避免提前失效）
+            token_cooldown = int(getattr(self, 'token_refresh_notification_cooldown', 18000) or 18000)
+            max_notification_age = max(14400, token_cooldown + 3600)
             expired_notifications = [
                 key for key, last_time in self.last_notification_time.items()
                 if current_time - last_time > max_notification_age
@@ -1869,6 +1872,10 @@ class XianyuLive:
             if expired_notifications:
                 cleaned_total += len(expired_notifications)
                 logger.warning(f"【{self.cookie_id}】清理了 {len(expired_notifications)} 个过期 token 通知记录")
+
+            # 同步清理类级共享缓存（消息通知去重表 + sid->卖家 映射表）
+            expired_msg_notifications, expired_session_sellers = self._cleanup_shared_caches(current_time)
+            cleaned_total += expired_msg_notifications + expired_session_sellers
             
             # 清理过期的发货记录（保留30分钟内的）
             max_delivery_age = 1800  # 30分钟
@@ -1896,8 +1903,16 @@ class XianyuLive:
             
             # 只有实际清理了内容才记录总数日志
             if cleaned_total > 0:
+                with self._notification_lock:
+                    msg_notif_count = len(self._notification_last_time)
+                with self._session_seller_lock:
+                    session_seller_count = len(self._session_seller_map)
                 logger.info(f"【{self.cookie_id}】实例缓存清理完成，共清理 {cleaned_total} 条记录")
-                logger.warning(f"【{self.cookie_id}】当前缓存数量 - token通知: {len(self.last_notification_time)}, 消息通知: {len(self._notification_last_time)}, 发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}")
+                logger.warning(
+                    f"【{self.cookie_id}】当前缓存数量 - token通知: {len(self.last_notification_time)}, "
+                    f"消息通知: {msg_notif_count}, 会话归属: {session_seller_count}, "
+                    f"发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}"
+                )
         
         except Exception as e:
             logger.error(f"【{self.cookie_id}】清理实例缓存时出错: {self._safe_str(e)}")
@@ -2302,27 +2317,57 @@ class XianyuLive:
         """获取当前活跃实例数量"""
         return len(cls._instances)
 
-    def _collect_other_account_myids(self) -> set:
-        """收集同一 user_id 下其它账号的 myid（用于店铺广播串号过滤，多租户隔离）。"""
-        myids = set()
-        try:
-            for _inst in self.get_all_instances().values():
-                if getattr(_inst, 'user_id', None) != self.user_id:
-                    continue  # 只统计同一用户下的账号，避免多租户串号误判
-                _m = getattr(_inst, 'myid', None)
-                if _m is not None:
-                    myids.add(str(_m))
-        except Exception:
-            pass
-        return myids
-
     @staticmethod
     def _clean_sid(value):
         """去掉闲鱼会话ID的 @goofish 后缀，返回纯数字/纯字符串。"""
         return str(value or '').split('@')[0].strip()
 
+    @classmethod
+    def _prune_session_seller_map_locked(cls, now: float) -> int:
+        """在持有 _session_seller_lock 时按 TTL 与 LRU 上限裁剪会话归属映射。"""
+        removed = 0
+        ttl = cls._session_seller_ttl
+        if ttl and ttl > 0:
+            expired_sids = [
+                k for k, v in list(cls._session_seller_map.items())
+                if isinstance(v, tuple) and len(v) >= 2 and (now - v[1] > ttl)
+            ]
+            for k in expired_sids:
+                cls._session_seller_map.pop(k, None)
+                removed += 1
+
+        max_entries = cls._session_seller_max_entries
+        if max_entries and max_entries > 0:
+            while len(cls._session_seller_map) > max_entries:
+                if isinstance(cls._session_seller_map, OrderedDict):
+                    cls._session_seller_map.popitem(last=False)
+                else:
+                    oldest_key = next(iter(cls._session_seller_map))
+                    cls._session_seller_map.pop(oldest_key, None)
+                removed += 1
+        return removed
+
+    @classmethod
+    def _cleanup_shared_caches(cls, now: Optional[float] = None) -> Tuple[int, int]:
+        """清理类级共享的消息通知去重表和会话归属映射表。"""
+        current_time = time.time() if now is None else now
+        expired_msg_count = 0
+        with cls._notification_lock:
+            expired_keys = [
+                key for key, ts in list(cls._notification_last_time.items())
+                if current_time - ts > 3600
+            ]
+            for key in expired_keys:
+                cls._notification_last_time.pop(key, None)
+            expired_msg_count = len(expired_keys)
+
+        with cls._session_seller_lock:
+            expired_seller_count = cls._prune_session_seller_map_locked(current_time)
+
+        return expired_msg_count, expired_seller_count
+
     def _update_session_seller_map(self, message):
-        """从同步包维护 sid -> 卖家 映射。
+        """从同步包维护 sid -> 卖家 映射（带 LRU 上限与 TTL 过期时间）。
 
         同步包(message['1'] 是列表)里每项：'1'=sid、'4'=卖家myid（固定指向目标账号）。
         """
@@ -2330,24 +2375,43 @@ class XianyuLive:
             entries = (message or {}).get('1')
             if not isinstance(entries, list):
                 return
+            now = time.time()
             with self._session_seller_lock:
+                updated = False
                 for entry in entries:
                     if not isinstance(entry, dict):
                         continue
                     sid = self._clean_sid(entry.get('1'))
                     seller = self._clean_sid(entry.get('4'))
                     if sid and seller:
-                        self._session_seller_map[sid] = seller
+                        self._session_seller_map[sid] = (seller, now)
+                        if isinstance(self._session_seller_map, OrderedDict):
+                            self._session_seller_map.move_to_end(sid)
+                        updated = True
+                if updated:
+                    self._prune_session_seller_map_locked(now)
         except Exception:
             pass
 
     def _get_session_seller(self, sid):
-        """查 sid 对应的卖家 myid；未知返回 None。"""
+        """查 sid 对应的卖家 myid；未知或已过期返回 None。"""
         sid = self._clean_sid(sid)
         if not sid:
             return None
+        now = time.time()
         with self._session_seller_lock:
-            return self._session_seller_map.get(sid)
+            entry = self._session_seller_map.get(sid)
+            if entry is None:
+                return None
+            if isinstance(entry, tuple) and len(entry) >= 2:
+                seller, updated_at = entry[0], entry[1]
+                if self._session_seller_ttl > 0 and (now - updated_at > self._session_seller_ttl):
+                    self._session_seller_map.pop(sid, None)
+                    return None
+                if isinstance(self._session_seller_map, OrderedDict):
+                    self._session_seller_map.move_to_end(sid)
+                return seller
+            return entry
 
     @classmethod
     def is_manual_refresh_active(cls, cookie_id: str, allow_handoff_recovery: bool = False) -> bool:

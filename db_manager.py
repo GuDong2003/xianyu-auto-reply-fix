@@ -8620,6 +8620,23 @@ Cookie数量: {cookie_count}
                 logger.error(f"获取订单信息失败: {order_id} - {e}")
                 return None
 
+    def count_valid_orders_by_item_buyer(self, cookie_id: str, item_id: str, buyer_id: str):
+        """统计某买家在某商品下的有效订单数（排除已取消/已退款）。返回 (订单数, 总数量)。"""
+        with self.lock:
+            try:
+                cursor = self.conn.cursor()
+                cursor.execute(
+                    "SELECT COUNT(*), COALESCE(SUM(CAST(quantity AS INTEGER)), 0) "
+                    "FROM orders WHERE cookie_id = ? AND item_id = ? AND buyer_id = ? "
+                    "AND (order_status IS NULL OR order_status != 'cancelled') "
+                    "AND (pre_refund_status IS NULL OR pre_refund_status = '')",
+                    (cookie_id, item_id, buyer_id),
+                )
+                row = cursor.fetchone()
+                return (int(row[0] or 0), int(row[1] or 0))
+            except Exception:
+                return (0, 0)
+
     def get_order_pre_refund_status(self, order_id: str) -> str:
         """获取订单退款前状态，用于退款撤销时跨重启回退。"""
         with self.lock:

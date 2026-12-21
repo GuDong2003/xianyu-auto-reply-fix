@@ -29,7 +29,7 @@ from config import (
 # from app.logging_config import setup_logging  # 已移除，模块不存在
 import sys
 import aiohttp
-from collections import defaultdict, deque
+from collections import OrderedDict, defaultdict, deque
 from typing import Any, Dict, Optional, Tuple
 from db_manager import db_manager
 from utils.notification_dispatcher import (
@@ -300,6 +300,20 @@ class XianyuLive:
     # 类级别的密码登录时间记录，用于防止重复登录
     _last_password_login_time = {}  # {cookie_id: timestamp}
     _password_login_cooldown = 60  # 密码登录冷却时间：60秒
+
+    # 类级别的消息通知去重（跨账号共享：闲鱼按店铺广播，同一买家消息被多账号收到时只发一次通知）
+    # 仅用于「消息通知」跨账号去重，key 带 user_id 隔离多租户；
+    # Token/风控告警去重是实例级（见 __init__ 的 last_notification_time），不共用此表。
+    _notification_last_time = {}
+    _notification_pending = set()
+    _notification_lock = threading.Lock()  # 用 threading.Lock 避免 asyncio.Lock 跨事件循环绑定问题
+
+    # 类级：sid(会话ID) -> (卖家myid, 更新时间戳)，从同步包(syncPushPackage)的 '4' 字段维护。
+    # 闲鱼按店铺广播，同步包 '4' 固定指向会话的卖家账号（目标账号），用于串号治本分流。
+    _session_seller_map = OrderedDict()
+    _session_seller_lock = threading.Lock()
+    _session_seller_max_entries = 5000
+    _session_seller_ttl = 86400  # 24小时未更新的会话映射自动过期清理
     _password_login_failure_backoff = {}  # {cookie_id: {'until': float, 'reason': str, 'seconds': int}}
 
     # 手动刷新状态：用于避免手动刷新与自动滑块/自动Cookie刷新互相踩踏
@@ -1846,8 +1860,9 @@ class XianyuLive:
             current_time = time.time()
             cleaned_total = 0
             
-            # 清理过期的通知记录（保留30分钟内的，从1小时优化）
-            max_notification_age = 1800  # 30分钟（从3600优化）
+            # 清理过期的 token 通知记录（实例级；阈值必须大于 token_refresh_notification_cooldown 避免提前失效）
+            token_cooldown = int(getattr(self, 'token_refresh_notification_cooldown', 18000) or 18000)
+            max_notification_age = max(14400, token_cooldown + 3600)
             expired_notifications = [
                 key for key, last_time in self.last_notification_time.items()
                 if current_time - last_time > max_notification_age
@@ -1856,7 +1871,11 @@ class XianyuLive:
                 del self.last_notification_time[key]
             if expired_notifications:
                 cleaned_total += len(expired_notifications)
-                logger.warning(f"【{self.cookie_id}】清理了 {len(expired_notifications)} 个过期通知记录")
+                logger.warning(f"【{self.cookie_id}】清理了 {len(expired_notifications)} 个过期 token 通知记录")
+
+            # 同步清理类级共享缓存（消息通知去重表 + sid->卖家 映射表）
+            expired_msg_notifications, expired_session_sellers = self._cleanup_shared_caches(current_time)
+            cleaned_total += expired_msg_notifications + expired_session_sellers
             
             # 清理过期的发货记录（保留30分钟内的）
             max_delivery_age = 1800  # 30分钟
@@ -1884,8 +1903,16 @@ class XianyuLive:
             
             # 只有实际清理了内容才记录总数日志
             if cleaned_total > 0:
+                with self._notification_lock:
+                    msg_notif_count = len(self._notification_last_time)
+                with self._session_seller_lock:
+                    session_seller_count = len(self._session_seller_map)
                 logger.info(f"【{self.cookie_id}】实例缓存清理完成，共清理 {cleaned_total} 条记录")
-                logger.warning(f"【{self.cookie_id}】当前缓存数量 - 通知: {len(self.last_notification_time)}, 发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}")
+                logger.warning(
+                    f"【{self.cookie_id}】当前缓存数量 - token通知: {len(self.last_notification_time)}, "
+                    f"消息通知: {msg_notif_count}, 会话归属: {session_seller_count}, "
+                    f"发货: {len(self.last_delivery_time)}, 确认: {len(self.confirmed_orders)}"
+                )
         
         except Exception as e:
             logger.error(f"【{self.cookie_id}】清理实例缓存时出错: {self._safe_str(e)}")
@@ -2079,12 +2106,14 @@ class XianyuLive:
                 f"【{cookie_id}】已复用认证预热token，来源: {prewarmed_token_info.get('source') or 'unknown'}"
             )
 
-        # 通知防重复机制
-        self.last_notification_time = {}  # 记录每种通知类型的最后发送时间
+        # 消息通知去重状态在类级共享（key 带 user_id），跨账号避免重复通知
         self.notification_cooldown = 300  # 5分钟内不重复发送相同类型的通知
         self.token_refresh_notification_cooldown = 18000  # Token刷新异常通知冷却时间：3小时
-        self.notification_lock = asyncio.Lock()  # 通知防重复机制的异步锁
-        self.pending_notification_keys = set()  # 记录发送中的通知，避免并发重复发送
+
+        # Token/风控告警去重：实例级（按账号隔离），不与消息通知去重共用类级表
+        self.last_notification_time = {}  # 记录每种 token 通知类型的最后发送时间
+        self.notification_lock = asyncio.Lock()  # token 通知防重复的异步锁（实例级）
+        self.pending_notification_keys = set()  # 发送中的 token 通知，避免并发重复
 
         # 自动发货防重复机制
         self.last_delivery_time = {}  # 记录每个商品的最后发货时间
@@ -2287,6 +2316,102 @@ class XianyuLive:
     def get_instance_count(cls):
         """获取当前活跃实例数量"""
         return len(cls._instances)
+
+    @staticmethod
+    def _clean_sid(value):
+        """去掉闲鱼会话ID的 @goofish 后缀，返回纯数字/纯字符串。"""
+        return str(value or '').split('@')[0].strip()
+
+    @classmethod
+    def _prune_session_seller_map_locked(cls, now: float) -> int:
+        """在持有 _session_seller_lock 时按 TTL 与 LRU 上限裁剪会话归属映射。"""
+        removed = 0
+        ttl = cls._session_seller_ttl
+        if ttl and ttl > 0:
+            expired_sids = [
+                k for k, v in list(cls._session_seller_map.items())
+                if isinstance(v, tuple) and len(v) >= 2 and (now - v[1] > ttl)
+            ]
+            for k in expired_sids:
+                cls._session_seller_map.pop(k, None)
+                removed += 1
+
+        max_entries = cls._session_seller_max_entries
+        if max_entries and max_entries > 0:
+            while len(cls._session_seller_map) > max_entries:
+                if isinstance(cls._session_seller_map, OrderedDict):
+                    cls._session_seller_map.popitem(last=False)
+                else:
+                    oldest_key = next(iter(cls._session_seller_map))
+                    cls._session_seller_map.pop(oldest_key, None)
+                removed += 1
+        return removed
+
+    @classmethod
+    def _cleanup_shared_caches(cls, now: Optional[float] = None) -> Tuple[int, int]:
+        """清理类级共享的消息通知去重表和会话归属映射表。"""
+        current_time = time.time() if now is None else now
+        expired_msg_count = 0
+        with cls._notification_lock:
+            expired_keys = [
+                key for key, ts in list(cls._notification_last_time.items())
+                if current_time - ts > 3600
+            ]
+            for key in expired_keys:
+                cls._notification_last_time.pop(key, None)
+            expired_msg_count = len(expired_keys)
+
+        with cls._session_seller_lock:
+            expired_seller_count = cls._prune_session_seller_map_locked(current_time)
+
+        return expired_msg_count, expired_seller_count
+
+    def _update_session_seller_map(self, message):
+        """从同步包维护 sid -> 卖家 映射（带 LRU 上限与 TTL 过期时间）。
+
+        同步包(message['1'] 是列表)里每项：'1'=sid、'4'=卖家myid（固定指向目标账号）。
+        """
+        try:
+            entries = (message or {}).get('1')
+            if not isinstance(entries, list):
+                return
+            now = time.time()
+            with self._session_seller_lock:
+                updated = False
+                for entry in entries:
+                    if not isinstance(entry, dict):
+                        continue
+                    sid = self._clean_sid(entry.get('1'))
+                    seller = self._clean_sid(entry.get('4'))
+                    if sid and seller:
+                        self._session_seller_map[sid] = (seller, now)
+                        if isinstance(self._session_seller_map, OrderedDict):
+                            self._session_seller_map.move_to_end(sid)
+                        updated = True
+                if updated:
+                    self._prune_session_seller_map_locked(now)
+        except Exception:
+            pass
+
+    def _get_session_seller(self, sid):
+        """查 sid 对应的卖家 myid；未知或已过期返回 None。"""
+        sid = self._clean_sid(sid)
+        if not sid:
+            return None
+        now = time.time()
+        with self._session_seller_lock:
+            entry = self._session_seller_map.get(sid)
+            if entry is None:
+                return None
+            if isinstance(entry, tuple) and len(entry) >= 2:
+                seller, updated_at = entry[0], entry[1]
+                if self._session_seller_ttl > 0 and (now - updated_at > self._session_seller_ttl):
+                    self._session_seller_map.pop(sid, None)
+                    return None
+                if isinstance(self._session_seller_map, OrderedDict):
+                    self._session_seller_map.move_to_end(sid)
+                return seller
+            return entry
 
     @classmethod
     def is_manual_refresh_active(cls, cookie_id: str, allow_handoff_recovery: bool = False) -> bool:
@@ -11016,24 +11141,24 @@ class XianyuLive:
 
             # 生成通知的唯一标识（基于消息内容、chat_id、send_user_id）
             # 用于防重复发送
-            notification_key = f"{chat_id or 'unknown'}_{send_user_id}_{send_message}"
+            notification_key = f"{self.user_id}_{chat_id or 'unknown'}_{send_user_id}_{send_message}"
             notification_hash = hashlib.md5(notification_key.encode('utf-8')).hexdigest()
             reservation_key = f"msg:{notification_hash}"
-            
-            # 使用异步锁保护防重复检查，确保并发安全
-            async with self.notification_lock:
+
+            # 使用锁保护防重复检查，确保并发安全（类级去重，key 带 user_id 隔离多租户）
+            with self._notification_lock:
                 # 检查是否在冷却时间内已发送过相同的通知
                 current_time = time.time()
-                if notification_hash in self.last_notification_time:
-                    time_since_last = current_time - self.last_notification_time[notification_hash]
+                if notification_hash in self._notification_last_time:
+                    time_since_last = current_time - self._notification_last_time[notification_hash]
                     if time_since_last < self.notification_cooldown:
                         remaining_seconds = int(self.notification_cooldown - time_since_last)
                         logger.warning(f"📱 通知在冷却期内（剩余 {remaining_seconds} 秒），跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}, 消息: {send_message[:30]}...")
                         return
-                if reservation_key in self.pending_notification_keys:
+                if reservation_key in self._notification_pending:
                     logger.warning(f"📱 相同消息通知正在发送中，跳过重复发送 - 账号: {self.cookie_id}, 买家: {send_user_name}")
                     return
-                self.pending_notification_keys.add(reservation_key)
+                self._notification_pending.add(reservation_key)
 
             try:
                 logger.info(f"📱 开始发送消息通知 - 账号: {self.cookie_id}, 买家: {send_user_name}")
@@ -11064,18 +11189,18 @@ class XianyuLive:
                     logger.warning(f"📱 消息通知未发送成功，不进入冷却 - 账号: {self.cookie_id}, 买家: {send_user_name}")
                     return
 
-                async with self.notification_lock:
+                with self._notification_lock:
                     sent_time = time.time()
-                    self.last_notification_time[notification_hash] = sent_time
+                    self._notification_last_time[notification_hash] = sent_time
                     expired_keys = [
-                        key for key, timestamp in self.last_notification_time.items()
+                        key for key, timestamp in self._notification_last_time.items()
                         if sent_time - timestamp > 3600
                     ]
                     for key in expired_keys:
-                        del self.last_notification_time[key]
+                        del self._notification_last_time[key]
             finally:
-                async with self.notification_lock:
-                    self.pending_notification_keys.discard(reservation_key)
+                with self._notification_lock:
+                    self._notification_pending.discard(reservation_key)
 
         except Exception as e:
             logger.error(f"📱 处理消息通知失败: {self._safe_str(e)}")
@@ -17536,6 +17661,9 @@ class XianyuLive:
                 logger.error(f"【{self.cookie_id}】[{msg_id}] ⏹️ 消息处理结束（格式错误）")
                 return
 
+            # 治本串号：同步包(message['1'] 是列表)里维护 sid -> 卖家 映射，供聊天消息分流
+            self._update_session_seller_map(message)
+
             # 【消息接收标识】记录收到消息的时间，用于控制Cookie刷新
             self.last_message_received_time = time.time()
             logger.warning(f"【{self.cookie_id}】[{msg_id}] ✅ 开始处理消息")
@@ -17923,6 +18051,9 @@ class XianyuLive:
                 f"direction={message_direction}, contentType={content_type}"
             )
 
+            # 治本串号分流在下方 else 分支：用同步包维护的 sid -> 卖家 映射判断归属。
+            # 不再用「myid 集合」粗暴过滤，避免把「账号当买家联系另一账号」误判成串号。
+
             if send_user_id == self.myid and not is_system_message:
                 logger.info(f"[{msg_time}] 【{self.cookie_id}】[{msg_id}] 【手动发出】 商品({item_id}): {send_message}")
 
@@ -17974,6 +18105,11 @@ class XianyuLive:
                     f"(direction={message_direction}, contentType={content_type})"
                 )
             else:
+                # 治本串号分流：用 sid(chat_id) 查卖家，卖家不是自己就是店铺广播串号
+                _session_seller = self._get_session_seller(chat_id)
+                if _session_seller and _session_seller != str(self.myid):
+                    logger.info(f"[{msg_time}] 【{self.cookie_id}】[{msg_id}] ⏹️ 会话 {chat_id} 归属卖家 {_session_seller}（本账号 {self.myid}），店铺广播串号，跳过")
+                    return
                 logger.info(f"[{msg_time}] 【收到】用户: {send_user_name} (ID: {send_user_id}), 商品({item_id}): {send_message}")
                 try:
                     from db_manager import db_manager as _db

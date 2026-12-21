@@ -17943,21 +17943,35 @@ def get_external_order_delivery_status(
 
 
 @app.get('/api/external/orders/count')
-async def external_count_orders(
+def external_count_orders(
     cookie_id: str = Query(...),
     item_id: str = Query(...),
     buyer_id: str = Query(...),
     external_auth: Dict[str, Any] = Depends(require_external_token('orders:read')),
 ):
-    """外部最小权限查询：统计某买家在某商品下的有效订单数（排除已取消/已退款，防重复发货）。"""
+    """外部最小权限查询：统计某买家在某商品下的已付款有效订单数（排除待付款/处理中/退款中/已取消，防重复发货）。"""
     from db_manager import db_manager
 
+    cookie_id = (cookie_id or '').strip()
+    item_id = (item_id or '').strip()
+    buyer_id = (buyer_id or '').strip()
+    if not cookie_id or not item_id or not buyer_id:
+        raise HTTPException(status_code=400, detail="cookie_id、item_id、buyer_id 不能为空")
+
     user_id = external_auth['user_id']
-    cookie_info = db_manager.get_cookie_details(cookie_id) if cookie_id else None
+    cookie_info = db_manager.get_cookie_details(cookie_id)
     if not cookie_info or cookie_info.get('user_id') != user_id:
         raise HTTPException(status_code=403, detail="无权查询该账号的订单")
 
-    order_count, quantity = db_manager.count_valid_orders_by_item_buyer(cookie_id, item_id, buyer_id)
+    try:
+        order_count, quantity = db_manager.count_valid_orders_by_item_buyer(cookie_id, item_id, buyer_id)
+    except Exception as e:
+        logger.error(
+            f"查询外部有效订单数失败: cookie_id={cookie_id}, item_id={item_id}, "
+            f"buyer_id={buyer_id}, err={mask_sensitive_text(e)}"
+        )
+        raise HTTPException(status_code=500, detail="查询有效订单数失败")
+
     return {
         "success": True,
         "cookie_id": cookie_id,

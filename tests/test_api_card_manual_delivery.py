@@ -215,6 +215,7 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
         cls.resources.enter_context(mock.patch.object(cls.db_module, 'db_manager', cls.db))
 
         cls.xianyu_module = importlib.import_module('XianyuAutoAsync')
+        cls.resources.enter_context(mock.patch.object(cls.xianyu_module, 'db_manager', cls.db))
         cls.server = importlib.import_module('reply_server')
         cls.resources.enter_context(mock.patch.object(cls.server, 'db_manager', cls.db))
         cls.client = TestClient(cls.server.app)
@@ -704,6 +705,7 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
                 'user_id': 'u100',
                 'user_key': 'k200',
                 'goods_id': 'g300',
+                'api_url': 'https://yifan.example.invalid/dockapiv3/order/create',
                 'require_account': False,
             },
         }
@@ -714,6 +716,7 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
 
         self.assertIsNotNone(result)
         self.assertIn('YF123456', result)
+        self.assertEqual(captured.get('url'), 'https://yifan.example.invalid/dockapiv3/order/create')
         self.assertIsInstance(captured['kwargs'].get('cookie_jar'), aiohttp.DummyCookieJar)
         self.assertNotIn('headers', captured['kwargs'])
         instance.session.post.assert_not_called()

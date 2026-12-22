@@ -12,6 +12,8 @@ import time
 from pathlib import Path
 
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util.retry import Retry
 
 UA = ('Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
       '(KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36')
@@ -49,15 +51,46 @@ def _gen_tfstk(timeout: int = 15) -> str:
         return ''
 
 
+def _build_retry_session(proxies=None) -> requests.Session:
+    """创建带连接重试的 requests.Session。
+
+    闲鱼网关（mmstat/h5api/passport）偶发 connect 超时（CDN 节点抖动），
+    挂 urllib3 Retry 让整条链路（build_initial_session + 后续扫码登录请求）自动重试，
+    避免偶发抖动导致扫码登录失败。有 proxies 时透传代理。
+
+    只重试建连（connect），不放开 read/status 重放：POST（如消费一次性 login_token）
+    和 5xx 不重试，避免重放登录 token 或把偶发 5xx 放大成长阻塞。
+    """
+    # 独立入口（python -m utils.build_cookies / qr_login_lite）也会触发 IPv6 降级，
+    # 不依赖 Start.py 顶层导入。
+    try:
+        from utils.network_utils import configure_urllib3_ip_family
+        configure_urllib3_ip_family()
+    except Exception:
+        pass
+    s = requests.Session()
+    if proxies:
+        s.proxies.update(proxies)
+    retry = Retry(
+        total=2,
+        connect=2,
+        read=0,
+        status=0,
+        backoff_factor=0.3,
+    )
+    adapter = HTTPAdapter(max_retries=retry)
+    s.mount("https://", adapter)
+    s.mount("http://", adapter)
+    return s
+
+
 def build_initial_session(*, with_tfstk: bool = True, proxies=None) -> requests.Session:
     """跑完闲鱼网关初始 cookie 链，返回带 cna / _m_h5_tk / cookie2 / tfstk 的 requests.Session。
 
     qrcode_login_lite 等需要继续在同一 Session 上发后续请求的流程必须用这个；
     只想拿一份扁平 cookie dict 的命令行入口请用 build_initial_cookies。
     """
-    s = requests.Session()
-    if proxies:
-        s.proxies.update(proxies)
+    s = _build_retry_session(proxies=proxies)
     s.headers.update({'User-Agent': UA, 'Accept-Language': 'zh-CN,zh;q=0.9'})
 
     # 1) cna —— mmstat 链路

@@ -16,7 +16,8 @@ services:
     restart: unless-stopped
     # 内置 init 进程回收僵尸进程（chrome 子进程退出后无人 reap 会变 defunct，长期累积）
     init: true
-    # 使用root用户避免权限问题
+    # 默认使用 root 便于兼容群晖/NAS 挂载卷权限；生产环境建议改为非 root 用户（先确保宿主机 data/logs/backups 属主一致）：
+    # user: "1000:1000"
     user: "0:0"
     # 使用 bash 执行脚本，避免 Windows 行尾格式问题
     # 即使挂载了 Windows 文件，bash 也能正确处理

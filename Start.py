@@ -11,9 +11,13 @@ import shutil
 from pathlib import Path
 
 from utils.node_runtime import configure_playwright_node
+from utils.network_utils import configure_urllib3_ip_family
 
 # 在浏览器检查、依赖安装和账号任务启动前固定已修复的 Node 运行时。
 configure_playwright_node()
+
+# 本机无 IPv6 出网时强制 requests/urllib3 走 IPv4（探测 + 降级，有 IPv6 的环境不受影响）。
+configure_urllib3_ip_family()
 
 # 设置标准输出编码为UTF-8（Windows兼容）
 def _setup_console_encoding():

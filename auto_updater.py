@@ -54,6 +54,7 @@ class FileUpdate:
     version: str              # 文件版本
     requires_restart: bool    # 是否需要重启
     description: str = ""     # 更新说明
+    sha256: str = ""          # SHA-256哈希（优先校验）
 
 
 @dataclass
@@ -204,6 +205,17 @@ class AutoUpdater:
             for chunk in iter(lambda: f.read(8192), b""):
                 md5_hash.update(chunk)
         return md5_hash.hexdigest()
+
+    def _calculate_file_sha256(self, file_path: Path) -> str:
+        """计算文件SHA-256"""
+        if not file_path.exists():
+            return ""
+
+        sha256_hash = hashlib.sha256()
+        with open(file_path, "rb") as f:
+            for chunk in iter(lambda: f.read(8192), b""):
+                sha256_hash.update(chunk)
+        return sha256_hash.hexdigest()
     
     def _is_excluded(self, path: str) -> bool:
         """检查路径是否被排除"""
@@ -372,6 +384,7 @@ class AutoUpdater:
                     files.append(FileUpdate(
                         path=file_path,
                         md5=file_info.get("md5", ""),
+                        sha256=file_info.get("sha256", ""),
                         size=file_info.get("size", 0),
                         download_url=self._build_raw_file_url(release_tag, file_path),
                         version=file_info.get("version", manifest_version),
@@ -436,22 +449,35 @@ class AutoUpdater:
                 excluded_count += 1
                 continue
             
-            local_path = self.app_dir / file_update.path
-            
-            # 如果服务端没有提供MD5，则始终更新该文件
-            if not file_update.md5 or not file_update.md5.strip():
-                files_to_update.append(file_update)
-                logger.debug(f"需要更新（无MD5校验）: {file_update.path}")
+            # 路径越界校验
+            local_path = self._safe_join_under_app_dir(file_update.path)
+            if local_path is None:
+                excluded_count += 1
                 continue
-            
-            local_md5 = self._calculate_file_md5(local_path)
-            
-            # 如果本地文件不存在或MD5不匹配，则需要更新
-            if local_md5 != file_update.md5:
-                files_to_update.append(file_update)
-                logger.debug(f"需要更新: {file_update.path} (本地MD5: {local_md5}, 远程MD5: {file_update.md5})")
+
+            expected_sha256 = (file_update.sha256 or "").strip().lower()
+            expected_md5 = (file_update.md5 or "").strip().lower()
+
+            # 拒绝缺少完整性哈希的清单项，避免绕过完整性校验
+            if not expected_sha256 and not expected_md5:
+                logger.warning(f"跳过缺少完整性哈希的更新项: {file_update.path}")
+                excluded_count += 1
+                continue
+
+            if expected_sha256:
+                local_sha256 = self._calculate_file_sha256(local_path).lower()
+                if local_sha256 != expected_sha256:
+                    files_to_update.append(file_update)
+                    logger.debug(f"需要更新: {file_update.path} (SHA-256 变更)")
+                else:
+                    up_to_date_count += 1
             else:
-                up_to_date_count += 1
+                local_md5 = self._calculate_file_md5(local_path).lower()
+                if local_md5 != expected_md5:
+                    files_to_update.append(file_update)
+                    logger.debug(f"需要更新: {file_update.path} (本地MD5: {local_md5}, 远程MD5: {expected_md5})")
+                else:
+                    up_to_date_count += 1
 
         logger.info(
             f"更新检查完成: 共 {len(manifest.files)} 个文件, 需要更新 {len(files_to_update)} 个, "
@@ -478,9 +504,6 @@ class AutoUpdater:
 
         return files_to_delete
     
-    # 非关键文件，MD5校验失败时可以继续更新（仅警告不报错）
-    NON_CRITICAL_FILES = {'version.txt', 'update_log.txt', 'changelog.txt'}
-    
     async def download_file(self, file_update: FileUpdate, session: aiohttp.ClientSession) -> Optional[bytes]:
         """
         下载单个文件
@@ -493,6 +516,12 @@ class AutoUpdater:
             文件内容，失败返回None
         """
         try:
+            expected_sha256 = (file_update.sha256 or "").strip().lower()
+            expected_md5 = (file_update.md5 or "").strip().lower()
+            if not expected_sha256 and not expected_md5:
+                logger.error(f"拒绝下载缺少完整性哈希的文件: {file_update.path}")
+                return None
+
             async with session.get(file_update.download_url, timeout=aiohttp.ClientTimeout(total=60)) as response:
                 if response.status != 200:
                     logger.error(f"下载文件失败: {file_update.path}, HTTP {response.status}")
@@ -500,22 +529,26 @@ class AutoUpdater:
                 
                 content = await response.read()
                 
-                # 验证MD5（如果服务端提供了MD5值）
-                if file_update.md5 and file_update.md5.strip():
-                    downloaded_md5 = hashlib.md5(content).hexdigest()
-                    if downloaded_md5 != file_update.md5:
-                        # 检查是否为非关键文件
-                        file_name = Path(file_update.path).name
-                        if file_name in self.NON_CRITICAL_FILES:
-                            logger.warning(f"非关键文件MD5不匹配（忽略）: {file_update.path}, 期望: {file_update.md5}, 实际: {downloaded_md5}")
-                            # 非关键文件，继续更新
-                        else:
-                            logger.error(f"文件MD5校验失败: {file_update.path}, 期望: {file_update.md5}, 实际: {downloaded_md5}")
-                            return None
-                    else:
-                        logger.debug(f"文件MD5校验通过: {file_update.path}")
-                else:
-                    logger.debug(f"跳过MD5校验（服务端未提供）: {file_update.path}")
+                # 严格验证完整性哈希：提供 SHA-256 时必验 SHA-256，提供 MD5 时必验 MD5，不再豁免任何文件
+                if expected_sha256:
+                    downloaded_sha256 = hashlib.sha256(content).hexdigest().lower()
+                    if downloaded_sha256 != expected_sha256:
+                        logger.error(
+                            f"文件SHA-256校验失败: {file_update.path}, "
+                            f"期望: {expected_sha256}, 实际: {downloaded_sha256}"
+                        )
+                        return None
+                    logger.debug(f"文件SHA-256校验通过: {file_update.path}")
+
+                if expected_md5:
+                    downloaded_md5 = hashlib.md5(content).hexdigest().lower()
+                    if downloaded_md5 != expected_md5:
+                        logger.error(
+                            f"文件MD5校验失败: {file_update.path}, "
+                            f"期望: {expected_md5}, 实际: {downloaded_md5}"
+                        )
+                        return None
+                    logger.debug(f"文件MD5校验通过: {file_update.path}")
                 
                 return content
                 

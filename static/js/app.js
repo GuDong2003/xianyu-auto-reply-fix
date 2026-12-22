@@ -3,6 +3,53 @@
 // 全局变量和配置
 // ================================
 const apiBase = location.origin;
+
+// 统一 HTML 转义函数（覆盖 5 个高危字符，防止属性与文本注入）
+function escapeHtml(text) {
+    if (text === null || text === undefined) return '';
+    return String(text).replace(/[&<>"']/g, (ch) => ({
+        '&': '&amp;',
+        '<': '&lt;',
+        '>': '&gt;',
+        '"': '&quot;',
+        "'": '&#39;'
+    }[ch]));
+}
+
+// 统一外部链接 / 媒体地址协议校验（仅允许 http / https 及安全相对路径，拒绝 javascript:/data:/vbscript:）
+function sanitizeExternalUrl(raw) {
+    const value = String(raw || '').trim();
+    if (!value || value === '#' || value.startsWith('#')) return '';
+    if (/[\u0000-\u001f\u007f]/.test(value)) return '';
+    const isHttp = /^https?:\/\//i.test(value);
+    const isProtocolRelative = /^\/\/[^/\s]/.test(value);
+    const isRootRelative = /^\/(?!\/)/.test(value);
+    if (!isHttp && !isProtocolRelative && !isRootRelative) return '';
+    try {
+        const base = (typeof window !== 'undefined' && window.location && window.location.origin)
+            ? window.location.origin
+            : 'https://localhost';
+        const parsed = new URL(value, base);
+        if (parsed.protocol === 'http:' || parsed.protocol === 'https:') {
+            return parsed.href;
+        }
+    } catch (error) {
+        return '';
+    }
+    return '';
+}
+
+if (typeof document !== 'undefined' && !window.__xianyuSafeOpenUrlBound) {
+    window.__xianyuSafeOpenUrlBound = true;
+    document.addEventListener('click', (event) => {
+        const trigger = event.target && event.target.closest ? event.target.closest('[data-open-url]') : null;
+        if (!trigger) return;
+        const safeUrl = sanitizeExternalUrl(trigger.getAttribute('data-open-url'));
+        if (!safeUrl) return;
+        event.preventDefault();
+        window.open(safeUrl, '_blank', 'noopener,noreferrer');
+    });
+}
 let keywordsData = {};
 let currentCookieId = '';
 let editCookieId = '';
@@ -136,6 +183,9 @@ function showSection(sectionName) {
     case 'item-publish':    // 【商品发布菜单】
         loadItemPublish();
         break;
+    case 'publish-manage':  // 【发布管理菜单】
+        loadPublishManage(1);
+        break;
     case 'items':           // 【商品管理菜单】
         loadItems();
         initItemsSearch(); // 确保搜索功能已初始化
@@ -157,6 +207,8 @@ function showSection(sectionName) {
         break;
     case 'auto-delivery':   // 【自动发货菜单】
         loadDeliveryRules();
+        loadExternalApiTokens();
+        loadExternalDeliveryRequests();
         break;
     case 'notification-channels':  // 【通知渠道菜单】
         loadNotificationChannels();
@@ -168,6 +220,7 @@ function showSection(sectionName) {
     case 'system-settings':    // 【系统设置菜单】
         loadSystemSettings();
         initMenuManagement();
+        loadExternalApiTokens();
         break;
     case 'logs':            // 【日志管理菜单】
         // 自动加载系统日志
@@ -313,6 +366,9 @@ function applyDarkMode(mode) {
     }
 
     updateDarkModeIcon(mode);
+    if (typeof refreshPublishManageChartsTheme === 'function') {
+        refreshPublishManageChartsTheme();
+    }
 }
 
 // 切换暗色模式（三态切换：light → dark → auto）
@@ -1025,8 +1081,8 @@ function buildManualInterventionAlert(statusNote, runtimeStatus, options = {}) {
                 <div class="manual-intervention-alert-title">${escapeHtml(alert.title)}</div>
                 <div class="manual-intervention-alert-detail">${escapeHtml(alert.detail)}</div>
             </div>
-            ${alert.vncAvailable ? `
-                <a class="manual-intervention-alert-action" href="${escapeHtml(alert.vncUrl)}" target="_blank" rel="noopener" onclick="event.stopPropagation();">
+            ${alert.vncAvailable && sanitizeExternalUrl(alert.vncUrl) ? `
+                <a class="manual-intervention-alert-action" href="${escapeHtml(sanitizeExternalUrl(alert.vncUrl))}" target="_blank" rel="noopener noreferrer" onclick="event.stopPropagation();">
                     <i class="bi bi-display"></i>
                     打开远程桌面
                 </a>
@@ -2171,11 +2227,18 @@ function renderDashboardDeliveryLogs(logs) {
         const normalizedStatus = String(log.status || '').toLowerCase();
         const isSuccess = normalizedStatus === 'success';
         const isSkipped = normalizedStatus === 'skipped';
-        const statusBadge = isSuccess
-            ? '<span class="badge bg-success">成功</span>'
-            : (isSkipped
-                ? '<span class="badge bg-secondary">已跳过</span>'
-                : '<span class="badge bg-danger">失败</span>');
+        const isPending = normalizedStatus === 'pending';
+        const isUnknown = normalizedStatus === 'unknown';
+        let statusBadge = '<span class="badge bg-danger">失败</span>';
+        if (isSuccess) {
+            statusBadge = '<span class="badge bg-success">成功</span>';
+        } else if (isPending) {
+            statusBadge = '<span class="badge bg-info text-dark">等待中</span>';
+        } else if (isUnknown) {
+            statusBadge = '<span class="badge bg-warning text-dark">待核查</span>';
+        } else if (isSkipped) {
+            statusBadge = '<span class="badge bg-secondary">已跳过</span>';
+        }
 
         const matchModeLabelMap = {
             no_spec_match: '无规格',
@@ -2184,8 +2247,17 @@ function renderDashboardDeliveryLogs(logs) {
             two_spec_exact: '两组规格',
             blocked_no_rule: '无规则',
             blocked_no_spec_parsed: '缺少规格',
+            blocked_multiple_item_rules: '同商品多规则阻断',
             blocked_multiple_no_spec_rules: '多规则阻断',
-            blocked_rule_mode_mismatch: '模式不一致'
+            blocked_rule_mode_mismatch: '模式不一致',
+            deferred_external_only: '待外部授权',
+            deferred_manual_only: '仅手动跳过',
+            blocked_external_only_manual: '仅外部拦截',
+            blocked_manual_only_external: '仅手动拦截',
+            blocked_external_multi_quantity: '多件拦截',
+            blocked_order_status: '状态不可发',
+            blocked_needs_manual_review: '待核查锁定',
+            blacklist: '黑名单拦截'
         };
 
         const specModeLabelMap = {
@@ -2240,13 +2312,21 @@ function renderDashboardDeliveryLogs(logs) {
             ? `<div class="dashboard-delivery-rule" title="${escapeHtml(log.rule_keyword)}">${escapeHtml(log.rule_keyword)}</div>`
             : '<span class="text-muted">未命中规则</span>';
 
-        const channelText = log.channel === 'manual' ? '手动' : '自动';
-        const channelBadgeClass = log.channel === 'manual' ? 'dashboard-delivery-channel-manual' : 'dashboard-delivery-channel-auto';
+        const channelText = log.channel === 'manual'
+            ? '手动'
+            : (log.channel === 'external' ? '外部授权' : '自动');
+        const channelBadgeClass = log.channel === 'manual'
+            ? 'dashboard-delivery-channel-manual'
+            : (log.channel === 'external' ? 'dashboard-delivery-channel-external' : 'dashboard-delivery-channel-auto');
         const reasonText = isSuccess
             ? (log.reason || '发货成功')
-            : (isSkipped
-                ? (log.reason || '已跳过重复发货')
-                : (log.reason || '未知失败原因'));
+            : (isPending
+                ? (log.reason || '交付内容准备中，等待后续触发')
+                : (isUnknown
+                    ? (log.reason || '结果不确定，请先核对上游发卡状态')
+                    : (isSkipped
+                        ? (log.reason || '已跳过发货')
+                        : (log.reason || '未知失败原因'))));
 
         const tr = document.createElement('tr');
         tr.innerHTML = `
@@ -4479,10 +4559,11 @@ function buildAboutVncAccessPanel(runtimeStatus) {
                 </div>
                 <div class="account-diagnostics-vnc-url">${escapeHtml(vncUrl)}</div>
             </div>
-            <a class="account-diagnostics-vnc-button" href="${escapeHtml(vncUrl)}" target="_blank" rel="noopener">
+            ${sanitizeExternalUrl(vncUrl) ? `
+            <a class="account-diagnostics-vnc-button" href="${escapeHtml(sanitizeExternalUrl(vncUrl))}" target="_blank" rel="noopener noreferrer">
                 <i class="bi bi-box-arrow-up-right"></i>
                 打开远程桌面
-            </a>
+            </a>` : ''}
         </div>
     `;
 }
@@ -6211,9 +6292,9 @@ async function showCommentTemplates(accountId) {
                                 <p class="mb-0 text-muted small" style="white-space: pre-wrap; max-height: 60px; overflow: hidden;">${escapeHtml(template.content)}</p>
                             </div>
                             <div class="btn-group btn-group-sm ms-2">
-                                ${!template.is_active ? `<button class="btn btn-outline-success" onclick="activateCommentTemplate('${accountId}', ${template.id})" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
-                                <button class="btn btn-outline-primary" onclick="editCommentTemplate(${template.id}, '${escapeHtml(template.name)}', '${escapeHtml(template.content)}')" title="编辑"><i class="bi bi-pencil"></i></button>
-                                <button class="btn btn-outline-danger" onclick="deleteCommentTemplate('${accountId}', ${template.id})" title="删除"><i class="bi bi-trash"></i></button>
+                                ${!template.is_active ? `<button class="btn btn-outline-success" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="activateCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="使用此模板"><i class="bi bi-check-circle"></i></button>` : ''}
+                                <button class="btn btn-outline-primary" data-template-id="${escapeHtml(template.id)}" data-template-name="${escapeHtml(template.name)}" data-template-content="${escapeHtml(template.content)}" onclick="editCommentTemplate(Number(this.dataset.templateId), this.dataset.templateName, this.dataset.templateContent)" title="编辑"><i class="bi bi-pencil"></i></button>
+                                <button class="btn btn-outline-danger" data-account-id="${escapeHtml(accountId)}" data-template-id="${escapeHtml(template.id)}" onclick="deleteCommentTemplate(this.dataset.accountId, Number(this.dataset.templateId))" title="删除"><i class="bi bi-trash"></i></button>
                             </div>
                         </div>
                     </div>
@@ -6553,14 +6634,6 @@ async function activateCommentTemplate(accountId, templateId) {
     toggleLoading(false);
 }
 
-// HTML转义函数
-function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 // 跳转到自动回复页面并选择指定账号
 function goToAutoReply(accountId) {
     // 切换到自动回复页面
@@ -6629,6 +6702,7 @@ async function checkAuth() {
     }
 
     // 检查是否为管理员，显示管理员菜单和功能
+    window._isAdminUser = result.is_admin === true;
     if (result.is_admin === true) {
         const adminMenuSection = document.getElementById('adminMenuSection');
         if (adminMenuSection) {
@@ -7050,8 +7124,14 @@ async function clearDefaultReplyRecords(accountId) {
 
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
+let _aiConfigInitialSnapshot = '';
 let aiTestItemsMap = new Map();
 let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+
+function _parseSafeInt(value, fallback) {
+    const parsed = parseInt(value, 10);
+    return Number.isFinite(parsed) ? parsed : fallback;
+}
 
 function parseBargainConfigState(raw) {
     const fallback = { mode: 'all_except_disabled', items: {} };
@@ -7433,12 +7513,22 @@ async function loadAITestItems(accountId, loadVersion) {
     onTestItemSelectChange();
 }
 
-function collectAIReplyFormSettings() {
+// 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
+function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
-    let modelName = document.getElementById('aiModelName')?.value || '';
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    let modelName = modelSelect ? modelSelect.value : '';
+
     if (modelName === 'custom') {
-        modelName = (document.getElementById('customModelName')?.value || '').trim();
+        const customModelName = (customModelInput?.value || '').trim();
+        if (validateCustomModel && !customModelName) {
+            showToast('请输入自定义模型名称', 'warning');
+            return null;
+        }
+        modelName = customModelName;
     }
+
     const promptsObj = {};
     const priceVal = (document.getElementById('promptPrice')?.value || '').trim();
     const techVal = (document.getElementById('promptTech')?.value || '').trim();
@@ -7448,19 +7538,15 @@ function collectAIReplyFormSettings() {
     if (defaultVal) promptsObj.default = defaultVal;
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
 
-    const parsedPct = parseInt(document.getElementById('maxDiscountPercent')?.value, 10);
-    const parsedAmt = parseInt(document.getElementById('maxDiscountAmount')?.value, 10);
-    const parsedRounds = parseInt(document.getElementById('maxBargainRounds')?.value, 10);
-
     return {
         ai_enabled: enabled,
         model_name: modelName,
         api_key: document.getElementById('aiApiKey')?.value || '',
-        base_url: document.getElementById('aiBaseUrl')?.value || '',
+        base_url: (document.getElementById('aiBaseUrl')?.value || '').trim(),
         api_type: document.getElementById('aiApiType')?.value || '',
-        max_discount_percent: Number.isFinite(parsedPct) ? parsedPct : 10,
-        max_discount_amount: Number.isFinite(parsedAmt) ? parsedAmt : 100,
-        max_bargain_rounds: Number.isFinite(parsedRounds) ? parsedRounds : 3,
+        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent')?.value, 10),
+        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount')?.value, 100),
+        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds')?.value, 3),
         custom_prompts: customPromptsJson,
         bargain_config: JSON.stringify({
             mode: aiBargainConfigState.mode || 'all_except_disabled',
@@ -7532,7 +7618,7 @@ async function configAIReply(accountId) {
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
 
-    // 重置测试结果区域
+    // 重置测试结果区域，避免串号显示
     const testResult = document.getElementById('testResult');
     const testReplyContent = document.getElementById('testReplyContent');
     const testContextDetails = document.getElementById('testContextDetails');
@@ -7541,6 +7627,10 @@ async function configAIReply(accountId) {
     if (testReplyContent) testReplyContent.textContent = '';
     if (testContextDetails) testContextDetails.style.display = 'none';
     if (testItemContextResult) testItemContextResult.textContent = '';
+
+    // 记录打开弹窗时的已保存配置快照，用于测试成功后提醒保存未落库修改
+    const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
+    _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
 
     // 更新状态提示、端点预览、议价区显隐并加载预设与商品
     toggleAIReplySettings();
@@ -7562,42 +7652,64 @@ async function configAIReply(accountId) {
     }
 }
 
-// 更新API请求地址预览
+// 更新API请求地址预览（与后端 URL 归一化规则保持一致）
 function updateApiUrlPreview() {
-    const baseUrl = (document.getElementById('aiBaseUrl').value || '').replace(/\/+$/, '');
+    const rawUrl = (document.getElementById('aiBaseUrl').value || '').trim();
     const apiType = document.getElementById('aiApiType').value;
     const preview = document.getElementById('apiUrlPreview');
-    if (!preview || !baseUrl) {
+    if (!preview || !rawUrl) {
         if (preview) preview.textContent = '';
         return;
     }
 
-    const pathMap = {
-        'openai':           '/v1/chat/completions',
-        'openai_responses': '/v1/responses',
-        'anthropic':        '/v1/messages',
+    const qIdx = rawUrl.indexOf('?');
+    const baseWithoutQuery = (qIdx >= 0 ? rawUrl.slice(0, qIdx) : rawUrl).replace(/\/+$/, '');
+    const querySuffix = qIdx >= 0 ? rawUrl.slice(qIdx) : '';
+
+    // 自动识别 DashScope 应用模式（/apps/{app_id}）
+    if (!apiType && baseWithoutQuery.includes('dashscope.aliyuncs.com') && baseWithoutQuery.includes('/apps/')) {
+        const appId = baseWithoutQuery.split('/apps/').pop().split('/')[0];
+        if (appId) {
+            preview.textContent = `请求端点预览: https://dashscope.aliyuncs.com/api/v1/apps/${appId}/completion`;
+            return;
+        }
+    }
+
+    const suffixMap = {
+        'openai':           '/chat/completions',
+        'openai_responses': '/responses',
+        'anthropic':        '/messages',
         'azure_openai':     '/chat/completions',
-        'ollama':           '/v1/chat/completions',
+        'ollama':           '/chat/completions',
         'gemini':           '',
     };
 
-    let path = pathMap[apiType];
-    if (path === undefined) {
+    let suffix = suffixMap[apiType];
+    if (suffix === undefined) {
         // 自动识别 — 默认 chat/completions
-        path = '/v1/chat/completions';
+        suffix = '/chat/completions';
     }
 
-    if (!path) {
+    if (!suffix) {
         // Gemini 地址格式特殊，不追加路径
-        preview.textContent = '请求端点预览: ' + baseUrl;
+        preview.textContent = '请求端点预览: ' + rawUrl;
     } else if (apiType === 'azure_openai') {
         // Azure 不自动加 /v1
-        const url = baseUrl.includes('/chat/completions') ? baseUrl : baseUrl + path;
+        const url = baseWithoutQuery.toLowerCase().includes('/chat/completions')
+            ? baseWithoutQuery + querySuffix
+            : baseWithoutQuery + suffix + querySuffix;
         preview.textContent = '请求端点预览: ' + url;
     } else {
-        const base = baseUrl.endsWith('/v1') ? baseUrl : baseUrl + '/v1';
-        const suffix = path.replace('/v1', '');
-        preview.textContent = '请求端点预览: ' + base + suffix;
+        const lowerBase = baseWithoutQuery.toLowerCase();
+        let finalBase;
+        if (lowerBase.endsWith(suffix)) {
+            finalBase = baseWithoutQuery;
+        } else if (/\/v\d+$/i.test(baseWithoutQuery)) {
+            finalBase = baseWithoutQuery + suffix;
+        } else {
+            finalBase = baseWithoutQuery + '/v1' + suffix;
+        }
+        preview.textContent = '请求端点预览: ' + finalBase + querySuffix;
     }
 }
 
@@ -7625,7 +7737,10 @@ function toggleAIReplySettings() {
 async function saveAIReplyConfig() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
-    const settings = collectAIReplyFormSettings();
+    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!settings) {
+        return;
+    }
 
     if (!settings.model_name) {
         showToast('请选择或输入自定义模型名称', 'warning');
@@ -7647,6 +7762,7 @@ async function saveAIReplyConfig() {
     });
 
     if (response.ok) {
+        _aiConfigInitialSnapshot = JSON.stringify(settings);
         const pauseResponse = await fetch(`${apiBase}/cookies/${encodeURIComponent(accountId)}/ai-manual-pause`, {
             method:'PUT',headers:{'Content-Type':'application/json','Authorization':`Bearer ${authToken}`},
             body:JSON.stringify({enabled:document.getElementById('aiManualPauseEnabled').checked,minutes:Number(document.getElementById('aiManualPauseMinutes').value)})
@@ -7669,20 +7785,59 @@ async function saveAIReplyConfig() {
     }
 }
 
-// 测试AI回复（直接使用当前弹窗配置，无需先启用或先保存）
+// 从响应体中提取可读错误详情（兼容 FastAPI JSON detail 与纯文本）
+async function _extractErrorMessage(response) {
+    const rawText = await response.text();
+    if (!rawText) {
+        return `请求失败（HTTP ${response.status}）`;
+    }
+    try {
+        const parsed = JSON.parse(rawText);
+        if (parsed && typeof parsed.detail === 'string' && parsed.detail.trim()) {
+            return parsed.detail.trim();
+        }
+        if (parsed && typeof parsed.message === 'string' && parsed.message.trim()) {
+            return parsed.message.trim();
+        }
+    } catch (_) {
+        // 非 JSON 响应直接退回原文
+    }
+    return rawText.trim();
+}
+
+// 测试AI回复（直接使用当前弹窗未保存表单参数进行内存态试跑，无需先启用或先保存）
 async function testAIReply() {
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
-    if (testBtn) { testBtn.disabled = true; testBtn.textContent = '测试中...'; }
+    if (testBtn) {
+        testBtn.disabled = true;
+        testBtn.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>测试中...';
+    }
+
+    const testResult = document.getElementById('testResult');
+    const testResultAlert = document.getElementById('testResultAlert') || (testResult ? testResult.querySelector('.alert') : null);
+    const testReplyContent = document.getElementById('testReplyContent');
+    const testContextDetails = document.getElementById('testContextDetails');
+    const testItemContextResult = document.getElementById('testItemContextResult');
+
+    const setAlertVariant = (variant) => {
+        if (!testResultAlert) return;
+        testResultAlert.classList.remove('alert-info', 'alert-success', 'alert-danger');
+        testResultAlert.classList.add(variant);
+    };
 
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
     const testMessage = document.getElementById('testMessage').value.trim();
     const selectedItemId = document.getElementById('testItemSelect')?.value || '__custom__';
-    const draftSettings = collectAIReplyFormSettings();
 
     if (!testMessage) {
         showToast('请输入测试消息', 'warning');
+        return;
+    }
+
+    const draftSettings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!draftSettings) {
         return;
     }
     if (!draftSettings.model_name) {
@@ -7719,12 +7874,9 @@ async function testAIReply() {
     }
 
     // 显示加载状态
-    const testResult = document.getElementById('testResult');
-    const testReplyContent = document.getElementById('testReplyContent');
-    const testContextDetails = document.getElementById('testContextDetails');
-    const testItemContextResult = document.getElementById('testItemContextResult');
-    testResult.style.display = 'block';
-    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split"></i> 正在生成AI回复...';
+    setAlertVariant('alert-info');
+    if (testResult) testResult.style.display = 'block';
+    if (testReplyContent) testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
     if (testContextDetails) testContextDetails.style.display = 'none';
     if (testItemContextResult) testItemContextResult.textContent = '';
 
@@ -7740,27 +7892,50 @@ async function testAIReply() {
 
     if (response.ok) {
         const result = await response.json();
-        testReplyContent.textContent = result.reply || '';
+        setAlertVariant('alert-success');
+        testReplyContent.textContent = '';
+
+        const replyNode = document.createElement('div');
+        replyNode.style.whiteSpace = 'pre-wrap';
+        replyNode.textContent = result.reply == null ? '' : String(result.reply);
+        testReplyContent.appendChild(replyNode);
+
         if (result.item_context && testContextDetails && testItemContextResult) {
             testItemContextResult.textContent = result.item_context;
             testContextDetails.style.display = 'block';
         }
-        showToast('AI回复测试成功', 'success');
+
+        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(draftSettings) !== _aiConfigInitialSnapshot;
+        if (hasUnsavedChanges) {
+            const unsavedHint = document.createElement('div');
+            unsavedHint.className = 'small text-muted mt-2 pt-2 border-top';
+            unsavedHint.textContent = '提示：当前表单有未保存修改，测试满意后请点击右下角「保存配置」生效。';
+            testReplyContent.appendChild(unsavedHint);
+        }
+        showToast(hasUnsavedChanges ? 'AI回复测试成功（别忘了点「保存配置」生效）' : 'AI回复测试成功', 'success');
     } else {
-        let errorMsg = await response.text();
-        try {
-            const errJson = JSON.parse(errorMsg);
-            if (errJson && errJson.detail) errorMsg = errJson.detail;
-        } catch (e) {}
-        testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(errorMsg)}</span>`;
-        showToast(`测试失败: ${errorMsg}`, 'danger');
+        const errorMessage = await _extractErrorMessage(response);
+        setAlertVariant('alert-danger');
+        testReplyContent.textContent = '';
+        const errSpan = document.createElement('span');
+        errSpan.className = 'text-danger';
+        errSpan.textContent = `测试失败：${errorMessage}`;
+        testReplyContent.appendChild(errSpan);
+        showToast(`测试失败：${errorMessage}`, 'danger');
     }
 
     } catch (error) {
     console.error('测试AI回复失败:', error);
-    const testReplyContent = document.getElementById('testReplyContent');
-    testReplyContent.innerHTML = `<span class="text-danger">测试失败: ${escapeHtml(error.message || '未知错误')}</span>`;
-    showToast('测试AI回复失败', 'danger');
+    setAlertVariant('alert-danger');
+    if (testResult) testResult.style.display = 'block';
+    if (testReplyContent) {
+        testReplyContent.textContent = '';
+        const errSpan = document.createElement('span');
+        errSpan.className = 'text-danger';
+        errSpan.textContent = `测试失败：${error.message || '网络请求异常'}`;
+        testReplyContent.appendChild(errSpan);
+    }
+    showToast(`测试AI回复失败：${error.message || '网络请求异常'}`, 'danger');
     } finally {
     if (testBtn) {
         testBtn.disabled = false;
@@ -9770,6 +9945,7 @@ function clearAddCardForm() {
     setElementValue('apiHeaders', '');
     setElementValue('apiParams', '');
     setElementValue('apiTimeout', '10');
+    setElementValue('apiStrictResponse', false);
     setElementValue('yifanUserId', '');
     setElementValue('yifanUserKey', '');
     setElementValue('yifanGoodsId', '');
@@ -9864,7 +10040,8 @@ async function saveCard() {
             method: document.getElementById('apiMethod').value,
             timeout: parseInt(document.getElementById('apiTimeout').value),
             headers: headers,
-            params: params
+            params: params,
+            strict_response: Boolean(document.getElementById('apiStrictResponse')?.checked)
         };
         break;
         case 'yifan_api':
@@ -9981,8 +10158,22 @@ async function loadDeliveryRules() {
 
     if (response.ok) {
         const rules = await response.json();
+        const renderSeq = (window._deliveryRulesRenderSeq || 0) + 1;
+        window._deliveryRulesRenderSeq = renderSeq;
+
+        // 立即渲染规则列表，不阻塞在全量商品拉取上
         renderDeliveryRulesList(rules);
         updateDeliveryStats(rules);
+
+        // 仅当存在绑定商品的规则时，异步刷新标题映射并回填显示
+        const hasBoundItems = Array.isArray(rules) && rules.some(rule => String(rule.item_id || '').trim());
+        if (hasBoundItems) {
+            loadItemTitleMap({ forceRefresh: true }).then(updated => {
+                if (updated && window._deliveryRulesRenderSeq === renderSeq) {
+                    renderDeliveryRulesList(rules);
+                }
+            });
+        }
 
         // 同时加载卡券列表用于下拉选择
         loadCardsForSelect();
@@ -10002,7 +10193,7 @@ function renderDeliveryRulesList(rules) {
     if (rules.length === 0) {
     tbody.innerHTML = `
         <tr>
-        <td colspan="7" class="text-center py-4 text-muted">
+        <td colspan="6" class="text-center py-4 text-muted">
             <i class="bi bi-truck fs-1 d-block mb-3"></i>
             <h5>暂无发货规则</h5>
             <p class="mb-0">点击"添加规则"开始配置自动发货规则</p>
@@ -10021,6 +10212,15 @@ function renderDeliveryRulesList(rules) {
     const statusBadge = rule.enabled ?
         '<span class="badge bg-success">启用</span>' :
         '<span class="badge bg-secondary">禁用</span>';
+
+    // 触发模式标签
+    const triggerMode = String(rule.trigger_mode || 'auto').toLowerCase();
+    let triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-auto">自动发货</span>';
+    if (triggerMode === 'manual_only') {
+        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-manual">仅手动</span>';
+    } else if (triggerMode === 'external_only') {
+        triggerModeBadge = '<span class="badge delivery-trigger-badge delivery-trigger-badge-external">仅外部授权</span>';
+    }
 
     // 卡券类型标签
     let cardTypeBadge = '<span class="badge bg-secondary">未知</span>';
@@ -10044,27 +10244,41 @@ function renderDeliveryRulesList(rules) {
         }
     }
 
+    const specDetailsHtml = (rule.is_multi_spec && rule.spec_name && rule.spec_value)
+        ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
+        : '';
+
+    const keywordText = String(rule.keyword || '').trim();
+    const boundItems = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
+    const titleMap = window._itemTitleMap || {};
+    const boundBadges = boundItems.map(id => {
+        const title = titleMap[id];
+        const label = title ? (title.length > 18 ? title.slice(0, 18) + '…' : title) : id;
+        return `<span class="badge bg-light text-dark border me-1 mb-1" title="商品 ${escapeHtml(id)}${title ? ' · ' + escapeHtml(title) : ''}">${escapeHtml(label)}</span>`;
+    }).join('');
+    const boundItemsHtml = boundBadges ? `<div class="${keywordText ? 'mt-1' : ''}">${boundBadges}</div>` : '';
+
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${rule.keyword}</div>
-        ${rule.description ? `<small class="text-muted">${rule.description}</small>` : ''}
+        ${keywordText ? `<div class="fw-bold">${escapeHtml(keywordText)}</div>` : '<div class="text-muted small">仅按绑定商品匹配</div>'}
+        ${boundItemsHtml}
+        ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
         </td>
         <td>
         <div>
-            <span class="badge bg-primary">${rule.card_name || '未知卡券'}</span>
-            ${rule.is_multi_spec && rule.spec_name && rule.spec_value ?
-            `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${rule.spec_name}: ${rule.spec_value}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${rule.spec_name_2}: ${rule.spec_value_2}` : ''}</small>` :
-            ''}
+            <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
+            ${cardTypeBadge}
+            ${specDetailsHtml}
         </div>
         </td>
-        <td>${cardTypeBadge}</td>
+        <td class="text-nowrap">${triggerModeBadge}</td>
         <!-- 隐藏发货数量列 -->
         <!-- <td><span class="badge bg-info">${rule.delivery_count || 1}</span></td> -->
-        <td>${statusBadge}</td>
-        <td>
+        <td class="text-nowrap">${statusBadge}</td>
+        <td class="text-nowrap">
         <span class="badge bg-warning">${rule.delivery_times || 0}</span>
         </td>
-        <td>
+        <td class="text-nowrap">
         <div class="btn-group" role="group">
             <button class="btn btn-sm btn-outline-primary" onclick="editDeliveryRule(${rule.id})" title="编辑">
             <i class="bi bi-pencil"></i>
@@ -10117,10 +10331,252 @@ async function refreshTodayDeliveryCount() {
     }
 }
 
+// 更新触发模式说明文案
+function updateDeliveryTriggerModeHint(selectId, hintId) {
+    const selectEl = document.getElementById(selectId);
+    const hintEl = document.getElementById(hintId);
+    if (!selectEl || !hintEl) return;
+    const mode = selectEl.value || 'auto';
+    if (mode === 'manual_only') {
+        hintEl.textContent = '付款事件命中后静默跳过（不调卡券、不记失败、不告警），仅允许在后台手动触发发货。';
+    } else if (mode === 'external_only') {
+        hintEl.textContent = '付款事件静默跳过并等待外部触发，同时严格拦截后台普通手动发货且不回退其他规则；第一期仅支持单件订单。';
+    } else {
+        hintEl.textContent = '付款成功后自动匹配并立即发货，也支持后台手动补发。';
+    }
+}
+
+// 获取商品列表与标题映射（短时缓存 + 并发去重，供发货规则列表和绑定商品选择器复用）
+async function fetchDeliveryItemsCached(options = {}) {
+    const forceRefresh = Boolean(options.forceRefresh);
+    const ttlMs = 15000;
+    const tokenKey = String(authToken || '');
+    const cache = window._deliveryItemsCache || {
+        token: '',
+        items: null,
+        titleMap: {},
+        fetchedAt: 0,
+        promise: null,
+    };
+    window._deliveryItemsCache = cache;
+
+    if (cache.token !== tokenKey) {
+        cache.token = tokenKey;
+        cache.items = null;
+        cache.titleMap = {};
+        cache.fetchedAt = 0;
+        cache.promise = null;
+        window._itemTitleMap = {};
+    }
+
+    if (!forceRefresh && Array.isArray(cache.items) && (Date.now() - cache.fetchedAt) < ttlMs) {
+        return { items: cache.items, titleMap: cache.titleMap, ok: true };
+    }
+
+    if (cache.promise) {
+        return cache.promise;
+    }
+
+    const requestToken = tokenKey;
+    const reqPromise = (async () => {
+        try {
+            const response = await fetch(`${apiBase}/items`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (!response.ok) {
+                return { items: cache.items || [], titleMap: cache.titleMap || {}, ok: false };
+            }
+            const data = await response.json();
+            const rawItems = Array.isArray(data.items) ? data.items : [];
+            const seenIds = new Set();
+            const normalizedItems = [];
+            const titleMap = {};
+            for (const item of rawItems) {
+                const id = String(item.item_id || '').trim();
+                if (!id || seenIds.has(id)) continue;
+                seenIds.add(id);
+                const title = String(item.item_title || '').trim();
+                normalizedItems.push({ id, title });
+                titleMap[id] = title;
+            }
+            if (cache.token === requestToken) {
+                cache.items = normalizedItems;
+                cache.titleMap = titleMap;
+                cache.fetchedAt = Date.now();
+                window._itemTitleMap = titleMap;
+            }
+            return { items: normalizedItems, titleMap, ok: true };
+        } catch (e) {
+            console.error('加载商品列表失败:', e);
+            return { items: cache.items || [], titleMap: cache.titleMap || {}, ok: false };
+        } finally {
+            if (cache.promise === reqPromise) {
+                cache.promise = null;
+            }
+        }
+    })();
+
+    cache.promise = reqPromise;
+    return reqPromise;
+}
+
+// 加载商品标题映射（用于发货规则列表显示绑定商品的标题）
+async function loadItemTitleMap(options = {}) {
+    const result = await fetchDeliveryItemsCached(options);
+    return Boolean(result && result.ok);
+}
+
+// 获取绑定商品选择器中已勾选的商品ID列表
+function getSelectedBoundItemIds(containerId) {
+    const container = document.getElementById(containerId);
+    if (!container) return [];
+    const checkboxes = container.querySelectorAll('input[type="checkbox"]:checked');
+    if (checkboxes.length > 0 || container.tagName !== 'SELECT') {
+        return Array.from(checkboxes).map(cb => String(cb.value || '').trim()).filter(Boolean);
+    }
+    return Array.from(container.selectedOptions || []).map(o => String(o.value || '').trim()).filter(Boolean);
+}
+
+// 按搜索词过滤绑定商品复选框列表（通过隐藏外层选项容器兼容所有浏览器，不清空已勾选状态）
+function filterBoundItems(containerId, searchId) {
+    const container = document.getElementById(containerId);
+    const search = document.getElementById(searchId);
+    if (!container) return;
+    const q = (search ? search.value : '').trim().toLowerCase();
+    const rows = Array.from(container.querySelectorAll('.bound-item-option'));
+    let visibleCount = 0;
+    rows.forEach(row => {
+        const text = row.dataset.searchText || (row.textContent || '').toLowerCase();
+        const matched = !q || text.includes(q);
+        row.classList.toggle('d-none', !matched);
+        if (matched) visibleCount += 1;
+    });
+    const emptyEl = container.querySelector('.bound-item-empty');
+    if (emptyEl) {
+        if (rows.length === 0) {
+            emptyEl.textContent = '暂无可选商品';
+            emptyEl.classList.remove('d-none');
+        } else if (visibleCount === 0) {
+            emptyEl.textContent = '未找到匹配商品';
+            emptyEl.classList.remove('d-none');
+        } else {
+            emptyEl.classList.add('d-none');
+        }
+    }
+    updateBoundItemCount(containerId);
+}
+
+// 刷新已选商品计数（count 元素 id 约定为 containerId + 'Count'）
+function updateBoundItemCount(containerId) {
+    const countEl = document.getElementById(containerId + 'Count');
+    if (!countEl) return;
+    const count = getSelectedBoundItemIds(containerId).length;
+    countEl.textContent = `已选 ${count}`;
+    countEl.classList.toggle('bg-primary', count > 0);
+    countEl.classList.toggle('bg-secondary', count === 0);
+}
+
+// 渲染单个绑定商品复选框项
+function createBoundItemOptionNode(containerId, itemId, labelText, isSelected) {
+    const label = document.createElement('label');
+    label.className = 'bound-item-option' + (isSelected ? ' is-selected' : '');
+    label.setAttribute('role', 'option');
+    label.setAttribute('aria-selected', isSelected ? 'true' : 'false');
+    label.dataset.itemId = itemId;
+    label.dataset.searchText = `${labelText} ${itemId}`.toLowerCase();
+
+    const checkbox = document.createElement('input');
+    checkbox.type = 'checkbox';
+    checkbox.className = 'form-check-input';
+    checkbox.value = itemId;
+    checkbox.checked = isSelected;
+    checkbox.addEventListener('change', () => {
+        label.classList.toggle('is-selected', checkbox.checked);
+        label.setAttribute('aria-selected', checkbox.checked ? 'true' : 'false');
+        updateBoundItemCount(containerId);
+    });
+
+    const textSpan = document.createElement('span');
+    textSpan.className = 'bound-item-option-text';
+    textSpan.textContent = labelText;
+
+    label.appendChild(checkbox);
+    label.appendChild(textSpan);
+    return label;
+}
+
+// 加载商品列表用于绑定商品复选框选择器
+async function loadItemsForSelect(containerId, selectedItemIds) {
+    const container = document.getElementById(containerId);
+    if (!container) return;
+
+    const searchId = containerId + 'Search';
+    const searchEl = document.getElementById(searchId);
+    if (searchEl) searchEl.value = '';
+
+    const loadSeq = String((parseInt(container.dataset.loadSeq || '0', 10) || 0) + 1);
+    container.dataset.loadSeq = loadSeq;
+
+    const normalizedSelected = Array.isArray(selectedItemIds)
+        ? Array.from(new Set(selectedItemIds.map(x => String(x || '').trim()).filter(Boolean)))
+        : [];
+    const selectedSet = new Set(normalizedSelected);
+
+    container.innerHTML = '<div class="bound-item-empty">正在加载商品列表…</div>';
+    updateBoundItemCount(containerId);
+
+    const { items } = await fetchDeliveryItemsCached();
+    if (container.dataset.loadSeq !== loadSeq) return;
+
+    container.innerHTML = '';
+    const seenIds = new Set();
+    const selectedNodes = [];
+    const unselectedNodes = [];
+
+    (Array.isArray(items) ? items : []).forEach(item => {
+        const itemId = String(item.id || '').trim();
+        if (!itemId || seenIds.has(itemId)) return;
+        seenIds.add(itemId);
+        const title = String(item.title || '').trim();
+        const labelText = title ? `${title}（${itemId}）` : itemId;
+        const isSelected = selectedSet.has(itemId);
+        const node = createBoundItemOptionNode(containerId, itemId, labelText, isSelected);
+        if (isSelected) {
+            selectedNodes.push(node);
+        } else {
+            unselectedNodes.push(node);
+        }
+    });
+
+    // 保留已绑定但当前未在在售列表中的商品ID（如已下架/已售出或列表加载失败），避免编辑保存时静默丢失
+    normalizedSelected.forEach(itemId => {
+        if (seenIds.has(itemId)) return;
+        seenIds.add(itemId);
+        selectedNodes.push(
+            createBoundItemOptionNode(containerId, itemId, `${itemId}（当前未在在售列表）`, true)
+        );
+    });
+
+    const fragment = document.createDocumentFragment();
+    selectedNodes.forEach(node => fragment.appendChild(node));
+    unselectedNodes.forEach(node => fragment.appendChild(node));
+
+    const emptyEl = document.createElement('div');
+    emptyEl.className = 'bound-item-empty d-none';
+    fragment.appendChild(emptyEl);
+
+    container.appendChild(fragment);
+    filterBoundItems(containerId, searchId);
+}
+
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
+    const modeEl = document.getElementById('ruleTriggerMode');
+    if (modeEl) modeEl.value = 'auto';
+    updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
     loadCardsForSelect(); // 加载卡券选项
+    loadItemsForSelect('boundItem', []); // 加载商品多选列表
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
 }
@@ -10191,14 +10647,16 @@ async function loadCardsForSelect() {
 // 保存发货规则
 async function saveDeliveryRule() {
     try {
-    const keyword = document.getElementById('productKeyword').value;
+    const keyword = document.getElementById('productKeyword').value.trim();
     const cardId = document.getElementById('selectedCard').value;
     const deliveryCount = document.getElementById('deliveryCount').value || 1;
     const enabled = document.getElementById('ruleEnabled').checked;
+    const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
+    const itemIds = getSelectedBoundItemIds('boundItem');
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    if ((!keyword && itemIds.length === 0) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
         return;
     }
 
@@ -10207,7 +10665,9 @@ async function saveDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
-        description: description
+        trigger_mode: triggerMode,
+        description: description,
+        item_id: itemIds
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10281,6 +10741,8 @@ async function editCard(cardId) {
         document.getElementById('editApiTimeout').value = card.api_config.timeout || 10;
         document.getElementById('editApiHeaders').value = _fmtJsonField(card.api_config.headers);
         document.getElementById('editApiParams').value = _fmtJsonField(card.api_config.params);
+        const editStrictEl = document.getElementById('editApiStrictResponse');
+        if (editStrictEl) editStrictEl.checked = Boolean(card.api_config.strict_response);
         } else if (card.type === 'yifan_api' && card.api_config) {
         document.getElementById('editYifanUserId').value = card.api_config.user_id || '';
         document.getElementById('editYifanUserKey').value = card.api_config.user_key || '';
@@ -10461,7 +10923,8 @@ async function updateCard() {
             method: document.getElementById('editApiMethod').value,
             timeout: parseInt(document.getElementById('editApiTimeout').value) || 10,
             headers: headers,
-            params: params
+            params: params,
+            strict_response: Boolean(document.getElementById('editApiStrictResponse')?.checked)
         });
         break;
         case 'yifan_api':
@@ -10615,14 +11078,25 @@ async function editDeliveryRule(ruleId) {
 
         // 填充编辑表单
         document.getElementById('editRuleId').value = rule.id;
-        document.getElementById('editProductKeyword').value = rule.keyword;
+        document.getElementById('editProductKeyword').value = rule.keyword || '';
         document.getElementById('editDeliveryCount').value = rule.delivery_count || 1;
         document.getElementById('editRuleEnabled').checked = rule.enabled;
+        const editModeEl = document.getElementById('editRuleTriggerMode');
+        if (editModeEl) {
+            editModeEl.value = rule.trigger_mode || 'auto';
+            updateDeliveryTriggerModeHint('editRuleTriggerMode', 'editRuleTriggerModeHint');
+        }
         document.getElementById('editRuleDescription').value = rule.description || '';
 
         // 加载卡券选项并设置当前选中的卡券
         await loadCardsForEditSelect();
         document.getElementById('editSelectedCard').value = rule.card_id;
+
+        // 加载商品多选列表并回填已绑定的商品（先重置搜索词避免残留上次过滤状态）
+        const editSearchEl = document.getElementById('editBoundItemSearch');
+        if (editSearchEl) editSearchEl.value = '';
+        const boundIds = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
+        await loadItemsForSelect('editBoundItem', boundIds);
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editDeliveryRuleModal'));
@@ -10703,14 +11177,16 @@ async function loadCardsForEditSelect() {
 async function updateDeliveryRule() {
     try {
     const ruleId = document.getElementById('editRuleId').value;
-    const keyword = document.getElementById('editProductKeyword').value;
+    const keyword = document.getElementById('editProductKeyword').value.trim();
     const cardId = document.getElementById('editSelectedCard').value;
     const deliveryCount = document.getElementById('editDeliveryCount').value || 1;
     const enabled = document.getElementById('editRuleEnabled').checked;
+    const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
+    const itemIds = getSelectedBoundItemIds('editBoundItem');
 
-    if (!keyword || !cardId) {
-        showToast('请填写必填字段', 'warning');
+    if ((!keyword && itemIds.length === 0) || !cardId) {
+        showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
         return;
     }
 
@@ -10719,7 +11195,9 @@ async function updateDeliveryRule() {
         card_id: parseInt(cardId),
         delivery_count: parseInt(deliveryCount),
         enabled: enabled,
-        description: description
+        trigger_mode: triggerMode,
+        description: description,
+        item_id: itemIds
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {
@@ -10772,6 +11250,317 @@ async function deleteDeliveryRule(ruleId) {
         console.error('删除发货规则失败:', error);
         showToast('删除发货规则失败', 'danger');
     }
+    }
+}
+
+// ================================
+// 【外部授权 API Token 与外部发货待核查管理】
+// ================================
+
+function _getExternalTokenTableBodies() {
+    return [
+        document.getElementById('externalApiTokensTableBody'),
+        document.getElementById('systemSettingsExternalTokensTableBody')
+    ].filter(Boolean);
+}
+
+async function loadExternalApiTokens() {
+    const tbodies = _getExternalTokenTableBodies();
+    if (!tbodies.length) return;
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) {
+            tbodies.forEach(tb => {
+                tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+            });
+            return;
+        }
+        const data = await response.json();
+        const tokens = Array.isArray(data.tokens) ? data.tokens : [];
+        renderExternalApiTokens(tokens);
+    } catch (error) {
+        console.error('加载外部 API Token 失败:', error);
+        tbodies.forEach(tb => {
+            tb.innerHTML = '<tr><td colspan="5" class="text-center text-danger py-3">加载外部 API Token 失败</td></tr>';
+        });
+    }
+}
+
+function renderExternalApiTokens(tokens) {
+    const tbodies = _getExternalTokenTableBodies();
+    if (!tbodies.length) return;
+    if (!tokens.length) {
+        const emptyHtml = '<tr><td colspan="5" class="text-center text-muted py-3">暂无外部 API Token，点击右上角“新建 Token”创建</td></tr>';
+        tbodies.forEach(tb => { tb.innerHTML = emptyHtml; });
+        return;
+    }
+    const rowsHtml = tokens.map(token => {
+        const isActive = token.status === 'active';
+        const statusBadge = isActive
+            ? '<span class="badge bg-success">生效中</span>'
+            : '<span class="badge bg-secondary">已吊销</span>';
+        const scopesHtml = (token.scopes || []).map(scope =>
+            `<span class="badge external-scope-badge me-1 mb-1">${escapeHtml(scope)}</span>`
+        ).join('');
+        const lastUsed = token.last_used_at ? escapeHtml(formatDateTime(token.last_used_at)) : '<span class="text-muted">未使用</span>';
+        const actionsHtml = isActive
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="revokeExternalApiToken(${Number(token.id) || 0})" title="吊销后立即失效">吊销</button>`
+            : `<button class="btn btn-sm btn-outline-danger text-nowrap" onclick="deleteExternalApiToken(${Number(token.id) || 0})" title="删除记录">删除</button>`;
+        return `
+            <tr>
+                <td>
+                    <div class="fw-semibold">${escapeHtml(token.name || '')}</div>
+                    <small class="text-muted font-monospace">${escapeHtml(token.token_prefix || '')}...</small>
+                </td>
+                <td>${scopesHtml}</td>
+                <td class="text-nowrap">${statusBadge}</td>
+                <td class="text-nowrap"><small>${lastUsed}</small></td>
+                <td class="text-nowrap">${actionsHtml}</td>
+            </tr>
+        `;
+    }).join('');
+    tbodies.forEach(tb => { tb.innerHTML = rowsHtml; });
+}
+
+function showCreateExternalTokenModal(defaultScopes) {
+    const form = document.getElementById('createExternalTokenForm');
+    if (form) form.reset();
+    const selectedSet = new Set(
+        Array.isArray(defaultScopes) && defaultScopes.length
+            ? defaultScopes
+            : ['orders:deliver', 'orders:read']
+    );
+    const scopeCheckboxes = [
+        ['externalTokenScopeDeliver', 'orders:deliver'],
+        ['externalTokenScopeRead', 'orders:read'],
+        ['externalTokenScopePublish', 'products:publish'],
+        ['externalTokenScopeProductsRead', 'products:read'],
+        ['externalTokenScopeAccountsRead', 'accounts:read'],
+        ['externalTokenScopeCardsRead', 'cards:read'],
+        ['externalTokenScopeCardsWrite', 'cards:write'],
+        ['externalTokenScopeDeliveryRead', 'delivery:read'],
+        ['externalTokenScopeDeliveryWrite', 'delivery:write'],
+        ['externalTokenScopeMessagesRead', 'messages:read'],
+        ['externalTokenScopeMessagesStream', 'messages:stream'],
+        ['externalTokenScopeMessagesSend', 'messages:send']
+    ];
+    scopeCheckboxes.forEach(([elId, scopeVal]) => {
+        const el = document.getElementById(elId);
+        if (el) el.checked = selectedSet.has(scopeVal);
+    });
+    const createdBox = document.getElementById('createdExternalTokenBox');
+    if (createdBox) createdBox.style.display = 'none';
+    const createdVal = document.getElementById('createdExternalTokenValue');
+    if (createdVal) createdVal.value = '';
+    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
+    if (submitBtn) submitBtn.disabled = false;
+    const modal = new bootstrap.Modal(document.getElementById('createExternalTokenModal'));
+    modal.show();
+}
+
+async function createExternalApiToken() {
+    const nameInput = document.getElementById('externalTokenName');
+    const name = (nameInput?.value || '').trim();
+    if (!name) {
+        showToast('请输入 Token 名称', 'warning');
+        return;
+    }
+    const scopes = [];
+    if (document.getElementById('externalTokenScopeDeliver')?.checked) scopes.push('orders:deliver');
+    if (document.getElementById('externalTokenScopeRead')?.checked) scopes.push('orders:read');
+    if (document.getElementById('externalTokenScopePublish')?.checked) scopes.push('products:publish');
+    if (document.getElementById('externalTokenScopeProductsRead')?.checked) scopes.push('products:read');
+    if (document.getElementById('externalTokenScopeAccountsRead')?.checked) scopes.push('accounts:read');
+    if (document.getElementById('externalTokenScopeCardsRead')?.checked) scopes.push('cards:read');
+    if (document.getElementById('externalTokenScopeCardsWrite')?.checked) scopes.push('cards:write');
+    if (document.getElementById('externalTokenScopeDeliveryRead')?.checked) scopes.push('delivery:read');
+    if (document.getElementById('externalTokenScopeDeliveryWrite')?.checked) scopes.push('delivery:write');
+    if (document.getElementById('externalTokenScopeMessagesRead')?.checked) scopes.push('messages:read');
+    if (document.getElementById('externalTokenScopeMessagesStream')?.checked) scopes.push('messages:stream');
+    if (document.getElementById('externalTokenScopeMessagesSend')?.checked) scopes.push('messages:send');
+    if (!scopes.length) {
+        showToast('请至少勾选一项权限', 'warning');
+        return;
+    }
+
+    const submitBtn = document.getElementById('createExternalTokenSubmitBtn');
+    if (submitBtn) submitBtn.disabled = true;
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ name, scopes })
+        });
+        const data = await response.json();
+        if (!response.ok) {
+            showToast(`创建失败: ${data.detail || '未知错误'}`, 'danger');
+            if (submitBtn) submitBtn.disabled = false;
+            return;
+        }
+        const tokenValue = data.token_info?.token || '';
+        const valEl = document.getElementById('createdExternalTokenValue');
+        const boxEl = document.getElementById('createdExternalTokenBox');
+        if (valEl) valEl.value = tokenValue;
+        if (boxEl) boxEl.style.display = 'block';
+        showToast('外部 API Token 已生成，请及时复制保存', 'success');
+        loadExternalApiTokens();
+    } catch (error) {
+        console.error('创建外部 API Token 失败:', error);
+        showToast(`创建失败: ${error.message}`, 'danger');
+        if (submitBtn) submitBtn.disabled = false;
+    }
+}
+
+async function copyCreatedExternalToken() {
+    const valEl = document.getElementById('createdExternalTokenValue');
+    const text = valEl?.value || '';
+    if (!text) return;
+    try {
+        await navigator.clipboard.writeText(text);
+        showToast('已复制到剪贴板', 'success');
+    } catch (e) {
+        valEl.select();
+        document.execCommand('copy');
+        showToast('已复制到剪贴板', 'success');
+    }
+}
+
+async function revokeExternalApiToken(tokenId) {
+    if (!confirm('确定要吊销该外部 API Token 吗？吊销后外部系统将立即无法使用它触发发货。')) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}/revoke`, {
+            method: 'POST',
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            showToast('外部 API Token 已吊销', 'success');
+            loadExternalApiTokens();
+        } else {
+            const err = await response.json().catch(() => ({}));
+            showToast(`吊销失败: ${err.detail || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`吊销失败: ${error.message}`, 'danger');
+    }
+}
+
+async function deleteExternalApiToken(tokenId) {
+    if (!confirm('确定删除这条已吊销的 Token 记录吗？')) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-tokens/${tokenId}`, {
+            method: 'DELETE',
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (response.ok) {
+            showToast('Token 记录已删除', 'success');
+            loadExternalApiTokens();
+        } else {
+            const err = await response.json().catch(() => ({}));
+            showToast(`删除失败: ${err.detail || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`删除失败: ${error.message}`, 'danger');
+    }
+}
+
+async function loadExternalDeliveryRequests() {
+    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
+    if (!tbody) return;
+    const onlyReview = Boolean(document.getElementById('externalRequestsReviewOnly')?.checked);
+    try {
+        const response = await fetch(
+            `${apiBase}/api/external-delivery-requests?only_needs_review=${onlyReview ? 'true' : 'false'}&limit=20`,
+            { headers: { 'Authorization': `Bearer ${authToken}` } }
+        );
+        if (!response.ok) {
+            tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
+            return;
+        }
+        const data = await response.json();
+        const requests = Array.isArray(data.requests) ? data.requests : [];
+        renderExternalDeliveryRequests(requests);
+    } catch (error) {
+        console.error('加载外部发货记录失败:', error);
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-danger py-3">加载外部发货记录失败</td></tr>';
+    }
+}
+
+function renderExternalDeliveryRequests(requests) {
+    const tbody = document.getElementById('externalDeliveryRequestsTableBody');
+    if (!tbody) return;
+    if (!requests.length) {
+        tbody.innerHTML = '<tr><td colspan="4" class="text-center text-muted py-3">暂无符合条件的外部发货记录</td></tr>';
+        return;
+    }
+    const statusMap = {
+        succeeded: { text: '已完成', cls: 'bg-success' },
+        pending: { text: '等待中', cls: 'bg-info text-dark' },
+        pending_finalize: { text: '待补确认', cls: 'bg-warning text-dark' },
+        unknown: { text: '待核查', cls: 'bg-warning text-dark' },
+        processing: { text: '处理中', cls: 'bg-primary' },
+        failed: { text: '已失败', cls: 'bg-danger' }
+    };
+    tbody.innerHTML = requests.map(item => {
+        const st = statusMap[item.status] || { text: item.status || '未知', cls: 'bg-secondary' };
+        const needsAction = Boolean(item.requires_manual_review) || item.status === 'processing';
+        const resolvedHint = (!needsAction && item.review_resolved_at)
+            ? `<div class="small text-success mt-1">已放行</div>`
+            : '';
+        const actionHtml = needsAction
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="resolveExternalDeliveryReview(${item.id}, '${escapeHtml(item.order_id || '')}')">核查放行</button>`
+            : '<span class="text-muted small">-</span>';
+        const msgText = item.message || item.error_code || '-';
+        return `
+            <tr>
+                <td>
+                    <div class="fw-semibold font-monospace small text-nowrap">${escapeHtml(item.order_id || '-')}</div>
+                    <div class="text-muted small font-monospace text-nowrap" title="request_id / idempotency_key">${escapeHtml(item.delivery_request_id || '')}</div>
+                </td>
+                <td class="text-nowrap">
+                    <span class="badge ${st.cls}">${escapeHtml(st.text)}</span>
+                    ${resolvedHint}
+                </td>
+                <td class="small external-request-msg-cell" title="${escapeHtml(msgText)}">
+                    <div class="text-truncate">${escapeHtml(msgText)}</div>
+                    <div class="text-muted text-nowrap" style="font-size: 11px;">${escapeHtml(formatDateTime(item.updated_at || item.created_at || ''))}</div>
+                </td>
+                <td class="text-nowrap">${actionHtml}</td>
+            </tr>
+        `;
+    }).join('');
+}
+
+async function resolveExternalDeliveryReview(recordId, orderId) {
+    if (!confirm(`确认已完成上游核对并放行订单 ${orderId} 吗？\n\n放行后将解除该订单的待核查锁定，允许外部系统使用新的 idempotency_key 重新发起发货。`)) {
+        return;
+    }
+    try {
+        const response = await fetch(`${apiBase}/api/external-delivery-requests/${recordId}/resolve-review`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`,
+                'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({ note: '管理员在后台核对上游状态后放行' })
+        });
+        const data = await response.json();
+        if (response.ok && data.success) {
+            showToast(data.message || '已解除待核查锁定', 'success');
+            loadExternalDeliveryRequests();
+        } else {
+            showToast(`放行失败: ${data.detail || data.message || '未知错误'}`, 'danger');
+        }
+    } catch (error) {
+        showToast(`放行失败: ${error.message}`, 'danger');
     }
 }
 
@@ -10861,6 +11650,7 @@ const DEFAULT_MENU_ITEMS = [
     { id: 'dashboard', name: '仪表盘', icon: 'bi-speedometer2', required: true },
     { id: 'accounts', name: '账号管理', icon: 'bi-person-circle', required: false },
     { id: 'item-publish', name: '商品发布', icon: 'bi-bag-plus', required: false },
+    { id: 'publish-manage', name: '发布管理', icon: 'bi-clipboard-data', required: false },
     { id: 'items', name: '商品管理', icon: 'bi-box-seam', required: false },
     { id: 'orders', name: '订单管理', icon: 'bi-receipt-cutoff', required: false },
     { id: 'auto-reply', name: '自动回复', icon: 'bi-chat-left-text', required: false },
@@ -11672,6 +12462,7 @@ async function doRestartSystem() {
 async function loadItemPublish() {
     ensureItemPublishPageInitialized();
     handlePublishDeliveryChoiceChange();
+    loadPublishTunableSettings();
     await Promise.all([
         loadItemPublishAccounts(),
         loadItemPublishMaterials(),
@@ -12939,7 +13730,8 @@ function getItemPublishStatusBadge(status) {
         success: { text: '成功', cls: 'text-bg-success' },
         failed: { text: '失败', cls: 'text-bg-danger' },
         publishing: { text: '发布中', cls: 'text-bg-primary' },
-        pending: { text: '等待中', cls: 'text-bg-secondary' }
+        pending: { text: '等待中', cls: 'text-bg-secondary' },
+        pending_retry: { text: '等待重试', cls: 'text-bg-info' }
     };
     const item = statusMap[status] || { text: status || '未知', cls: 'text-bg-light text-dark border' };
     return `<span class="badge ${item.cls}">${escapeHtml(item.text)}</span>`;
@@ -12972,9 +13764,11 @@ function renderItemPublishLogs() {
     }
 
     container.innerHTML = itemPublishLogs.map(log => {
-        const timeText = log.updated_at || log.created_at || '';
-        const itemLink = log.item_url
-            ? `<a href="${escapeHtml(log.item_url)}" target="_blank" rel="noopener">查看商品</a>`
+        const rawTime = log.updated_at || log.created_at || '';
+        const timeText = rawTime ? pmFormatTime(rawTime) : '-';
+        const safeItemUrl = sanitizeExternalUrl(log.item_url);
+        const itemLink = safeItemUrl
+            ? `<a href="${escapeHtml(safeItemUrl)}" target="_blank" rel="noopener noreferrer">查看商品</a>`
             : (log.item_id ? `商品ID: ${escapeHtml(log.item_id)}` : '暂无商品链接');
         const detail = log.error_message || log.sync_message || '';
         return `
@@ -13132,7 +13926,141 @@ async function toggleItemMultiQuantityDelivery(cookieId, itemId, multiQuantityDe
     }
 }
 
+// 查重复商品
+let currentDuplicateData = null;
+let duplicateItemsRequestSeq = 0;
+
+function filterDuplicateItemsForDisplay(dups, filterAcct, sameAccountOnly) {
+    if (!filterAcct) {
+        return dups;
+    }
+    const filtered = [];
+    for (const d of dups) {
+        const myItems = (d.items || []).filter(it => (it.cookie_id || '') === filterAcct);
+        if (sameAccountOnly) {
+            if (myItems.length > 1) {
+                filtered.push({
+                    item_title: d.item_title,
+                    count: myItems.length,
+                    accounts: { [filterAcct]: myItems.length },
+                    items: myItems,
+                });
+            }
+        } else if (myItems.length > 0) {
+            filtered.push(d);
+        }
+    }
+    filtered.sort((a, b) => (b.count || 0) - (a.count || 0));
+    return filtered;
+}
+
+function buildDuplicateItemLineHtml(it) {
+    const cookieId = String(it?.cookie_id || '');
+    const itemId = String(it?.item_id || '').trim();
+    const itemIdHtml = itemId
+        ? `<a href="https://www.goofish.com/item?id=${encodeURIComponent(itemId)}" target="_blank" rel="noopener noreferrer" class="font-monospace text-decoration-none">${escapeHtml(itemId)}</a>`
+        : '<span class="font-monospace">-</span>';
+    return `<div><span class="text-muted">${escapeHtml(cookieId)}</span> / ${itemIdHtml}</div>`;
+}
+
+async function loadDuplicateItems() {
+    const requestSeq = ++duplicateItemsRequestSeq;
+    const statsEl = document.getElementById('duplicateItemsStats');
+    if (statsEl) {
+        statsEl.textContent = '正在查询重复商品...';
+    }
+    try {
+        const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+        const scope = sameAccountOnly ? 'same_account' : 'all';
+        const response = await fetch(`${apiBase}/items/duplicates?scope=${encodeURIComponent(scope)}`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('请求失败 ' + response.status);
+        const data = await response.json();
+        if (requestSeq !== duplicateItemsRequestSeq) return false;
+        renderDuplicateItems(data);
+        return true;
+    } catch (e) {
+        if (requestSeq !== duplicateItemsRequestSeq) return false;
+        console.error('查重复商品失败:', e);
+        if (statsEl) {
+            statsEl.textContent = '查询失败，请稍后重试';
+        }
+        showToast('查重复商品失败: ' + e.message, 'danger');
+        return false;
+    }
+}
+
+async function showDuplicateItems() {
+    const modalEl = document.getElementById('duplicateItemsModal');
+    if (modalEl) {
+        const modal = bootstrap.Modal.getInstance(modalEl) || new bootstrap.Modal(modalEl);
+        modal.show();
+    }
+    await loadDuplicateItems();
+}
+
+function renderDuplicateItems(data) {
+    currentDuplicateData = data || currentDuplicateData;
+    const dups = (currentDuplicateData && currentDuplicateData.duplicates) || [];
+    const sameAccountOnly = document.getElementById('dupSameAccountOnly')?.checked || false;
+
+    const allAccounts = new Set();
+    for (const d of dups) for (const k of Object.keys(d.accounts || {})) allAccounts.add(k);
+    const sel = document.getElementById('dupAccountFilter');
+    if (sel) {
+        const prev = sel.value;
+        const options = ['<option value="">全部账号</option>'];
+        for (const a of [...allAccounts].sort()) {
+            options.push('<option value="' + escapeHtml(a) + '">' + escapeHtml(a) + '</option>');
+        }
+        sel.innerHTML = options.join('');
+        if (allAccounts.has(prev)) sel.value = prev;
+    }
+    const filterAcct = sel ? sel.value : '';
+
+    const shown = filterDuplicateItemsForDisplay(dups, filterAcct, sameAccountOnly);
+
+    const statsEl = document.getElementById('duplicateItemsStats');
+    if (statsEl) {
+        statsEl.textContent =
+            (sameAccountOnly ? '同一账号内重复：' : '在售商品中标题重复：') + shown.length + ' 个';
+    }
+    const listEl = document.getElementById('duplicateItemsList');
+    if (!listEl) return;
+    if (!shown.length) {
+        listEl.innerHTML = '<div class="text-muted">没有重复的在售商品</div>';
+        return;
+    }
+    let html = '';
+    for (const d of shown) {
+        const count = Number(d.count) || 0;
+        const accounts = Object.entries(d.accounts || {})
+            .map(([k, v]) => v > 1 ? k + '×' + v : k)
+            .join('、');
+        const itemLines = (d.items || [])
+            .map(buildDuplicateItemLineHtml)
+            .join('');
+        html += `
+        <div class="card mb-2">
+          <div class="card-body py-2">
+            <div class="d-flex justify-content-between align-items-start">
+              <strong class="me-2">${escapeHtml(d.item_title)}</strong>
+              <span class="badge bg-warning text-dark text-nowrap">${count} 次</span>
+            </div>
+            <div class="text-muted small mt-1">账号：${escapeHtml(accounts)}</div>
+            <details class="small mt-1">
+              <summary class="text-muted" style="cursor:pointer;">查看 item_id（${count} 个）</summary>
+              <div class="mt-1">${itemLines}</div>
+            </details>
+          </div>
+        </div>`;
+    }
+    listEl.innerHTML = html;
+}
+
 // 加载商品列表
+
 async function loadItems() {
     try {
     // 先加载Cookie列表用于筛选
@@ -13410,16 +14338,16 @@ function displayCurrentPageItems() {
             <td>${formatDateTime(item.updated_at)}</td>
             <td>
                 <div class="btn-group" role="group">
-                <button class="btn btn-sm btn-outline-primary" onclick="editItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
+                <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItem(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
                     <i class="bi bi-pencil"></i>
                 </button>
-                <button class="btn btn-sm btn-outline-danger" onclick="deleteItem('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
+                <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItem(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
                     <i class="bi bi-trash"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiSpec('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiSpec})" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
+                <button class="btn btn-sm ${isMultiSpec ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiSpec}" onclick="toggleItemMultiSpec(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiSpec ? '关闭多规格' : '开启多规格'}">
                     <i class="bi ${isMultiSpec ? 'bi-toggle-on' : 'bi-toggle-off'}"></i>
                 </button>
-                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" onclick="toggleItemMultiQuantityDelivery('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', ${!isMultiQuantityDelivery})" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
+                <button class="btn btn-sm ${isMultiQuantityDelivery ? 'btn-warning' : 'btn-success'}" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-next-state="${!isMultiQuantityDelivery}" onclick="toggleItemMultiQuantityDelivery(this.dataset.cookieId, this.dataset.itemId, this.dataset.nextState === 'true')" title="${isMultiQuantityDelivery ? '关闭多数量发货' : '开启多数量发货'}">
                     <i class="bi ${isMultiQuantityDelivery ? 'bi-box-arrow-down' : 'bi-box-arrow-up'}"></i>
                 </button>
                 <button class="btn btn-sm btn-outline-info" data-relist-account="${escapeHtml(item.cookie_id)}" data-relist-item="${escapeHtml(item.item_id)}" title="自动续售">
@@ -14136,14 +15064,6 @@ function formatDateTime(dateString) {
     return date ? date.toLocaleString('zh-CN') : '未知';
 }
 
-// HTML转义函数
-function escapeHtml(text) {
-    if (!text) return '';
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 // ================================
 // 【商品回复管理菜单】相关功能
 // ================================
@@ -14364,10 +15284,10 @@ function displayItemReplays(items) {
         <td>${formatDateTime(item.updated_at)}</td>
         <td>
             <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}')" title="编辑详情">
+            <button class="btn btn-sm btn-outline-primary" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" onclick="editItemReply(this.dataset.cookieId, this.dataset.itemId)" title="编辑详情">
                 <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteItemReply('${escapeHtml(item.cookie_id)}', '${escapeHtml(item.item_id)}', '${escapeHtml(item.item_title || item.item_id)}')" title="删除">
+            <button class="btn btn-sm btn-outline-danger" data-cookie-id="${escapeHtml(item.cookie_id)}" data-item-id="${escapeHtml(item.item_id)}" data-item-title="${escapeHtml(item.item_title || item.item_id)}" onclick="deleteItemReply(this.dataset.cookieId, this.dataset.itemId, this.dataset.itemTitle)" title="删除">
                 <i class="bi bi-trash"></i>
             </button>
             </div>
@@ -15760,6 +16680,10 @@ function bindPasswordLoginQRModalEvents(modalElement) {
     }
 
     modalElement.addEventListener('hidden.bs.modal', function () {
+        if (typeof stopAccountVerificationPolling === 'function') {
+            stopAccountVerificationPolling();
+        }
+
         if (passwordLoginQRModalState.systemClosing) {
             passwordLoginQRModalState.systemClosing = false;
             return;
@@ -15796,6 +16720,9 @@ function bindPasswordLoginQRModalEvents(modalElement) {
 
 // 显示账号密码登录验证
 function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationType) {
+    if (typeof stopAccountVerificationPolling === 'function') {
+        stopAccountVerificationPolling();
+    }
     // 使用现有的二维码登录模态框
     let modal = document.getElementById('passwordLoginQRModal');
     if (!modal) {
@@ -15880,6 +16807,9 @@ function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationTy
 }
 
 function closePasswordLoginQRModal() {
+    if (typeof stopAccountVerificationPolling === 'function') {
+        stopAccountVerificationPolling();
+    }
     const modalElement = document.getElementById('passwordLoginQRModal');
     if (!modalElement) {
         passwordLoginQRModalState.systemClosing = false;
@@ -17241,6 +18171,89 @@ async function loadSystemSettings() {
         if (dashboardHotUpdateGroup) {
             dashboardHotUpdateGroup.style.display = 'none';
         }
+    }
+}
+
+// 加载商品发布参数设置（仅管理员可见并加载，避免普通用户触发 403）
+async function loadPublishTunableSettings() {
+    const card = document.getElementById('publishTunableSettingsCard');
+    try {
+        let isAdmin = window._isAdminUser === true;
+        if (typeof window._isAdminUser !== 'boolean') {
+            const verifyRes = await fetch(`${apiBase}/verify`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (verifyRes.ok) {
+                const verifyData = await verifyRes.json();
+                isAdmin = verifyData.is_admin === true;
+                window._isAdminUser = isAdmin;
+            }
+        }
+        if (!isAdmin) {
+            if (card) card.style.display = 'none';
+            return;
+        }
+        if (card) card.style.display = 'block';
+
+        const response = await fetch(`${apiBase}/system-settings`, {
+            headers: { 'Authorization': `Bearer ${authToken}` }
+        });
+        if (!response.ok) throw new Error('加载商品发布参数失败');
+        const settings = await response.json();
+        const intervalInput = document.getElementById('accountPublishInterval');
+        const idleInput = document.getElementById('accountPublishIdleTimeout');
+        const retryInput = document.getElementById('accountPublishMaxReloginRetry');
+        const backoffInput = document.getElementById('accountPublishReloginBackoff');
+        if (intervalInput) intervalInput.value = settings.account_publish_interval || '8';
+        if (idleInput) idleInput.value = settings.account_publish_idle_timeout || '120';
+        if (retryInput) retryInput.value = settings.account_publish_max_relogin_retry || '2';
+        if (backoffInput) backoffInput.value = settings.account_publish_relogin_backoff || '5';
+    } catch (e) {
+        console.error('加载商品发布参数失败:', e);
+    }
+}
+
+async function savePublishTunableSettings() {
+    if (window._isAdminUser !== true) {
+        showToast('仅管理员可修改发布队列参数', 'warning');
+        return;
+    }
+    const statusBox = document.getElementById('publishTunableSettingsStatus');
+    const payloads = [
+        { key: 'account_publish_interval', input: 'accountPublishInterval', desc: '同账号发布间隔（秒）' },
+        { key: 'account_publish_idle_timeout', input: 'accountPublishIdleTimeout', desc: '队列空闲回收（秒）' },
+        { key: 'account_publish_max_relogin_retry', input: 'accountPublishMaxReloginRetry', desc: '登录态失效重试次数' },
+        { key: 'account_publish_relogin_backoff', input: 'accountPublishReloginBackoff', desc: '重试退避（秒）' },
+    ];
+    try {
+        for (const p of payloads) {
+            const el = document.getElementById(p.input);
+            if (!el) continue;
+            const value = String(el.value).trim();
+            if (value === '') {
+                showToast(`${p.desc} 不能为空`, 'warning');
+                return;
+            }
+            const response = await fetch(`${apiBase}/system-settings/${p.key}`, {
+                method: 'PUT',
+                headers: {
+                    'Content-Type': 'application/json',
+                    'Authorization': `Bearer ${authToken}`
+                },
+                body: JSON.stringify({ value: value, description: p.desc }),
+            });
+            if (!response.ok) {
+                const err = await response.json().catch(() => ({}));
+                throw new Error(err.detail || `${p.desc} 保存失败`);
+            }
+        }
+        if (statusBox) {
+            statusBox.classList.remove('d-none');
+            statusBox.textContent = '商品发布参数已保存，下次发布立即生效';
+        }
+        showToast('商品发布参数已保存', 'success');
+    } catch (e) {
+        showToast(e.message || '保存失败', 'danger');
     }
 }
 
@@ -19290,6 +20303,12 @@ async function manualDeliverOrder(orderId) {
                 showToast(`发货成功！\n${result.message}`, 'success');
                 // 刷新今日发货统计
                 refreshTodayDeliveryCount();
+            } else if (result.blocked) {
+                showToast(`已按规则拦截：${result.message}`, 'warning');
+            } else if (result.pending) {
+                showToast(`等待上游就绪：${result.message}`, 'info');
+            } else if (result.requires_manual_review) {
+                showToast(`结果不确定，请先核对上游状态：${result.message}`, 'warning');
             } else {
                 showToast(`发货失败: ${result.message}`, 'warning');
             }
@@ -19976,13 +20995,6 @@ function displayTableData(data, columns) {
     }).join('');
 }
 
-// HTML转义函数
-function escapeHtml(text) {
-    const div = document.createElement('div');
-    div.textContent = text;
-    return div.innerHTML;
-}
-
 // 更新表格信息
 function updateTableInfo(tableName, recordCount) {
     const description = tableDescriptions[tableName] || tableName;
@@ -20128,7 +21140,11 @@ function deleteRecord(record, index) {
 
     Object.keys(record).forEach(key => {
         const div = document.createElement('div');
-        div.innerHTML = `<strong>${key}:</strong> ${record[key] || '-'}`;
+        const strong = document.createElement('strong');
+        strong.textContent = `${key}:`;
+        div.appendChild(strong);
+        const value = record[key];
+        div.appendChild(document.createTextNode(` ${value === null || value === undefined || value === '' ? '-' : String(value)}`));
         deleteRecordInfo.appendChild(div);
     });
 
@@ -22205,7 +23221,7 @@ async function showFaceVerification(accountId) {
         }
         
         // 使用与密码登录相同的弹窗显示验证截图
-        showAccountFaceVerificationModal(accountId, data.screenshot);
+        showAccountFaceVerificationModal(accountId, data.screenshot, data.stale, data.stale_message, data.session_id);
         
     } catch (error) {
         toggleLoading(false);
@@ -22214,52 +23230,197 @@ async function showFaceVerification(accountId) {
     }
 }
 
+function buildAccountFaceVerificationInitialStatusHtml(screenshot, stale, staleMessage) {
+    const createdTime = escapeHtml(screenshot?.created_time_str || '');
+    if (stale) {
+        const reason = escapeHtml(staleMessage || '');
+        return `<span class="text-warning">⚠️ 该截图可能已过期，仅供参考</span><br><small class="text-muted">创建时间: ${createdTime}</small>${reason ? `<br><small class="text-muted">${reason}</small>` : ''}`;
+    }
+    return `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${createdTime}</small>`;
+}
+
+function buildAccountVerificationStatusHtml(status, message, createdTimeStr) {
+    const createdLine = createdTimeStr
+        ? `<br><small class="text-muted">创建时间: ${escapeHtml(createdTimeStr)}</small>`
+        : '';
+    switch (status) {
+        case 'verification_required':
+            return `等待扫码，请用手机闲鱼APP扫描二维码完成验证...${createdLine}`;
+        case 'processing':
+            return `验证处理中，请稍候...${createdLine}`;
+        case 'success':
+            return '验证成功！';
+        case 'failed': {
+            const reason = String(message || '').trim();
+            return reason
+                ? `<span class="text-danger">验证失败：${escapeHtml(reason)}</span>${createdLine}`
+                : `<span class="text-danger">验证失败</span>${createdLine}`;
+        }
+        case 'cancelled':
+            return `已取消登录${createdLine}`;
+        case 'forbidden':
+            return `<span class="text-warning">无权查看该验证会话进度</span>${createdLine}`;
+        default:
+            return '';
+    }
+}
+
 // 显示账号列表的验证截图弹窗（使用与密码登录相同的样式）
-function showAccountFaceVerificationModal(accountId, screenshot) {
+function showAccountFaceVerificationModal(accountId, screenshot, stale, staleMessage, sessionId) {
+    // 无论本次是否有 sessionId，打开前都先停止上一轮验证轮询，防止串弹窗
+    stopAccountVerificationPolling();
+
     // 复用密码登录的弹窗
     let modal = document.getElementById('passwordLoginQRModal');
     if (!modal) {
         createPasswordLoginQRModal();
         modal = document.getElementById('passwordLoginQRModal');
     }
-    
+    bindPasswordLoginQRModalEvents(modal);
+
+    // 隐藏可能残留的二维码加载容器
+    const qrContainer = document.getElementById('passwordLoginQRContainer');
+    if (qrContainer) {
+        qrContainer.style.display = 'none';
+    }
+
     // 更新模态框标题
     const modalTitle = document.getElementById('passwordLoginQRModalLabel');
     if (modalTitle) {
-        modalTitle.innerHTML = `<i class="bi bi-shield-exclamation text-warning me-2"></i>账号验证 - 账号 ${accountId}`;
+        modalTitle.innerHTML = `<i class="bi bi-shield-exclamation text-warning me-2"></i>账号验证 - 账号 ${escapeHtml(accountId || '')}`;
     }
-    
+
     // 显示截图
     const screenshotImg = document.getElementById('passwordLoginScreenshotImg');
     const linkButton = document.getElementById('passwordLoginVerificationLink');
     const statusText = document.getElementById('passwordLoginQRStatusText');
-    
+
     if (screenshotImg) {
         screenshotImg.src = `${screenshot.path}?t=${new Date().getTime()}`;
         screenshotImg.style.display = 'block';
         screenshotImg.alt = '验证截图';
     }
-    
+
     // 隐藏链接按钮
     if (linkButton) {
         linkButton.style.display = 'none';
     }
-    
+
     // 更新状态文本
     if (statusText) {
-        statusText.innerHTML = `请根据下方验证截图在手机闲鱼APP中完成验证<br><small class="text-muted">创建时间: ${screenshot.created_time_str}</small>`;
+        statusText.innerHTML = buildAccountFaceVerificationInitialStatusHtml(screenshot, stale, staleMessage);
     }
-    
+
     // 获取或创建模态框实例
     let modalInstance = bootstrap.Modal.getInstance(modal);
     if (!modalInstance) {
         modalInstance = new bootstrap.Modal(modal);
     }
-    
+
     // 显示弹窗
     modalInstance.show();
-    
+
+    // 如果有 session_id，启动轮询检查验证进度（扫码后显示进度，成功后自动关闭）
+    if (sessionId) {
+        startAccountVerificationPolling(sessionId, screenshot?.created_time_str || '');
+    }
+
     // 注意：截图删除由后端在验证完成或失败时自动处理，前端不需要手动删除
+}
+
+let accountVerificationPollingSeq = 0;
+let accountVerificationPollingState = { inFlight: false, completed: true, interval: null, token: 0 };
+
+function stopAccountVerificationPolling() {
+    accountVerificationPollingSeq++;
+    if (accountVerificationPollingState.interval) {
+        clearInterval(accountVerificationPollingState.interval);
+        accountVerificationPollingState.interval = null;
+    }
+    accountVerificationPollingState.completed = true;
+    accountVerificationPollingState.inFlight = false;
+}
+
+async function startAccountVerificationPolling(sessionId, createdTimeStr = '') {
+    stopAccountVerificationPolling();
+    const pollToken = ++accountVerificationPollingSeq;
+    accountVerificationPollingState = { inFlight: false, completed: false, interval: null, token: pollToken };
+    const statusText = document.getElementById('passwordLoginQRStatusText');
+    let checkCount = 0;
+
+    const poll = async () => {
+        if (
+            accountVerificationPollingState.completed ||
+            accountVerificationPollingState.inFlight ||
+            pollToken !== accountVerificationPollingSeq
+        ) {
+            return;
+        }
+        accountVerificationPollingState.inFlight = true;
+        checkCount++;
+        if (checkCount > 180) {
+            stopAccountVerificationPolling();
+            return;
+        }
+        try {
+            const response = await fetch(`${apiBase}/password-login/check/${encodeURIComponent(sessionId)}`, {
+                headers: { 'Authorization': `Bearer ${authToken}` }
+            });
+            if (!response.ok) {
+                if (response.status === 401 || response.status === 403 || response.status === 404) {
+                    stopAccountVerificationPolling();
+                }
+                return;
+            }
+            const data = await response.json();
+            if (accountVerificationPollingState.completed || pollToken !== accountVerificationPollingSeq) return;
+
+            const status = data?.status;
+            const statusHtml = buildAccountVerificationStatusHtml(status, data?.message || data?.error, createdTimeStr);
+            switch (status) {
+                case 'verification_required':
+                case 'processing':
+                    if (statusText && statusHtml) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    break;
+                case 'success':
+                    stopAccountVerificationPolling();
+                    if (statusText) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    closePasswordLoginQRModal();
+                    showToast('验证成功，账号已恢复', 'success');
+                    if (typeof loadCookies === 'function') loadCookies();
+                    break;
+                case 'failed':
+                    stopAccountVerificationPolling();
+                    if (statusText) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    showToast(data?.message || data?.error || '验证失败', 'danger');
+                    break;
+                case 'cancelled':
+                case 'forbidden':
+                    stopAccountVerificationPolling();
+                    if (statusText && statusHtml) {
+                        statusText.innerHTML = statusHtml;
+                    }
+                    break;
+                case 'not_found':
+                    stopAccountVerificationPolling();
+                    break;
+            }
+        } catch (e) { }
+        finally {
+            if (pollToken === accountVerificationPollingSeq) {
+                accountVerificationPollingState.inFlight = false;
+            }
+        }
+    };
+
+    accountVerificationPollingState.interval = setInterval(poll, 2000);
+    void poll();
 }
 
 // 注：人脸验证弹窗已复用密码登录的 passwordLoginQRModal，不再需要单独的弹窗
@@ -23514,8 +24675,9 @@ function renderChatSessions(sessions) {
         const priceMeta = session.item_price ? `<span class="chat-session-price">￥${escapeHtml(String(session.item_price))}</span>` : '';
         const unread = Number(session.unread_count || 0);
         const sourceTag = session.source === 'remote_im' ? '<span class="chat-session-source">IM</span>' : '';
+        const safeAvatarUrl = avatar.type === 'image' ? sanitizeExternalUrl(avatar.value) : '';
         div.innerHTML = `
-            <div class="chat-session-avatar">${avatar.type === 'image' ? `<img src="${escapeHtml(avatar.value)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.value)}</div>
+            <div class="chat-session-avatar">${safeAvatarUrl ? `<img src="${escapeHtml(safeAvatarUrl)}" alt="avatar" class="chat-session-avatar-image">` : escapeHtml(avatar.type === 'image' ? (displayName || '?').slice(0, 1) : avatar.value)}</div>
             <div class="chat-session-info">
                 <div class="chat-session-title-row">
                     <div class="chat-session-name">${escapeHtml(displayName)}</div>
@@ -23751,25 +24913,34 @@ function renderChatMessages(messages) {
         })();
         const itemShare = extra?.item_share || null;
         if (message.content_type === 2 && message.image_url) {
-            contentHtml = `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image" onclick="window.open(this.src, '_blank')">`;
-            if (message.content && message.content !== '[图片]') {
+            const safeImageUrl = sanitizeExternalUrl(message.image_url);
+            if (safeImageUrl) {
+                contentHtml = `<img src="${escapeHtml(safeImageUrl)}" class="chat-msg-image" data-open-url="${escapeHtml(safeImageUrl)}">`;
+            } else {
+                contentHtml = `<div>${escapeHtml(message.content || '[图片]')}</div>`;
+            }
+            if (safeImageUrl && message.content && message.content !== '[图片]') {
                 contentHtml += `<div class="mt-1">${escapeHtml(message.content)}</div>`;
             }
         } else if (message.content_type === 3) {
-            const poster = message.image_url ? `<img src="${escapeHtml(message.image_url)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(message.media_url || message.image_url)}', '_blank')">` : '';
-            const link = message.media_url ? `<a href="${escapeHtml(message.media_url)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
+            const safePosterUrl = sanitizeExternalUrl(message.image_url);
+            const safeMediaUrl = sanitizeExternalUrl(message.media_url);
+            const safeOpenUrl = safeMediaUrl || safePosterUrl;
+            const poster = safePosterUrl ? `<img src="${escapeHtml(safePosterUrl)}" class="chat-msg-image mb-2"${safeOpenUrl ? ` data-open-url="${escapeHtml(safeOpenUrl)}"` : ''}>` : '';
+            const link = safeMediaUrl ? `<a href="${escapeHtml(safeMediaUrl)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开视频</a>` : '';
             contentHtml = `<div class="chat-rich-card">${poster}<div class="chat-rich-title">${escapeHtml(message.content || '[视频]')}</div>${link}</div>`;
         } else if (message.content_type === 4) {
-            const linkTarget = message.link_url || extra?.payload?.targetUrl || '#';
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div><a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a></div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || extra?.payload?.targetUrl || '');
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(message.content || '[链接]')}</div>${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开链接</a>` : ''}</div>`;
         } else if (message.content_type === 5) {
-            const linkTarget = message.link_url || '#';
-            const image = itemShare?.image_url || message.image_url;
-            contentHtml = `<div class="chat-rich-card chat-item-share-card">${image ? `<img src="${escapeHtml(image)}" class="chat-msg-image mb-2" onclick="window.open('${escapeHtml(linkTarget === '#' ? image : linkTarget)}', '_blank')">` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
+            const safeImage = sanitizeExternalUrl(itemShare?.image_url || message.image_url || '');
+            const safeImageOpenUrl = safeLinkTarget || safeImage;
+            contentHtml = `<div class="chat-rich-card chat-item-share-card">${safeImage ? `<img src="${escapeHtml(safeImage)}" class="chat-msg-image mb-2"${safeImageOpenUrl ? ` data-open-url="${escapeHtml(safeImageOpenUrl)}"` : ''}>` : ''}<div class="chat-rich-title">${escapeHtml(itemShare?.title || message.content || '[商品分享]')}</div>${itemShare?.item_id ? `<div class="chat-rich-subtitle">商品ID: ${escapeHtml(String(itemShare.item_id))}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">查看商品</a>` : ''}</div>`;
         } else if (message.content_type === 6) {
             const buttonText = extra?.button_text;
-            const linkTarget = message.link_url || '#';
-            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${linkTarget && linkTarget !== '#' ? `<a href="${escapeHtml(linkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
+            const safeLinkTarget = sanitizeExternalUrl(message.link_url || '');
+            contentHtml = `<div class="chat-rich-card"><div class="chat-rich-title">${escapeHtml(extra?.title || message.content || '[系统卡片]')}</div>${buttonText ? `<div class="chat-rich-subtitle">${escapeHtml(buttonText)}</div>` : ''}${safeLinkTarget ? `<a href="${escapeHtml(safeLinkTarget)}" target="_blank" rel="noopener noreferrer" class="chat-rich-link">打开卡片</a>` : ''}</div>`;
         } else {
             const normalizedContent = String(message.content || '').trim() || '[空消息]';
             contentHtml = escapeHtml(normalizedContent).replace(/\n/g, '<br>');
@@ -24387,3 +25558,301 @@ async function savePolishSchedule() {
         console.error('保存定时擦亮设置失败:', error);
     }
 }
+let pmPage = 1;
+let pmTotalPages = 1;
+let pmAccountChart = null;
+let pmStatusChart = null;
+let pmTrendChart = null;
+let _lastPmStatsData = null;
+
+function pmStatusText(status) {
+    return { success: '成功', failed: '失败', pending: '待发布', publishing: '发布中', pending_retry: '等待重试' }[status] || (status || '-');
+}
+
+function pmStatusBadge(status) {
+    if (status === 'publishing') {
+        return `<span class="badge pm-badge-publishing">${escapeHtml(pmStatusText(status))}</span>`;
+    }
+    if (status === 'pending_retry') {
+        return `<span class="badge bg-info text-dark">${escapeHtml(pmStatusText(status))}</span>`;
+    }
+    const map = { success: 'success', failed: 'danger', pending: 'secondary' };
+    const cls = map[status] || 'secondary';
+    return `<span class="badge bg-${cls}">${escapeHtml(pmStatusText(status))}</span>`;
+}
+
+function pmFormatTime(utcStr) {
+    if (!utcStr) return '-';
+    const s = String(utcStr).trim();
+    const normalized = s.includes('T') ? s : s.replace(' ', 'T');
+    const isoCandidate = /Z$|[+-]\d{2}:?\d{2}$/.test(normalized) ? normalized : `${normalized}Z`;
+    const d = new Date(isoCandidate);
+    if (isNaN(d.getTime())) return s.slice(0, 16);
+    // 后端存 UTC，统一转北京时间（UTC+8）展示
+    const local = new Date(d.getTime() + 8 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return `${local.getUTCFullYear()}-${pad(local.getUTCMonth() + 1)}-${pad(local.getUTCDate())} ${pad(local.getUTCHours())}:${pad(local.getUTCMinutes())}`;
+}
+
+function pmFormatItemIdCell(log) {
+    const itemId = String(log?.item_id || '').trim();
+    if (!itemId) return '<span class="text-muted">-</span>';
+    const safeUrl = sanitizeExternalUrl(log?.item_url || '');
+    if (safeUrl) {
+        return `<a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="font-monospace text-decoration-none">${escapeHtml(itemId)}</a>`;
+    }
+    return `<span class="font-monospace">${escapeHtml(itemId)}</span>`;
+}
+
+function updatePmPageButtons() {
+    const prev = document.getElementById('pmPrevBtn');
+    const next = document.getElementById('pmNextBtn');
+    if (prev) prev.disabled = pmPage <= 1;
+    if (next) next.disabled = pmPage >= pmTotalPages;
+}
+
+async function loadPublishManage(page) {
+    if (!page || page < 1) page = 1;
+    pmPage = page;
+    await ensurePmAccountOptions();
+    const accountEl = document.getElementById('pmAccountFilter');
+    const statusEl = document.getElementById('pmStatusFilter');
+    const accountId = accountEl ? (accountEl.value || '') : '';
+    const status = statusEl ? (statusEl.value || '') : '';
+    const params = new URLSearchParams({ page: String(page), page_size: '20' });
+    if (accountId) params.set('account_id', accountId);
+    if (status) params.set('status', status);
+    try {
+        const data = await requestItemPublishJson('/publish-logs?' + params.toString());
+        const logs = Array.isArray(data.list) ? data.list : [];
+        const totalPages = Number(data.total_pages) || 0;
+        pmTotalPages = totalPages || 1;
+        if (page > pmTotalPages) {
+            return loadPublishManage(pmTotalPages);
+        }
+        const pageInfo = document.getElementById('pmPageInfo');
+        if (pageInfo) {
+            pageInfo.textContent = `第 ${page} / ${pmTotalPages} 页 · 共 ${data.total || 0} 条`;
+        }
+        const tbody = document.getElementById('pmLogTable');
+        if (tbody) {
+            if (!logs.length) {
+                tbody.innerHTML = '<tr><td colspan="6" class="text-muted text-center py-4">暂无发布记录</td></tr>';
+            } else {
+                tbody.innerHTML = logs.map(l => `
+                    <tr>
+                        <td class="text-nowrap">${escapeHtml(l.account_id || '-')}</td>
+                        <td title="${escapeHtml(l.title || '')}">${escapeHtml((l.title || '未命名').slice(0, 32))}</td>
+                        <td class="text-nowrap">${pmStatusBadge(l.status)}</td>
+                        <td class="text-nowrap">${escapeHtml(pmFormatTime(l.updated_at || l.created_at))}</td>
+                        <td class="text-nowrap">${pmFormatItemIdCell(l)}</td>
+                        <td class="small text-danger text-start" title="${escapeHtml(l.error_message || '')}">${escapeHtml((l.error_message || '').slice(0, 48))}</td>
+                    </tr>`).join('');
+            }
+        }
+        await loadPublishManageStats(accountId);
+        updatePmPageButtons();
+    } catch (e) {
+        console.error('加载发布记录失败:', e);
+        const tbody = document.getElementById('pmLogTable');
+        if (tbody) {
+            tbody.innerHTML = '<tr><td colspan="6" class="text-danger text-center py-4">加载失败</td></tr>';
+        }
+    }
+}
+
+let _knownPmAccountIds = new Set();
+
+function _syncPmAccountSelectOptions(extraIds) {
+    const sel = document.getElementById('pmAccountFilter');
+    if (!sel) return;
+    if (Array.isArray(extraIds)) {
+        extraIds.forEach(raw => {
+            const cid = String(raw || '').trim();
+            if (cid) _knownPmAccountIds.add(cid);
+        });
+    }
+    const prevValue = sel.value || '';
+    const sortedIds = Array.from(_knownPmAccountIds).sort();
+    sel.innerHTML = '<option value="">所有账号</option>';
+    sortedIds.forEach(cid => {
+        const opt = document.createElement('option');
+        opt.value = cid;
+        opt.textContent = cid;
+        sel.appendChild(opt);
+    });
+    if (prevValue && sortedIds.includes(prevValue)) {
+        sel.value = prevValue;
+    }
+}
+
+async function ensurePmAccountOptions() {
+    const sel = document.getElementById('pmAccountFilter');
+    if (!sel) return;
+    try {
+        const cookies = await requestItemPublishJson('/cookies/details');
+        if (Array.isArray(cookies)) {
+            _syncPmAccountSelectOptions(cookies.map(c => c?.id));
+        }
+    } catch (e) {
+        console.error('加载账号列表失败:', e);
+    }
+}
+
+async function loadPublishManageStats(accountId) {
+    try {
+        const params = new URLSearchParams({ days: '7' });
+        if (accountId) params.set('account_id', accountId);
+        const data = await requestItemPublishJson('/publish-logs/stats?' + params.toString());
+        if (Array.isArray(data.account_ids)) {
+            _syncPmAccountSelectOptions(data.account_ids);
+        } else if (Array.isArray(data.by_account)) {
+            _syncPmAccountSelectOptions(data.by_account.map(x => x?.account_id));
+        }
+        _lastPmStatsData = data;
+        renderPmCharts(data);
+    } catch (e) {
+        console.error('加载发布统计失败:', e);
+    }
+}
+
+function refreshPublishManageChartsTheme() {
+    const section = document.getElementById('publish-manage-section');
+    if (section && section.classList.contains('active') && _lastPmStatsData) {
+        renderPmCharts(_lastPmStatsData);
+    }
+}
+
+function renderPmCharts(data) {
+    if (!data) return;
+    const hasData = (data.by_account && data.by_account.length) || (data.by_status && data.by_status.length) || (data.by_date && data.by_date.length);
+    const chartsArea = document.getElementById('pmChartsArea');
+    const emptyHint = document.getElementById('pmChartsEmpty');
+    if (!hasData) {
+        if (chartsArea) chartsArea.style.display = 'none';
+        if (emptyHint) {
+            emptyHint.innerHTML = '<i class="bi bi-inbox me-1"></i>暂无统计数据';
+            emptyHint.style.display = 'block';
+        }
+        return;
+    }
+    if (typeof Chart === 'undefined') {
+        if (chartsArea) chartsArea.style.display = 'none';
+        if (emptyHint) {
+            emptyHint.innerHTML = '<i class="bi bi-bar-chart me-1"></i>图表组件未就绪，下方发布记录列表仍可正常查看与筛选';
+            emptyHint.style.display = 'block';
+        }
+        return;
+    }
+    if (chartsArea) chartsArea.style.display = '';
+    if (emptyHint) emptyHint.style.display = 'none';
+
+    const isDark = document.documentElement.getAttribute('data-theme') === 'dark';
+    const axisTextColor = isDark ? '#cbd5e1' : '#475569';
+    const gridColor = isDark ? 'rgba(148, 163, 184, 0.16)' : 'rgba(148, 163, 184, 0.22)';
+
+    const labels = (data.by_account || []).map(x => x.account_id || '-');
+    const counts = (data.by_account || []).map(x => Number(x.count) || 0);
+    const statusLabels = (data.by_status || []).map(x => pmStatusText(x.status));
+    const statusColorMap = {
+        success: '#198754',
+        failed: '#dc3545',
+        pending: '#6c757d',
+        publishing: '#f59e0b',
+        pending_retry: '#0dcaf0'
+    };
+    const statusColors = (data.by_status || []).map(x => statusColorMap[x.status] || '#64748b');
+    const statusCounts = (data.by_status || []).map(x => Number(x.count) || 0);
+    const dateLabels = (data.by_date || []).map(x => x.date);
+    const dateCounts = (data.by_date || []).map(x => Number(x.count) || 0);
+
+    const cartesianScales = {
+        x: { ticks: { color: axisTextColor }, grid: { color: gridColor } },
+        y: { beginAtZero: true, ticks: { color: axisTextColor, precision: 0 }, grid: { color: gridColor } }
+    };
+
+    const accountStatus = data.by_account_status || {};
+    const accountIds = Object.keys(accountStatus);
+    const accountLabels = accountIds.length ? accountIds : labels;
+    const hasPendingRetry = accountLabels.some(id => Number((accountStatus[id] || {}).pending_retry) > 0);
+    const statusOrder = hasPendingRetry
+        ? ['success', 'failed', 'publishing', 'pending', 'pending_retry']
+        : ['success', 'failed', 'publishing', 'pending'];
+    const accountStatusDatasets = accountIds.length
+        ? statusOrder.map(s => ({
+            label: pmStatusText(s),
+            data: accountLabels.map(id => Number((accountStatus[id] || {})[s]) || 0),
+            backgroundColor: statusColorMap[s] || '#64748b',
+            borderRadius: 4,
+        }))
+        : [{ label: '发布量', data: counts, backgroundColor: 'rgba(79, 70, 229, 0.72)', borderRadius: 6 }];
+
+    if (pmAccountChart) pmAccountChart.destroy();
+    const acEl = document.getElementById('pmAccountChart');
+    if (acEl) {
+        pmAccountChart = new Chart(acEl, {
+            type: 'bar',
+            data: { labels: accountLabels, datasets: accountStatusDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
+        });
+    }
+    if (pmStatusChart) pmStatusChart.destroy();
+    const stEl = document.getElementById('pmStatusChart');
+    if (stEl) {
+        pmStatusChart = new Chart(stEl, {
+            type: 'doughnut',
+            data: { labels: statusLabels, datasets: [{ data: statusCounts, backgroundColor: statusColors, borderWidth: isDark ? 0 : 1 }] },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
+        });
+    }
+    const accountDate = data.by_account_date || {};
+    const trendAccountIds = Array.from(new Set([...accountIds, ...Object.keys(accountDate)]));
+    const dateSet = new Set();
+    Object.values(accountDate).forEach(days => Object.keys(days).forEach(day => dateSet.add(day)));
+    (data.by_date || []).forEach(x => dateSet.add(x.date));
+    const allDates = Array.from(dateSet).sort();
+    const linePalette = ['#4f46e5', '#0d9488', '#d97706', '#dc2626', '#7c3aed', '#0891b2', '#65a30d', '#db2777', '#2563eb', '#ca8a04'];
+    const accountDateDatasets = trendAccountIds.length
+        ? trendAccountIds.map((id, i) => ({
+            label: id,
+            data: allDates.map(d => Number((accountDate[id] || {})[d]) || 0),
+            borderColor: linePalette[i % linePalette.length],
+            backgroundColor: linePalette[i % linePalette.length],
+            fill: false,
+            tension: 0.25,
+            pointRadius: 2,
+        }))
+        : [{
+            label: '发布量',
+            data: dateCounts,
+            borderColor: '#4f46e5',
+            backgroundColor: 'rgba(79, 70, 229, 0.14)',
+            fill: true,
+            tension: 0.25,
+        }];
+
+    if (pmTrendChart) pmTrendChart.destroy();
+    const trEl = document.getElementById('pmTrendChart');
+    if (trEl) {
+        pmTrendChart = new Chart(trEl, {
+            type: 'line',
+            data: { labels: allDates, datasets: accountDateDatasets },
+            options: {
+                responsive: true,
+                maintainAspectRatio: false,
+                scales: cartesianScales,
+                plugins: { legend: { labels: { color: axisTextColor } } }
+            }
+        });
+    }
+}
+

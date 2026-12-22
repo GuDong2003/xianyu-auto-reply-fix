@@ -9,14 +9,45 @@ AI回复引擎模块 - 统一意图识别与回复生成
 """
 
 import json
+import re
 import time
 import requests
 import threading
-from typing import List, Dict, Optional
+from typing import Any, List, Dict, Optional
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 from loguru import logger
 from db_manager import db_manager
 from utils.ai_item_context import format_ai_item_context, resolve_item_bargain_policy
 from utils.ai_pause import AIPauseStore
+
+
+DEFAULT_MAX_TOKENS = 4096
+DEFAULT_REQUEST_TIMEOUT = 60
+
+_SENSITIVE_QUERY_KEYS = {'key', 'api_key', 'api-key', 'apikey', 'token', 'access_token'}
+_SENSITIVE_QUERY_RE = re.compile(
+    r'([?&](?:key|api_key|api-key|apikey|token|access_token)=)[^&\s"\'<>]+',
+    re.IGNORECASE,
+)
+_BEARER_TOKEN_RE = re.compile(r'(Bearer\s+)[^\s"\'<>]+', re.IGNORECASE)
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_VERSION_PATH_RE = re.compile(r'/v\d+$', re.IGNORECASE)
+
+
+class AIReplyGenerationError(Exception):
+    """AI 回复生成失败异常，携带已脱敏、可展示给用户的错误摘要。"""
+
+    def __init__(
+        self,
+        user_message: str,
+        *,
+        status_code: Optional[int] = None,
+        finish_reason: Optional[str] = None,
+    ):
+        super().__init__(user_message)
+        self.user_message = user_message
+        self.status_code = status_code
+        self.finish_reason = finish_reason
 
 
 class AIReplyEngine:
@@ -141,13 +172,304 @@ class AIReplyEngine:
 
         return unified_prompt
 
-    def _call_dashscope_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
-        """调用DashScope API"""
-        base_url = settings['base_url']
-        if '/apps/' in base_url:
-            app_id = base_url.split('/apps/')[-1].split('/')[0]
+    def _sanitize_url(self, url: str) -> str:
+        """脱敏 URL 中的敏感查询参数（如 Gemini 的 ?key=...）。"""
+        raw = str(url or '').strip()
+        if not raw:
+            return ''
+        try:
+            parsed = urlsplit(raw)
+            if not parsed.query:
+                return raw
+            safe_params = [
+                (k, '***' if k.lower() in _SENSITIVE_QUERY_KEYS else v)
+                for k, v in parse_qsl(parsed.query, keep_blank_values=True)
+            ]
+            return urlunsplit((
+                parsed.scheme,
+                parsed.netloc,
+                parsed.path,
+                urlencode(safe_params),
+                parsed.fragment,
+            ))
+        except Exception:
+            return _SENSITIVE_QUERY_RE.sub(r'\1***', raw)
+
+    def _sanitize_error_text(self, text: Any, settings: Optional[dict] = None, max_len: int = 240) -> str:
+        """清洗并脱敏错误文本，避免向前端或日志泄露密钥与超长响应体。"""
+        cleaned = str(text or '')
+        api_key = ''
+        if isinstance(settings, dict):
+            api_key = str(settings.get('api_key') or '').strip()
+        if api_key:
+            cleaned = cleaned.replace(api_key, '***')
+        cleaned = _SENSITIVE_QUERY_RE.sub(r'\1***', cleaned)
+        cleaned = _BEARER_TOKEN_RE.sub(r'\1***', cleaned)
+        cleaned = _HTML_TAG_RE.sub(' ', cleaned)
+        cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+        if max_len > 0 and len(cleaned) > max_len:
+            cleaned = cleaned[:max_len].rstrip() + '...'
+        return cleaned
+
+    def _normalize_api_url(
+        self,
+        base_url: str,
+        endpoint_suffix: str,
+        *,
+        default_version_prefix: str = '/v1',
+    ) -> str:
+        """
+        归一化 OpenAI / Responses / Anthropic 端点地址：
+        - 校验 http/https 协议与主机
+        - 若路径已包含完整端点后缀（如 /chat/completions、/responses、/messages），不再重复拼接
+        - 若路径已以版本段结尾（如 /v1、/v3、/v4），直接拼接端点后缀，不再额外强拼 /v1
+        - 其余情况补充 default_version_prefix + endpoint_suffix
+        """
+        raw = str(base_url or '').strip()
+        if not raw:
+            raise AIReplyGenerationError("API地址不能为空，请先填写有效的 API 地址")
+
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            raise AIReplyGenerationError("API地址无效，请填写以 http:// 或 https:// 开头的完整地址")
+
+        path = parsed.path.rstrip('/')
+        suffix = endpoint_suffix if endpoint_suffix.startswith('/') else f'/{endpoint_suffix}'
+        lower_path = path.lower()
+        lower_suffix = suffix.lower()
+
+        if lower_path.endswith(lower_suffix):
+            new_path = path
+        elif _VERSION_PATH_RE.search(path):
+            new_path = f"{path}{suffix}"
         else:
-            raise ValueError("DashScope API URL中未找到app_id")
+            new_path = f"{path}{default_version_prefix}{suffix}"
+
+        return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ''))
+
+    def _build_azure_openai_url(self, base_url: str) -> str:
+        """归一化 Azure OpenAI 请求地址并补齐默认 api-version。"""
+        raw = str(base_url or '').strip()
+        if not raw:
+            raise AIReplyGenerationError("Azure OpenAI 的 API地址不能为空")
+
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            raise AIReplyGenerationError("Azure OpenAI 的 API地址无效，请填写完整的 http:// 或 https:// 地址")
+
+        path = parsed.path.rstrip('/')
+        if '/chat/completions' not in path.lower():
+            path = f"{path}/chat/completions"
+
+        params = parse_qsl(parsed.query, keep_blank_values=True)
+        has_api_version = any(k.lower() == 'api-version' for k, _ in params)
+        if not has_api_version:
+            params.append(('api-version', '2024-02-01'))
+
+        return urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(params), ''))
+
+    def _extract_http_error_detail(self, response: requests.Response) -> str:
+        """从上游非 200 响应中提取简明错误摘要。"""
+        try:
+            payload = response.json()
+            if isinstance(payload, dict):
+                err = payload.get('error')
+                if isinstance(err, dict):
+                    msg = err.get('message') or err.get('msg') or err.get('code')
+                    if msg:
+                        return str(msg)
+                elif isinstance(err, str) and err.strip():
+                    return err.strip()
+                for key in ('message', 'detail', 'msg'):
+                    val = payload.get(key)
+                    if isinstance(val, str) and val.strip():
+                        return val.strip()
+        except Exception:
+            pass
+        return getattr(response, 'text', '') or ''
+
+    def _post_json(
+        self,
+        provider_name: str,
+        url: str,
+        headers: dict,
+        payload: dict,
+        settings: dict,
+        timeout: int = DEFAULT_REQUEST_TIMEOUT,
+    ) -> dict:
+        """统一执行 JSON POST 请求并转换常见网络/HTTP 异常为可读摘要。"""
+        safe_url = self._sanitize_url(url)
+        logger.info(f"{provider_name}请求: {safe_url}")
+
+        try:
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+        except requests.exceptions.Timeout as e:
+            logger.error(f"{provider_name}请求超时 ({timeout}s): {safe_url}")
+            raise AIReplyGenerationError(
+                f"请求{provider_name}超时（超过 {timeout} 秒），请检查网络或切换响应更快的模型"
+            ) from e
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"{provider_name}连接失败 ({safe_url}): {self._sanitize_error_text(e, settings)}")
+            raise AIReplyGenerationError(
+                f"无法连接到{provider_name}，请检查 API 地址与网络连接"
+            ) from e
+        except requests.exceptions.RequestException as e:
+            safe_err = self._sanitize_error_text(e, settings)
+            logger.error(f"{provider_name}请求异常 ({safe_url}): {safe_err}")
+            raise AIReplyGenerationError(f"请求{provider_name}异常: {safe_err}") from e
+
+        if response.status_code != 200:
+            raw_detail = self._extract_http_error_detail(response)
+            safe_detail = self._sanitize_error_text(raw_detail, settings)
+            logger.error(
+                f"{provider_name}请求失败: HTTP {response.status_code} ({safe_url}) - {safe_detail}"
+            )
+            code = response.status_code
+            suffix = f"：{safe_detail}" if safe_detail else ""
+            if code in (401, 403):
+                user_msg = f"鉴权失败（HTTP {code}），请检查 API 密钥权限或账户余额{suffix}"
+            elif code == 404:
+                user_msg = f"接口或模型不存在（HTTP 404），请检查 API 地址、API 类型或模型名称{suffix}"
+            elif code == 429:
+                user_msg = f"请求触发限流或额度不足（HTTP 429）{suffix}"
+            elif 500 <= code < 600:
+                user_msg = f"AI 服务端异常（HTTP {code}），请稍后重试{suffix}"
+            else:
+                user_msg = f"{provider_name}请求失败（HTTP {code}）{suffix}"
+            raise AIReplyGenerationError(user_msg, status_code=code)
+
+        try:
+            result = response.json()
+        except ValueError as e:
+            safe_body = self._sanitize_error_text(getattr(response, 'text', ''), settings, max_len=120)
+            logger.error(f"{provider_name}返回非 JSON 响应 ({safe_url}): {safe_body}")
+            raise AIReplyGenerationError(
+                f"{provider_name}返回了非 JSON 响应，请检查 API 地址是否正确"
+            ) from e
+
+        if not isinstance(result, dict):
+            raise AIReplyGenerationError(f"{provider_name}响应格式异常，请检查接口配置")
+
+        return result
+
+    def _extract_text_from_content(self, content: Any) -> str:
+        """从字符串或内容块列表中安全提取可见回复文本（自动跳过思考块与空值）。"""
+        if content is None:
+            return ''
+        if isinstance(content, str):
+            return content.strip()
+        if isinstance(content, list):
+            parts: List[str] = []
+            for item in content:
+                if isinstance(item, str):
+                    stripped = item.strip()
+                    if stripped:
+                        parts.append(stripped)
+                elif isinstance(item, dict):
+                    item_type = str(item.get('type') or '').lower()
+                    if item.get('thought') is True or item_type in ('thinking', 'reasoning', 'redacted_thinking'):
+                        continue
+                    text_val = item.get('text')
+                    if isinstance(text_val, dict):
+                        text_val = text_val.get('value')
+                    if isinstance(text_val, str) and text_val.strip():
+                        parts.append(text_val.strip())
+                    elif item_type in ('', 'text', 'output_text'):
+                        nested_content = item.get('content')
+                        if isinstance(nested_content, str) and nested_content.strip():
+                            parts.append(nested_content.strip())
+            return '\n'.join(parts).strip()
+        return ''
+
+    def _raise_empty_content_error(
+        self,
+        provider_name: str,
+        *,
+        finish_reason: Optional[str] = None,
+        refusal: Optional[str] = None,
+        has_reasoning: bool = False,
+        settings: Optional[dict] = None,
+    ) -> None:
+        """记录空响应诊断信息并抛出面向用户的清晰异常。"""
+        reason_str = str(finish_reason).strip() if finish_reason is not None else ''
+        logger.error(
+            f"{provider_name}返回空回复正文: finish_reason={reason_str or 'unknown'}, has_reasoning={has_reasoning}"
+        )
+        if refusal:
+            safe_refusal = self._sanitize_error_text(refusal, settings, max_len=120)
+            raise AIReplyGenerationError(
+                f"模型拒绝生成回复（{safe_refusal}）",
+                finish_reason=reason_str or None,
+            )
+        if reason_str.lower() in ('length', 'max_tokens', 'max_output_tokens'):
+            raise AIReplyGenerationError(
+                f"AI返回空内容（finish_reason={reason_str}），可能是推理模型思考过程耗尽了输出上限",
+                finish_reason=reason_str,
+            )
+        if has_reasoning:
+            raise AIReplyGenerationError(
+                f"AI仅返回了思考过程而未输出正文（finish_reason={reason_str or 'unknown'}），请检查模型配置或重试",
+                finish_reason=reason_str or None,
+            )
+        raise AIReplyGenerationError(
+            f"AI返回空内容（finish_reason={reason_str or 'unknown'}），请检查模型配置或接口响应",
+            finish_reason=reason_str or None,
+        )
+
+    def _extract_openai_chat_content(self, result: dict, provider_name: str, settings: dict) -> str:
+        """安全提取 OpenAI / Azure OpenAI Chat Completions 响应正文。"""
+        choices = result.get('choices')
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            logger.error(f"{provider_name}响应缺少有效 choices: {self._sanitize_error_text(result, settings)}")
+            raise AIReplyGenerationError(f"{provider_name}响应格式异常：缺少有效 choices 数据")
+
+        choice = choices[0]
+        finish_reason = choice.get('finish_reason')
+        message = choice.get('message')
+        if not isinstance(message, dict):
+            self._raise_empty_content_error(
+                provider_name,
+                finish_reason=finish_reason,
+                settings=settings,
+            )
+
+        text = self._extract_text_from_content(message.get('content'))
+        if text:
+            return text
+
+        has_reasoning = bool(
+            message.get('reasoning')
+            or message.get('reasoning_content')
+            or message.get('reasoning_details')
+        )
+        self._raise_empty_content_error(
+            provider_name,
+            finish_reason=finish_reason,
+            refusal=message.get('refusal'),
+            has_reasoning=has_reasoning,
+            settings=settings,
+        )
+        return ''
+
+    def _call_dashscope_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
+        """调用DashScope API"""
+        base_url = str(settings.get('base_url') or '').strip()
+        if '/apps/' in base_url:
+            app_id = base_url.split('/apps/')[-1].split('/')[0].strip()
+        else:
+            app_id = ''
+        if not app_id:
+            raise AIReplyGenerationError("DashScope 应用模式 URL 中未找到有效的 app_id")
+
+        api_key = str(settings.get('api_key') or '').strip()
+        if not api_key:
+            raise AIReplyGenerationError("DashScope API 密钥不能为空")
 
         url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
 
@@ -172,35 +494,52 @@ class AIReplyEngine:
             "debug": {}
         }
         headers = {
-            "Authorization": f"Bearer {settings['api_key']}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json"
         }
 
-        logger.info(f"DashScope API请求: {url}")
         logger.info(f"发送的prompt: {prompt[:100]}...") # 避免 prompt 过长
         logger.debug(f"请求数据: {json.dumps(data, ensure_ascii=False)}")
 
-        response = requests.post(url, headers=headers, json=data, timeout=30)
-
-        if response.status_code != 200:
-            logger.error(f"DashScope API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"DashScope API请求失败: {response.status_code} - {response.text}")
-
-        result = response.json()
+        result = self._post_json(
+            "DashScope API",
+            url,
+            headers,
+            data,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
         logger.debug(f"DashScope API响应: {json.dumps(result, ensure_ascii=False)}")
 
-        if 'output' in result and 'text' in result['output']:
-            return result['output']['text'].strip()
-        else:
-            raise Exception(f"DashScope API响应格式错误: {result}")
+        output = result.get('output')
+        if isinstance(output, dict):
+            text = self._extract_text_from_content(output.get('text'))
+            if text:
+                return text
+            self._raise_empty_content_error(
+                "DashScope API",
+                finish_reason=output.get('finish_reason'),
+                settings=settings,
+            )
+        raise AIReplyGenerationError("DashScope API响应格式错误：缺少 output 数据")
 
-    def _call_gemini_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_gemini_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
         """
         调用Google Gemini REST API (v1beta)
         """
-        api_key = settings['api_key']
-        model_name = settings['model_name'] 
-        
+        api_key = str(settings.get('api_key') or '').strip()
+        model_name = str(settings.get('model_name') or '').strip()
+        if not api_key:
+            raise AIReplyGenerationError("Gemini API 密钥不能为空")
+        if not model_name:
+            raise AIReplyGenerationError("Gemini 模型名称不能为空")
+
         url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
 
         headers = {"Content-Type": "application/json"}
@@ -216,14 +555,14 @@ class AIReplyEngine:
             elif msg['role'] == 'user':
                 # 我们只关心 user content
                 user_content_parts.append(msg['content'])
-        
+
         # 将所有 user parts 合并为最后的 user_content
         # 在我们的使用场景中 (generate_reply)，只会有一个 user part，但这样更安全
         user_content = "\n".join(user_content_parts)
 
         if not user_content:
             logger.warning(f"Gemini API 调用: 未在消息中找到 'user' 角色内容。Messages: {messages}")
-            raise ValueError("未在消息中找到用户内容 (user content)")
+            raise AIReplyGenerationError("未在消息中找到用户内容")
         # --- 消息格式转换结束 ---
 
         payload = {
@@ -238,107 +577,184 @@ class AIReplyEngine:
                 "maxOutputTokens": max_tokens
             }
         }
-        
+
         if system_instruction:
             payload["systemInstruction"] = {
                 "parts": [{"text": system_instruction}]
             }
 
-        logger.info(f"Calling Gemini REST API: {url.split('?')[0]}")
         logger.debug(f"Gemini Payload: {json.dumps(payload, ensure_ascii=False)}")
-        
-        response = requests.post(url, headers=headers, json=payload, timeout=30)
 
-        if response.status_code != 200:
-            logger.error(f"Gemini API 请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"Gemini API 请求失败: {response.status_code} - {response.text}")
-            
-        result = response.json()
+        result = self._post_json(
+            "Gemini API",
+            url,
+            headers,
+            payload,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
         logger.debug(f"Gemini API 响应: {json.dumps(result, ensure_ascii=False)}")
 
-        try:
-            reply_text = result['candidates'][0]['content']['parts'][0]['text']
-            return reply_text.strip()
-        except (KeyError, IndexError, TypeError) as e:
-            logger.error(f"Gemini API 响应格式错误: {result} - {e}")
-            raise Exception(f"Gemini API 响应格式错误: {result}")
+        candidates = result.get('candidates')
+        if not isinstance(candidates, list) or not candidates or not isinstance(candidates[0], dict):
+            block_reason = None
+            prompt_feedback = result.get('promptFeedback')
+            if isinstance(prompt_feedback, dict):
+                block_reason = prompt_feedback.get('blockReason')
+            self._raise_empty_content_error(
+                "Gemini API",
+                finish_reason=block_reason,
+                settings=settings,
+            )
 
-    def _call_openai_chat_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+        candidate = candidates[0]
+        finish_reason = candidate.get('finishReason')
+        content_obj = candidate.get('content')
+        parts = content_obj.get('parts') if isinstance(content_obj, dict) else None
+        has_reasoning = isinstance(parts, list) and any(
+            isinstance(part, dict) and part.get('thought') is True for part in parts
+        )
+        reply_text = self._extract_text_from_content(parts)
+        if reply_text:
+            return reply_text
+
+        self._raise_empty_content_error(
+            "Gemini API",
+            finish_reason=finish_reason,
+            has_reasoning=has_reasoning,
+            settings=settings,
+        )
+        return ''
+
+    def _call_openai_chat_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
         """调用OpenAI Chat Completions API（兼容OpenAI / Ollama / 其他兼容服务）"""
-        base_url = settings['base_url'].rstrip('/')
-        if not base_url.endswith('/v1'):
-            base_url = base_url + '/v1'
-        url = f"{base_url}/chat/completions"
+        model_name = str(settings.get('model_name') or '').strip()
+        if not model_name:
+            raise AIReplyGenerationError("模型名称不能为空，请先选择或填写模型名称")
+
+        url = self._normalize_api_url(settings.get('base_url', ''), '/chat/completions')
 
         headers = {"Content-Type": "application/json"}
-        api_key = settings.get('api_key', '')
+        api_key = str(settings.get('api_key') or '').strip()
         if api_key:
             headers["Authorization"] = f"Bearer {api_key}"
 
         data = {
-            "model": settings['model_name'],
+            "model": model_name,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature
         }
 
-        logger.info(f"OpenAI Chat API请求: {url}")
-        response = requests.post(url, headers=headers, json=data, timeout=30)
+        result = self._post_json(
+            "OpenAI Chat API",
+            url,
+            headers,
+            data,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
+        return self._extract_openai_chat_content(result, "OpenAI Chat API", settings)
 
-        if response.status_code != 200:
-            logger.error(f"OpenAI Chat API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"OpenAI Chat API请求失败: {response.status_code} - {response.text}")
-
-        result = response.json()
-        return result['choices'][0]['message']['content'].strip()
-
-    def _call_openai_responses_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_openai_responses_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
         """调用OpenAI Responses API"""
-        base_url = settings['base_url'].rstrip('/')
-        if not base_url.endswith('/v1'):
-            base_url = base_url + '/v1'
-        url = f"{base_url}/responses"
+        model_name = str(settings.get('model_name') or '').strip()
+        api_key = str(settings.get('api_key') or '').strip()
+        if not model_name:
+            raise AIReplyGenerationError("模型名称不能为空，请先选择或填写模型名称")
+        if not api_key:
+            raise AIReplyGenerationError("OpenAI Responses API 密钥不能为空")
+
+        url = self._normalize_api_url(settings.get('base_url', ''), '/responses')
 
         headers = {
-            "Authorization": f"Bearer {settings['api_key']}",
+            "Authorization": f"Bearer {api_key}",
             "Content-Type": "application/json"
         }
         data = {
-            "model": settings['model_name'],
+            "model": model_name,
             "input": messages,
             "max_output_tokens": max_tokens,
             "temperature": temperature
         }
 
-        logger.info(f"OpenAI Responses API请求: {url}")
-        response = requests.post(url, headers=headers, json=data, timeout=30)
+        result = self._post_json(
+            "OpenAI Responses API",
+            url,
+            headers,
+            data,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
 
-        if response.status_code != 200:
-            logger.error(f"OpenAI Responses API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"OpenAI Responses API请求失败: {response.status_code} - {response.text}")
+        # Responses API 优先读取 output_text 字段（安全判空）
+        output_text = self._extract_text_from_content(result.get('output_text'))
+        if output_text:
+            return output_text
 
-        result = response.json()
-        # Responses API 返回 output_text 字段
-        if 'output_text' in result:
-            return result['output_text'].strip()
         # 兼容解析 output 数组
-        for item in result.get('output', []):
-            if item.get('type') == 'message':
-                for content in item.get('content', []):
-                    if content.get('type') == 'output_text':
-                        return content['text'].strip()
-        raise Exception(f"OpenAI Responses API响应格式错误: {result}")
+        has_reasoning = False
+        collected: List[str] = []
+        output_items = result.get('output')
+        if isinstance(output_items, list):
+            for item in output_items:
+                if not isinstance(item, dict):
+                    continue
+                item_type = str(item.get('type') or '').lower()
+                if item_type == 'reasoning':
+                    has_reasoning = True
+                elif item_type == 'message':
+                    chunk = self._extract_text_from_content(item.get('content'))
+                    if chunk:
+                        collected.append(chunk)
+        if collected:
+            return '\n'.join(collected).strip()
 
-    def _call_anthropic_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+        incomplete_details = result.get('incomplete_details')
+        finish_reason = (
+            incomplete_details.get('reason')
+            if isinstance(incomplete_details, dict) and incomplete_details.get('reason')
+            else result.get('status')
+        )
+        self._raise_empty_content_error(
+            "OpenAI Responses API",
+            finish_reason=finish_reason,
+            has_reasoning=has_reasoning,
+            settings=settings,
+        )
+        return ''
+
+    def _call_anthropic_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
         """调用Anthropic Claude Messages API"""
-        base_url = settings['base_url'].rstrip('/')
-        if base_url.endswith('/v1'):
-            url = f"{base_url}/messages"
-        else:
-            url = f"{base_url}/v1/messages"
+        model_name = str(settings.get('model_name') or '').strip()
+        api_key = str(settings.get('api_key') or '').strip()
+        if not model_name:
+            raise AIReplyGenerationError("Anthropic 模型名称不能为空")
+        if not api_key:
+            raise AIReplyGenerationError("Anthropic API 密钥不能为空")
+
+        url = self._normalize_api_url(settings.get('base_url', ''), '/messages')
 
         headers = {
-            "x-api-key": settings['api_key'],
+            "x-api-key": api_key,
             "anthropic-version": "2023-06-01",
             "Content-Type": "application/json"
         }
@@ -353,7 +769,7 @@ class AIReplyEngine:
                 api_messages.append({"role": msg['role'], "content": msg['content']})
 
         data = {
-            "model": settings['model_name'],
+            "model": model_name,
             "max_tokens": max_tokens,
             "temperature": temperature,
             "messages": api_messages
@@ -361,32 +777,49 @@ class AIReplyEngine:
         if system_content:
             data["system"] = system_content
 
-        logger.info(f"Anthropic API请求: {url}")
-        response = requests.post(url, headers=headers, json=data, timeout=30)
+        result = self._post_json(
+            "Anthropic API",
+            url,
+            headers,
+            data,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
 
-        if response.status_code != 200:
-            logger.error(f"Anthropic API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"Anthropic API请求失败: {response.status_code} - {response.text}")
+        blocks = result.get('content')
+        has_reasoning = isinstance(blocks, list) and any(
+            isinstance(block, dict) and str(block.get('type') or '').lower() in ('thinking', 'redacted_thinking')
+            for block in blocks
+        )
+        text = self._extract_text_from_content(blocks)
+        if text:
+            return text
 
-        result = response.json()
-        return result['content'][0]['text'].strip()
+        self._raise_empty_content_error(
+            "Anthropic API",
+            finish_reason=result.get('stop_reason'),
+            has_reasoning=has_reasoning,
+            settings=settings,
+        )
+        return ''
 
-    def _call_azure_openai_api(self, settings: dict, messages: list, max_tokens: int = 100, temperature: float = 0.7) -> str:
+    def _call_azure_openai_api(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
         """调用Azure OpenAI API"""
-        base_url = settings['base_url'].rstrip('/')
-        # Azure URL 格式: https://{resource}.openai.azure.com/openai/deployments/{deployment}/chat/completions?api-version=xxx
-        # 用户应在 base_url 中填入完整的 deployment URL
-        if '/chat/completions' in base_url:
-            url = base_url
-        else:
-            url = f"{base_url}/chat/completions"
+        api_key = str(settings.get('api_key') or '').strip()
+        if not api_key:
+            raise AIReplyGenerationError("Azure OpenAI API 密钥不能为空")
 
-        if 'api-version' not in url:
-            separator = '&' if '?' in url else '?'
-            url = f"{url}{separator}api-version=2024-02-01"
+        # Azure URL 格式: https://{resource}.openai.azure.com/openai/deployments/{deployment}/chat/completions?api-version=xxx
+        url = self._build_azure_openai_url(settings.get('base_url', ''))
 
         headers = {
-            "api-key": settings['api_key'],
+            "api-key": api_key,
             "Content-Type": "application/json"
         }
         data = {
@@ -395,15 +828,15 @@ class AIReplyEngine:
             "temperature": temperature
         }
 
-        logger.info(f"Azure OpenAI API请求: {url.split('?')[0]}")
-        response = requests.post(url, headers=headers, json=data, timeout=30)
-
-        if response.status_code != 200:
-            logger.error(f"Azure OpenAI API请求失败: {response.status_code} - {response.text}")
-            raise Exception(f"Azure OpenAI API请求失败: {response.status_code} - {response.text}")
-
-        result = response.json()
-        return result['choices'][0]['message']['content'].strip()
+        result = self._post_json(
+            "Azure OpenAI API",
+            url,
+            headers,
+            data,
+            settings,
+            timeout=DEFAULT_REQUEST_TIMEOUT,
+        )
+        return self._extract_openai_chat_content(result, "Azure OpenAI API", settings)
 
     def is_ai_enabled(self, cookie_id: str) -> bool:
         """检查指定账号是否启用AI回复"""
@@ -426,48 +859,74 @@ class AIReplyEngine:
             and normalized not in ('未知商品', 'test_item')
         )
 
-    @staticmethod
-    def _parse_custom_prompts(raw_prompts) -> dict:
+    def _merge_settings(self, cookie_id: str, settings_override: Optional[dict]) -> dict:
+        """读取账号已保存 AI 配置，并在内存中合并临时覆盖项（不落库）。"""
+        base = dict(db_manager.get_ai_reply_settings(cookie_id) or {})
+        if not isinstance(settings_override, dict):
+            return base
+
+        allowed_keys = {
+            'ai_enabled',
+            'model_name',
+            'api_key',
+            'base_url',
+            'api_type',
+            'max_discount_percent',
+            'max_discount_amount',
+            'max_bargain_rounds',
+            'custom_prompts',
+            'bargain_config',
+            'use_auto_reply_as_prompt',
+            'use_item_chat_history_as_prompt',
+        }
+        int_keys = {'max_discount_percent', 'max_discount_amount', 'max_bargain_rounds'}
+        bool_keys = {'ai_enabled', 'use_auto_reply_as_prompt', 'use_item_chat_history_as_prompt'}
+
+        for key in allowed_keys:
+            if key not in settings_override or settings_override[key] is None:
+                continue
+            val = settings_override[key]
+            if key in bool_keys:
+                base[key] = bool(val)
+            elif key in int_keys:
+                try:
+                    base[key] = int(val)
+                except (TypeError, ValueError):
+                    pass
+            elif key in ('custom_prompts', 'bargain_config') and isinstance(val, dict):
+                base[key] = json.dumps(val, ensure_ascii=False)
+            else:
+                base[key] = str(val)
+        return base
+
+    def _parse_custom_prompts(self, raw_prompts: Any) -> dict:
+        """安全解析自定义提示词配置。"""
+        if not raw_prompts:
+            return {}
         if isinstance(raw_prompts, dict):
             return raw_prompts
-        if isinstance(raw_prompts, str) and raw_prompts.strip():
+        if isinstance(raw_prompts, str):
             try:
                 parsed = json.loads(raw_prompts)
-                return parsed if isinstance(parsed, dict) else {}
-            except (TypeError, ValueError):
-                return {}
+            except json.JSONDecodeError as e:
+                raise AIReplyGenerationError("自定义提示词 JSON 格式无效，请检查提示词配置") from e
+            if isinstance(parsed, dict):
+                return parsed
+            raise AIReplyGenerationError("自定义提示词格式无效，应为键值对象")
         return {}
-
-    def _invoke_llm_api(self, settings: dict, messages: list, max_tokens: int = 300, temperature: float = 0.7) -> str:
-        api_type = self._resolve_api_type(settings)
-        logger.info(f"使用 {api_type} API生成回复")
-
-        if api_type == 'dashscope':
-            if self._is_dashscope_app_api(settings):
-                return self._call_dashscope_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-            logger.info("DashScope检测为兼容模式（非/apps/），改走OpenAI兼容Chat API")
-            return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-        if api_type == 'gemini':
-            return self._call_gemini_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-        if api_type == 'openai_responses':
-            return self._call_openai_responses_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-        if api_type == 'anthropic':
-            return self._call_anthropic_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-        if api_type == 'azure_openai':
-            return self._call_azure_openai_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
-        return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
 
     def _build_messages(
         self,
         message: str,
         item_info: dict,
         settings: dict,
-        item_id: str,
-        context: list,
-        conversation_rounds: int,
-        cookie_id: str,
-        chat_id: str = '',
-    ) -> list:
+        item_id: str = '',
+        context: Optional[List[Dict]] = None,
+        conversation_rounds: int = 0,
+        cookie_id: Optional[str] = None,
+        chat_id: Optional[str] = None,
+    ) -> List[Dict[str, str]]:
+        """构建统一的系统与用户提示消息列表（支持商品级议价与同商品去噪历史问答）。"""
         custom_prompts = self._parse_custom_prompts(settings.get('custom_prompts'))
         bargain_policy = resolve_item_bargain_policy(
             settings,
@@ -478,12 +937,16 @@ class AIReplyEngine:
         item_chat_history_context = ''
         if settings.get('use_item_chat_history_as_prompt', True):
             item_chat_history_context = str((item_info or {}).get('item_chat_history_context') or '').strip()
-            if not item_chat_history_context and self._is_valid_scope_item_id(item_id):
+            if (
+                not item_chat_history_context
+                and cookie_id
+                and self._is_valid_scope_item_id(item_id)
+            ):
                 try:
                     item_chat_history_context = db_manager.get_item_chat_history_context(
                         cookie_id,
                         item_id,
-                        exclude_chat_id=chat_id,
+                        exclude_chat_id=chat_id or '',
                     )
                 except Exception as hist_err:
                     logger.debug(f"【{cookie_id}】获取同商品历史问答失败: {hist_err}")
@@ -497,7 +960,7 @@ class AIReplyEngine:
 
         item_desc = format_ai_item_context(item_info or {})
         logger.info(
-            f"【{cookie_id}】构建AI商品上下文: item_id={item_id}, "
+            f"【{cookie_id or '-'}】构建AI商品上下文: item_id={item_id}, "
             f"title={str((item_info or {}).get('title') or '')[:30]}, "
             f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
             f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
@@ -542,108 +1005,187 @@ class AIReplyEngine:
             {"role": "user", "content": user_prompt}
         ]
 
-    def generate_reply(self, message: str, item_info: dict, chat_id: str,
-                      cookie_id: str, user_id: str, item_id: str,
-                      skip_wait: bool = False,
-                      settings_override: Optional[dict] = None,
-                      is_test: bool = False) -> Optional[str]:
+    def _dispatch_api_call(
+        self,
+        settings: dict,
+        messages: list,
+        max_tokens: int = DEFAULT_MAX_TOKENS,
+        temperature: float = 0.7,
+    ) -> str:
+        """按 api_type 分发至对应的模型提供商接口。"""
+        api_type = self._resolve_api_type(settings)
+        logger.info(f"使用 {api_type} API生成回复")
+
+        if api_type == 'dashscope':
+            # DashScope有两种模式：
+            # 1) /apps/{app_id} 应用模式 -> 走百炼应用API
+            # 2) compatible-mode/v1 兼容模式 -> 走OpenAI Chat Completions
+            if self._is_dashscope_app_api(settings):
+                return self._call_dashscope_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+            logger.info("DashScope检测为兼容模式（非/apps/），改走OpenAI兼容Chat API")
+            return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'gemini':
+            return self._call_gemini_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'openai_responses':
+            return self._call_openai_responses_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'anthropic':
+            return self._call_anthropic_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        if api_type == 'azure_openai':
+            return self._call_azure_openai_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+        # openai / ollama / 空值 均走 chat/completions
+        return self._call_openai_chat_api(settings, messages, max_tokens=max_tokens, temperature=temperature)
+
+    def generate_reply(
+        self,
+        message: str,
+        item_info: dict,
+        chat_id: str,
+        cookie_id: str,
+        user_id: str,
+        item_id: str,
+        skip_wait: bool = False,
+        settings_override: Optional[dict] = None,
+        raise_on_error: bool = False,
+        persist_conversation: bool = True,
+        is_test: bool = False,
+    ) -> Optional[str]:
         """
         生成AI回复 - 统一意图识别与回复生成
         AI会自动判断用户意图并生成合适的回复，避免关键词误判
         """
         if is_test:
-            base_settings = db_manager.get_ai_reply_settings(cookie_id)
-            settings = dict(base_settings or {})
-            if isinstance(settings_override, dict):
-                for key, val in settings_override.items():
-                    if val is not None:
-                        settings[key] = val
-            messages = self._build_messages(
-                message=message,
-                item_info=item_info,
-                settings=settings,
-                item_id=item_id,
-                context=[],
-                conversation_rounds=1,
-                cookie_id=cookie_id,
-                chat_id='',
-            )
-            return self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
+            persist_conversation = False
+            raise_on_error = True
 
-        if not self.is_ai_enabled(cookie_id):
+        settings: Optional[dict] = None
+        if is_test:
+            settings = self._merge_settings(cookie_id, settings_override)
+        elif settings_override is not None:
+            settings = self._merge_settings(cookie_id, settings_override)
+            if not settings.get('ai_enabled'):
+                if raise_on_error:
+                    raise AIReplyGenerationError("该账号未启用AI回复")
+                return None
+        else:
+            if not self.is_ai_enabled(cookie_id):
+                if raise_on_error:
+                    raise AIReplyGenerationError("该账号未启用AI回复")
+                return None
+
+        if persist_conversation and AIPauseStore(db_manager).remaining(cookie_id, user_id, item_id):
             return None
-        if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
-            return None
-        
+
         try:
+            if not persist_conversation:
+                effective_settings = settings if settings is not None else dict(db_manager.get_ai_reply_settings(cookie_id) or {})
+                settings = effective_settings
+                messages = self._build_messages(
+                    message=message,
+                    item_info=item_info,
+                    settings=effective_settings,
+                    item_id=item_id,
+                    context=[],
+                    conversation_rounds=1,
+                    cookie_id=cookie_id,
+                    chat_id='',
+                )
+                reply = self._dispatch_api_call(
+                    effective_settings,
+                    messages,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                    temperature=0.7,
+                )
+                if not reply or not str(reply).strip():
+                    raise AIReplyGenerationError("AI返回空内容，请检查模型配置")
+                reply = str(reply).strip()
+                logger.info(f"AI测试回复生成成功 (账号: {cookie_id}): {reply}")
+                return reply
+
             # 先保存用户消息到数据库（意图暂时设为None，后续可根据需要更新）
             message_created_at = self.save_conversation(
                 chat_id, cookie_id, user_id, item_id, "user", message, intent=None
             )
-            
+
             # 消息去抖处理
             if not skip_wait:
                 logger.info(f"【{cookie_id}】消息已保存，等待10秒收集后续消息: {message[:20]}...")
                 time.sleep(10)
             else:
                 logger.info(f"【{cookie_id}】消息已保存（外部防抖已启用）: {message[:20]}...")
-            
+
             # 获取该chat_id的锁，确保同一对话的消息串行处理
-            chat_lock = self._get_chat_lock((str(cookie_id),str(chat_id)))
-            
+            chat_lock = self._get_chat_lock((str(cookie_id), str(chat_id)))
+
             with chat_lock:
-                if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
+                if AIPauseStore(db_manager).remaining(cookie_id, user_id, item_id):
                     return None
                 # 检查是否有更新的消息
                 query_seconds = 6 if skip_wait else 25
                 recent_messages = self._get_recent_user_messages(chat_id, cookie_id, seconds=query_seconds)
-                
+
                 if recent_messages and len(recent_messages) > 0:
                     latest_message = recent_messages[-1]
                     if message_created_at != latest_message['created_at']:
                         logger.info(f"【{cookie_id}】检测到更新消息，跳过当前消息")
                         return None
-                
+
                 # 1. 获取AI设置
-                settings = db_manager.get_ai_reply_settings(cookie_id)
-                if isinstance(settings_override, dict):
-                    settings = dict(settings or {})
-                    for key, val in settings_override.items():
-                        if val is not None:
-                            settings[key] = val
+                effective_settings = (
+                    self._merge_settings(cookie_id, settings_override)
+                    if settings_override is not None
+                    else dict(db_manager.get_ai_reply_settings(cookie_id) or {})
+                )
+                settings = effective_settings
 
                 # 2. 按当前商品获取对话历史与轮数，避免同一买家跨商品串台
                 context = self.get_conversation_context(chat_id, cookie_id, item_id=item_id)
                 conversation_rounds = self.get_conversation_rounds(chat_id, cookie_id, item_id=item_id)
 
-                # 3. 构建消息列表并调用模型
+                # 3. 构建消息列表并调用对应的AI接口
                 messages = self._build_messages(
                     message=message,
                     item_info=item_info,
-                    settings=settings,
+                    settings=effective_settings,
                     item_id=item_id,
                     context=context,
                     conversation_rounds=conversation_rounds,
                     cookie_id=cookie_id,
                     chat_id=chat_id,
                 )
-                reply = self._invoke_llm_api(settings, messages, max_tokens=300, temperature=0.7)
+                reply = self._dispatch_api_call(
+                    effective_settings,
+                    messages,
+                    max_tokens=DEFAULT_MAX_TOKENS,
+                    temperature=0.7,
+                )
 
-                if AIPauseStore(db_manager).remaining(cookie_id,user_id,item_id):
+                if not reply or not str(reply).strip():
+                    raise AIReplyGenerationError("AI返回空内容，请检查模型配置")
+                reply = str(reply).strip()
+
+                if AIPauseStore(db_manager).remaining(cookie_id, user_id, item_id):
                     return None
 
-                # 保存AI回复到对话记录
+                # 4. 保存AI回复到对话记录
                 self.save_conversation(chat_id, cookie_id, user_id, item_id, "assistant", reply, intent=None)
-                
+
                 logger.info(f"AI回复生成成功 (账号: {cookie_id}): {reply}")
                 return reply
-                
+
+        except AIReplyGenerationError as e:
+            logger.error(f"AI回复生成失败 {cookie_id}: {e.user_message}")
+            if raise_on_error:
+                raise
+            return None
         except Exception as e:
-            logger.error(f"AI回复生成失败 {cookie_id}: {e}")
+            safe_err = self._sanitize_error_text(e, settings)
+            logger.error(f"AI回复生成失败 {cookie_id}: {safe_err}")
             if hasattr(e, 'response') and hasattr(e.response, 'url'):
-                logger.error(f"请求URL: {e.response.url}")
+                logger.error(f"请求URL: {self._sanitize_url(e.response.url)}")
             if hasattr(e, 'request') and hasattr(e.request, 'url'):
-                logger.error(f"请求URL: {e.request.url}")
+                logger.error(f"请求URL: {self._sanitize_url(e.request.url)}")
+            if raise_on_error:
+                raise AIReplyGenerationError(f"AI回复生成失败: {safe_err}") from e
             return None
 
     async def generate_reply_async(self, message: str, item_info: dict, chat_id: str,

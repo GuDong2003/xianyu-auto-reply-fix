@@ -928,6 +928,68 @@
   border-radius: var(--radius-md);
   cursor: default;
   transition: background-color 0.15s ease, border-color 0.15s ease;
+  flex-shrink: 0;
+}
+
+/* 发布管理页徽章、按钮与暗色模式对比度适配 */
+.pm-badge-publishing {
+  background-color: #f59e0b !important;
+  color: #111827 !important;
+  font-weight: 600;
+}
+
+#publish-manage-section .form-select {
+  -webkit-appearance: none;
+  -moz-appearance: none;
+  appearance: none;
+  padding: 0.5rem 2.25rem 0.5rem 0.85rem;
+  min-height: 40px;
+  line-height: 1.4;
+}
+
+[data-theme="dark"] #publish-manage-section .form-select {
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23cbd5e1' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+  background-repeat: no-repeat;
+  background-position: right 0.75rem center;
+  background-size: 16px 12px;
+}
+
+[data-theme="dark"] .pm-header-token-btn {
+  color: #e0e7ff;
+  border-color: rgba(165, 180, 252, 0.55);
+  background-color: rgba(79, 70, 229, 0.16);
+}
+
+[data-theme="dark"] .pm-header-token-btn:hover,
+[data-theme="dark"] .pm-header-token-btn:focus {
+  color: #ffffff;
+  border-color: #a5b4fc;
+  background-color: rgba(79, 70, 229, 0.36);
+}
+
+#publish-manage-section .table th,
+#publish-manage-section .table td {
+  text-align: left;
+}
+
+[data-theme="dark"] .item-publish-side-item,
+[data-theme="dark"] .item-publish-log-item {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: #e2e8f0;
+}
+
+[data-theme="dark"] .item-publish-side-title {
+  color: #f1f5f9;
+}
+
+[data-theme="dark"] .item-publish-side-meta,
+[data-theme="dark"] .item-publish-log-detail {
+  color: #94a3b8;
+}
+
+[data-theme="dark"] .item-publish-log-detail {
+  background: rgba(15, 23, 42, 0.65);
 }
 
 .menu-sort-item:hover {

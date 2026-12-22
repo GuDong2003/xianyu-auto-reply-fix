@@ -90,6 +90,18 @@ def calculate_md5(file_path: Path) -> str:
     return md5_hash.hexdigest()
 
 
+def calculate_sha256(file_path: Path) -> str:
+    """计算文件SHA-256"""
+    if not file_path.exists():
+        return ""
+
+    sha256_hash = hashlib.sha256()
+    with open(file_path, "rb") as f:
+        for chunk in iter(lambda: f.read(8192), b""):
+            sha256_hash.update(chunk)
+    return sha256_hash.hexdigest()
+
+
 def get_file_size(file_path: Path) -> int:
     """获取文件大小"""
     if not file_path.exists():
@@ -324,11 +336,13 @@ def generate_manifest(
         full_path = base_dir / file_path
 
         md5 = calculate_md5(full_path)
+        sha256 = calculate_sha256(full_path)
         size = get_file_size(full_path)
 
         files.append({
             'path': file_path.replace('\\', '/'),
             'md5': md5,
+            'sha256': sha256,
             'size': size,
             'download_url': build_raw_download_url(owner, repo, version, file_path),
             'requires_restart': needs_restart(file_path),

@@ -21,14 +21,15 @@ AUTO_REPLY:
   retry_interval: 5
 ITEM_DETAIL:
   auto_fetch:
-    enabled: true  # 是否启用自动获取商品详情
-    api_url: https://selfapi.zhinianboke.com/api/getItemDetail  # 外部API地址
+    enabled: true  # 是否启用自动获取商品详情（默认走本地浏览器抓取，不再外发第三方API）
+    api_url: ''  # 已废弃的第三方外部API占位（默认留空）
     timeout: 30  # 请求超时时间（秒）
     max_concurrent: 3  # 最大并发请求数
     retry_delay: 0.5  # 请求间隔（秒）
 YIFAN_API:
-  callback_url: http://116.196.116.76/yifan.php  # 亦凡API回调地址（中转服务器）
-  query_url: http://116.196.116.76/yifan.php  # 订单查询页面地址
+  order_create_url: ''  # 亦凡API下单地址（按需自行配置）
+  callback_url: ''  # 亦凡API回调地址（按需自行配置）
+  query_url: ''  # 订单查询页面地址（按需自行配置）
 COOKIES:
   last_update_time: ''
   value: ''

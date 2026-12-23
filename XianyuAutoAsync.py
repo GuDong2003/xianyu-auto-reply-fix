@@ -42,7 +42,7 @@ from utils.notification_dispatcher import (
 )
 from utils.item_pagination import normalize_item_list_page_size
 from utils.item_sync import sync_all_item_pages
-from utils.ai_item_context import build_ai_item_info
+from utils.ai_item_context import build_ai_item_info, extract_item_fields_from_pc_detail
 from utils.ai_pause import AIPauseStore, pause_after_manual_reply
 
 
@@ -9803,7 +9803,34 @@ class XianyuLive:
             else:
                 logger.info(f"强制刷新商品详情，跳过缓存: {item_id}")
 
-            # 2. 尝试使用浏览器获取商品详情
+            # 2. 优先通过闲鱼PC商品详情API获取结构化描述与规格，失败再回退浏览器
+            try:
+                api_res = await self.get_item_info(item_id)
+                seller_id = self._extract_seller_id_from_pc_detail(api_res)
+                my_id = str(getattr(self, 'myid', '') or '').strip()
+                if seller_id and my_id and seller_id != my_id:
+                    logger.info(
+                        f"【{self.cookie_id}】跳过写入非本账号商品详情: item_id={item_id}, seller_id={seller_id}, myid={my_id}"
+                    )
+                else:
+                    fields = extract_item_fields_from_pc_detail(api_res)
+                    if fields and (fields.get('item_detail') or fields.get('item_description')):
+                        from db_manager import db_manager
+                        if (seller_id and my_id and seller_id == my_id) or (
+                            not seller_id and db_manager.get_item_info(self.cookie_id, item_id)
+                        ):
+                            db_manager.upsert_item_context_from_api(
+                                self.cookie_id, item_id, fields, overwrite_detail=force_refresh
+                            )
+                        detail_text = fields.get('item_detail') or fields.get('item_description') or ''
+                        if detail_text:
+                            await self._add_to_item_cache(item_id, detail_text)
+                            logger.info(f"成功通过API获取商品详情: {item_id}, 长度: {len(detail_text)}")
+                            return detail_text
+            except Exception as api_detail_err:
+                logger.debug(f"API获取商品详情失败，回退浏览器抓取: {item_id}, 错误: {self._safe_str(api_detail_err)}")
+
+            # 3. 尝试使用浏览器获取商品详情
             detail_from_browser = await self._fetch_item_detail_from_browser(item_id)
             if detail_from_browser:
                 # 保存到缓存（带大小限制）
@@ -10615,6 +10642,24 @@ class XianyuLive:
             await asyncio.sleep(0.5)
             return await self.get_item_info(item_id, retry_count + 1)
 
+    @staticmethod
+    def _extract_seller_id_from_pc_detail(detail) -> str:
+        """从闲鱼 PC 商品详情响应中提取卖家 ID。"""
+        if not isinstance(detail, dict):
+            return ''
+        data = detail.get('data') or {}
+        if not isinstance(data, dict):
+            return ''
+        seller = data.get('sellerDO') or {}
+        item_do = data.get('itemDO') or {}
+        seller_id = (
+            (seller.get('sellerId') if isinstance(seller, dict) else None)
+            or (seller.get('userId') if isinstance(seller, dict) else None)
+            or (item_do.get('sellerId') if isinstance(item_do, dict) else None)
+            or ''
+        )
+        return str(seller_id).strip()
+
     async def _is_item_owned_by_self(self, item_id: str):
         """判断商品是否属于本账号，用于区分本账号在会话中的买家/卖家身份。
 
@@ -10645,18 +10690,19 @@ class XianyuLive:
         # 本地没有：调商品详情接口比对卖家ID（结果缓存，避免重复请求）
         try:
             detail = await self.get_item_info(item_id)
-            data = (detail or {}).get('data') or {}
-            seller = data.get('sellerDO') or {}
-            seller_id = str(
-                seller.get('sellerId')
-                or seller.get('userId')
-                or (data.get('itemDO') or {}).get('sellerId')
-                or ''
-            ).strip()
+            seller_id = self._extract_seller_id_from_pc_detail(detail)
             if seller_id:
                 owned = seller_id == str(self.myid)
                 cache[item_id] = owned
-                if not owned:
+                if owned:
+                    try:
+                        fields = extract_item_fields_from_pc_detail(detail)
+                        if fields:
+                            from db_manager import db_manager
+                            db_manager.upsert_item_context_from_api(self.cookie_id, item_id, fields)
+                    except Exception as sync_err:
+                        logger.debug(f"【{self.cookie_id}】顺带同步商品上下文失败: {self._safe_str(sync_err)}")
+                else:
                     logger.info(
                         f"【{self.cookie_id}】商品 {item_id} 属于卖家 {seller_id}，"
                         f"本账号({self.myid})在该会话中是买家身份"
@@ -10711,12 +10757,25 @@ class XianyuLive:
                         logger.info(f"【{self.cookie_id}】从消息内容中提取商品ID: {id_match.group(1)}")
                         return id_match.group(1)
 
-            # 方法2: 遍历整个消息结构查找可能的商品ID
-            # 跳过的字段: "1" 是会话ID(chat_id/cid)，不包含商品ID
-            # 跳过可能包含非商品ID的字段
-            skip_keys = {'1', 'tradeId', 'trade_id', 'bizId', 'biz_id', 'orderId', 'order_id',
+            # 方法2: 优先从结构化协议字段 reminderUrl 提取，再递归查找
+            msg_1 = message.get('1')
+            msg_4 = message.get('4')
+            for url_candidate in (
+                (msg_1.get('10', {}).get('reminderUrl') if isinstance(msg_1, dict) and isinstance(msg_1.get('10'), dict) else None),
+                (msg_4.get('reminderUrl') if isinstance(msg_4, dict) else None),
+            ):
+                if isinstance(url_candidate, str) and url_candidate:
+                    url_match = re.search(r'[?&]itemId=(\d{10,})', url_candidate)
+                    if url_match:
+                        logger.info(f"从reminderUrl中提取商品ID: {url_match.group(1)}")
+                        return url_match.group(1)
+
+            # 跳过的字段: 简化消息中 "1" 为字符串会话ID(sid)，完整消息中 "1" 为字典载荷不可跳过
+            # 同时跳过买家聊天/展示正文字段，避免买家发送的第三方链接覆盖真实商品ID
+            skip_keys = {'tradeId', 'trade_id', 'bizId', 'biz_id', 'orderId', 'order_id',
                         'userId', 'user_id', 'senderId', 'sender_id', 'receiverId', 'receiver_id',
-                        'chatId', 'chat_id', 'conversationId', 'conversation_id', 'msgId', 'msg_id'}
+                        'chatId', 'chat_id', 'conversationId', 'conversation_id', 'msgId', 'msg_id',
+                        'reminderContent', 'reminderTitle', 'reminderNotice', 'detailNotice', 'summary'}
 
             def find_item_id_recursive(obj, path=""):
                 if isinstance(obj, dict):
@@ -10730,7 +10789,7 @@ class XianyuLive:
 
                     # 递归查找（跳过chat_id和其他非商品ID字段）
                     for key, value in obj.items():
-                        if key in skip_keys:
+                        if key in skip_keys or (key == '1' and isinstance(value, str)):
                             continue
                         result = find_item_id_recursive(value, f"{path}.{key}" if path else key)
                         if result:
@@ -10740,11 +10799,15 @@ class XianyuLive:
                     # 跳过chat_id格式的字符串（如 "56226853668@goofish"）
                     if '@goofish' in obj or '@xianyu' in obj:
                         return None
-                    # 只从URL中提取itemId参数，不从普通字符串中提取数字（避免误提取）
-                    if 'itemId=' in obj:
-                        id_match = re.search(r'itemId=(\d{10,})', obj)
+                    # 从URL或内嵌JSON片段中提取itemId参数
+                    for pattern in (
+                        r'itemId=(\d{10,})',
+                        r'(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=(\d{10,})',
+                        r'["\']itemId["\']\s*:\s*["\']?(\d{10,})["\']?',
+                    ):
+                        id_match = re.search(pattern, obj)
                         if id_match:
-                            logger.info(f"从{path}的URL参数中提取商品ID: {id_match.group(1)}")
+                            logger.info(f"从{path}的字符串载荷中提取商品ID: {id_match.group(1)}")
                             return id_match.group(1)
 
                 return None
@@ -11067,20 +11130,136 @@ class XianyuLive:
                 logger.warning(f"账号 {self.cookie_id} 未启用AI回复")
                 return None
 
-            # 从数据库获取商品信息
+            # 从数据库获取商品信息，缺失或缺少描述时按真实 item_id 自动补拉
             from db_manager import db_manager
-            item_info_raw = db_manager.get_item_info(self.cookie_id, item_id)
+            normalized_item_id = str(item_id or '').strip()
+            has_valid_item_id = bool(
+                normalized_item_id
+                and not normalized_item_id.startswith('auto_')
+                and normalized_item_id != '未知商品'
+            )
+            # 缺失有效 item_id 时优先回溯会话历史，再兜底从消息文本链接提取
+            from_untrusted_text = False
+            if not has_valid_item_id and chat_id:
+                recovered_item_id = db_manager.get_latest_chat_item_id(self.cookie_id, chat_id)
+                if recovered_item_id:
+                    normalized_item_id = recovered_item_id
+                    has_valid_item_id = True
+                    logger.info(f"【{self.cookie_id}】AI回复通过会话历史找回商品ID: {normalized_item_id}")
+            if not has_valid_item_id and isinstance(send_message, str) and send_message:
+                link_match = re.search(
+                    r'(?:itemId=|(?:goofish\.com|2\.taobao\.com|tb\.cn)/item\?[^"\'\s]*\bid=)(\d{10,})',
+                    send_message,
+                )
+                if link_match:
+                    normalized_item_id = link_match.group(1)
+                    has_valid_item_id = True
+                    from_untrusted_text = True
+                    logger.info(f"【{self.cookie_id}】从消息文本链接中提取商品ID: {normalized_item_id}")
 
-            if not item_info_raw:
-                logger.warning(f"数据库中无商品信息: {item_id}")
+            effective_item_id = normalized_item_id if has_valid_item_id else item_id
+            item_info_raw = db_manager.get_item_info(self.cookie_id, effective_item_id) if has_valid_item_id else None
+            item_info = build_ai_item_info(item_info_raw) if item_info_raw else None
+
+            if has_valid_item_id and (item_info is None or item_info.get('desc') == '暂无商品描述'):
+                cooldown_map = getattr(self, '_item_detail_fetch_cooldown', None)
+                if cooldown_map is None:
+                    cooldown_map = self._item_detail_fetch_cooldown = {}
+                cooldown_seconds = 300
+                last_fail_ts = cooldown_map.get(effective_item_id, 0.0)
+                if time.time() - last_fail_ts < cooldown_seconds:
+                    logger.debug(
+                        f"【{self.cookie_id}】商品 {effective_item_id} 处于详情补拉冷却期，跳过本次实时请求"
+                    )
+                else:
+                    try:
+                        detail = await self.get_item_info(effective_item_id)
+                        seller_id = self._extract_seller_id_from_pc_detail(detail)
+                        my_id = str(getattr(self, 'myid', '') or '').strip()
+                        ownership_cache = getattr(self, '_item_ownership_cache', None)
+                        if ownership_cache is None:
+                            ownership_cache = self._item_ownership_cache = {}
+                        if seller_id and my_id:
+                            ownership_cache[effective_item_id] = (seller_id == my_id)
+
+                        if seller_id and my_id and seller_id != my_id:
+                            logger.warning(
+                                f"【{self.cookie_id}】拒绝写入非本账号商品 {effective_item_id} "
+                                f"(seller_id={seller_id}, myid={my_id}, from_text={from_untrusted_text})"
+                            )
+                            cooldown_map[effective_item_id] = time.time()
+                        else:
+                            fields = extract_item_fields_from_pc_detail(detail)
+                            if fields:
+                                can_persist = (
+                                    (seller_id and my_id and seller_id == my_id)
+                                    or (item_info_raw is not None and not seller_id)
+                                )
+                                if can_persist:
+                                    db_manager.upsert_item_context_from_api(self.cookie_id, effective_item_id, fields)
+                                    refreshed_raw = db_manager.get_item_info(self.cookie_id, effective_item_id)
+                                    if refreshed_raw:
+                                        item_info = build_ai_item_info(refreshed_raw)
+                                    else:
+                                        merged_raw = dict(item_info_raw or {})
+                                        for key in ('item_title', 'item_price', 'item_category', 'item_detail', 'is_multi_spec'):
+                                            if fields.get(key) not in (None, ''):
+                                                merged_raw[key] = fields[key]
+                                        item_info = build_ai_item_info(merged_raw)
+                                elif not from_untrusted_text:
+                                    logger.debug(
+                                        f"【{self.cookie_id}】商品 {effective_item_id} 未确认卖家归属，跳过写入本地 item_info"
+                                    )
+                                if item_info and item_info.get('desc') != '暂无商品描述':
+                                    cooldown_map.pop(effective_item_id, None)
+                                else:
+                                    cooldown_map[effective_item_id] = time.time()
+                            else:
+                                cooldown_map[effective_item_id] = time.time()
+                    except Exception as fetch_err:
+                        cooldown_map[effective_item_id] = time.time()
+                        logger.warning(f"【{self.cookie_id}】实时补拉商品 {effective_item_id} 详情失败: {self._safe_str(fetch_err)}")
+
+            if not item_info:
+                logger.warning(f"数据库中无商品信息且未能实时获取: {effective_item_id}")
                 # 使用默认商品信息
                 item_info = {
                     'title': '商品信息获取失败',
                     'price': 0,
                     'desc': '暂无商品描述'
                 }
-            else:
-                item_info = build_ai_item_info(item_info_raw)
+
+            if has_valid_item_id:
+                try:
+                    ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+                    updated_fields = {}
+                    if ai_settings.get('use_auto_reply_as_prompt'):
+                        auto_reply_context = db_manager.get_item_auto_reply_context(self.cookie_id, effective_item_id)
+                        if auto_reply_context:
+                            updated_fields['auto_reply_context'] = auto_reply_context
+                    # 显式写入该键（含空串），避免 _build_messages 在查询为空时二次查库
+                    if ai_settings.get('use_item_chat_history_as_prompt', False):
+                        updated_fields['item_chat_history_context'] = db_manager.get_item_chat_history_context(
+                            self.cookie_id,
+                            effective_item_id,
+                            exclude_chat_id=chat_id,
+                        )
+                    else:
+                        updated_fields['item_chat_history_context'] = ''
+                    item_info = dict(item_info)
+                    item_info.update(updated_fields)
+                except Exception as auto_ctx_err:
+                    logger.debug(f"【{self.cookie_id}】加载商品自动回复/历史聊天提示词失败: {self._safe_str(auto_ctx_err)}")
+
+            logger.info(
+                f"【{self.cookie_id}】AI上下文摘要: item_id={effective_item_id}, "
+                f"title={str(item_info.get('title') or '')[:30]}, price={item_info.get('price', '未知')}, "
+                f"desc_len={len(str(item_info.get('desc') or ''))}, "
+                f"ai_prompt_len={len(str(item_info.get('ai_prompt') or ''))}, "
+                f"auto_reply_len={len(str(item_info.get('auto_reply_context') or ''))}, "
+                f"item_chat_history_len={len(str(item_info.get('item_chat_history_context') or ''))}, "
+                f"sku_count={len(item_info.get('sku_rows') or [])}"
+            )
 
             # 生成AI回复
             # 由于外部已实现防抖机制，跳过内部等待（skip_wait=True）
@@ -11090,7 +11269,7 @@ class XianyuLive:
                 chat_id=chat_id,
                 cookie_id=self.cookie_id,
                 user_id=send_user_id,
-                item_id=item_id,
+                item_id=effective_item_id,
                 skip_wait=True  # 跳过内部等待，因为外部已实现防抖
             )
 
@@ -17414,10 +17593,24 @@ class XianyuLive:
             reply = None
             reply_source = None
 
+            try:
+                ai_settings = db_manager.get_ai_reply_settings(self.cookie_id) or {}
+            except Exception:
+                ai_settings = {}
+            ai_paused_for_buyer = bool(AIPauseStore(db_manager).remaining(self.cookie_id, send_user_id, item_id))
+            ai_can_use_item_reply = bool(
+                ai_settings.get('ai_enabled')
+                and ai_settings.get('use_auto_reply_as_prompt')
+                and not skip_ai_reply
+                and not ai_paused_for_buyer
+            )
+
             # 按 README 定义的优先级处理：
             # 指定商品回复 > 商品专用关键词 > 通用关键词 > 默认回复 > AI回复
-            reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
-            if reply:
+            # 若开启了「将商品自动回复作为 AI 提示词」，则指定商品回复作为 AI 提示词上下文（AI失败时仍回退该回复）
+            item_specific_reply = await self.get_item_specific_reply(send_user_name, send_user_id, send_message, item_id)
+            if item_specific_reply and not ai_can_use_item_reply:
+                reply = item_specific_reply
                 reply_source = '指定商品'
             else:
                 # 1. 尝试关键词匹配（内部已区分商品专用关键词和通用关键词）
@@ -17429,21 +17622,23 @@ class XianyuLive:
                 elif reply:
                     reply_source = '关键词'  # 标记为关键词回复
                 else:
-                    # 2. 关键词匹配失败后，使用默认回复兜底
-                    reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
-                    if reply == "EMPTY_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
-                        return
-                    elif reply == "SKIP_REPLY":
-                        logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
-                        return
-                    elif reply:
-                        reply_source = '默认'
-                    else:
+                    # 2. 关键词匹配失败后，若非 AI接管指定商品回复场景，使用默认回复兜底
+                    if not (item_specific_reply and ai_can_use_item_reply):
+                        reply = await self.get_default_reply(send_user_name, send_user_id, send_message, chat_id, item_id)
+                        if reply == "EMPTY_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复内容为空，跳过自动回复")
+                            return
+                        elif reply == "SKIP_REPLY":
+                            logger.info(f"[{msg_time}] 【{self.cookie_id}】默认回复已命中过当前会话，跳过自动回复")
+                            return
+                        elif reply:
+                            reply_source = '默认'
+
+                    if not reply:
                         # 3. 最后尝试AI回复
                         if skip_ai_reply:
                             logger.info(f"[{msg_time}] 【{self.cookie_id}】命中消息过滤规则，跳过AI回复")
-                        elif AIPauseStore(db_manager).remaining(self.cookie_id,send_user_id,item_id):
+                        elif ai_paused_for_buyer:
                             logger.info('当前买家和商品处于人工接管的AI暂停期')
                         else:
                             reply = await self.get_ai_reply(send_user_name, send_user_id, send_message, item_id, chat_id)
@@ -17481,6 +17676,10 @@ class XianyuLive:
                                             f"[{msg_time}] 【{self.cookie_id}】AI回复发送前命中{matched_names}，"
                                             "已执行规则动作，AI回复继续发送"
                                         )
+                            elif item_specific_reply and ai_can_use_item_reply:
+                                logger.info(f"[{msg_time}] 【{self.cookie_id}】AI回复未生成，回退发送指定商品回复")
+                                reply = item_specific_reply
+                                reply_source = '指定商品'
 
             # 注意：这里只有商品ID，没有标题和详情，根据新的规则不保存到数据库
             # 商品信息会在其他有完整信息的地方保存（如发货规则匹配时）
@@ -17979,6 +18178,15 @@ class XianyuLive:
 
                 chat_id_raw = message_1.get("2", "")
                 chat_id = chat_id_raw.split('@')[0] if '@' in str(chat_id_raw) else str(chat_id_raw)
+                if (not item_id or str(item_id).startswith('auto_') or item_id == '未知商品') and chat_id:
+                    try:
+                        from db_manager import db_manager as _db_item_lookup
+                        recovered_item_id = _db_item_lookup.get_latest_chat_item_id(self.cookie_id, chat_id)
+                        if recovered_item_id:
+                            logger.info(f"【{self.cookie_id}】[{msg_id}] 通过会话历史找回商品ID: {item_id} -> {recovered_item_id}")
+                            item_id = recovered_item_id
+                    except Exception as _item_lookup_err:
+                        logger.debug(f"【{self.cookie_id}】[{msg_id}] 会话商品ID回查失败: {self._safe_str(_item_lookup_err)}")
 
                 sender_nick_raw = str(message_10.get("senderNick") or '').strip()
                 if sender_nick_raw:

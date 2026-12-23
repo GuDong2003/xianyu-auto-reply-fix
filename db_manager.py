@@ -443,6 +443,9 @@ class DBManager:
                 max_discount_amount INTEGER DEFAULT 100,
                 max_bargain_rounds INTEGER DEFAULT 3,
                 custom_prompts TEXT,
+                bargain_config TEXT DEFAULT '',
+                use_auto_reply_as_prompt BOOLEAN DEFAULT FALSE,
+                use_item_chat_history_as_prompt BOOLEAN DEFAULT FALSE,
                 created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
                 FOREIGN KEY (cookie_id) REFERENCES cookies(id) ON DELETE CASCADE
@@ -868,6 +871,7 @@ class DBManager:
             )
             ''')
             self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_chat_messages_lookup ON chat_messages(cookie_id, chat_id, created_at)")
+            self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_chat_messages_item_lookup ON chat_messages(cookie_id, item_id, id)")
 
             # 创建默认回复记录表（记录已回复的chat_id）
             cursor.execute('''
@@ -1215,13 +1219,25 @@ Cookie数量: {cookie_count}
             # 迁移notification_templates表以支持新的模板类型
             self._migrate_notification_templates(cursor)
 
-            # 检查ai_reply_settings表是否存在api_type列
+            # 检查ai_reply_settings表是否存在新增列
             cursor.execute("PRAGMA table_info(ai_reply_settings)")
             ai_columns = [column[1] for column in cursor.fetchall()]
             if 'api_type' not in ai_columns:
                 logger.info("添加ai_reply_settings表的api_type列...")
                 cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN api_type TEXT DEFAULT ''")
                 logger.info("数据库迁移完成：添加api_type列")
+            if 'bargain_config' not in ai_columns:
+                logger.info("添加ai_reply_settings表的bargain_config列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN bargain_config TEXT DEFAULT ''")
+                logger.info("数据库迁移完成：添加bargain_config列")
+            if 'use_auto_reply_as_prompt' not in ai_columns:
+                logger.info("添加ai_reply_settings表的use_auto_reply_as_prompt列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN use_auto_reply_as_prompt BOOLEAN DEFAULT FALSE")
+                logger.info("数据库迁移完成：添加use_auto_reply_as_prompt列")
+            if 'use_item_chat_history_as_prompt' not in ai_columns:
+                logger.info("添加ai_reply_settings表的use_item_chat_history_as_prompt列...")
+                cursor.execute("ALTER TABLE ai_reply_settings ADD COLUMN use_item_chat_history_as_prompt BOOLEAN DEFAULT FALSE")
+                logger.info("数据库迁移完成：添加use_item_chat_history_as_prompt列")
 
             # 检查ai_config_presets表是否存在api_type列
             cursor.execute("PRAGMA table_info(ai_config_presets)")
@@ -3426,13 +3442,22 @@ Cookie数量: {cookie_count}
         """保存AI回复设置"""
         with self.lock:
             try:
+                raw_bargain = settings.get('bargain_config', '')
+                if isinstance(raw_bargain, dict):
+                    bargain_config_str = json.dumps(raw_bargain, ensure_ascii=False)
+                else:
+                    bargain_config_str = str(raw_bargain or '')
+                use_auto_reply_as_prompt = bool(settings.get('use_auto_reply_as_prompt', False))
+                use_item_chat_history_as_prompt = bool(settings.get('use_item_chat_history_as_prompt', False))
+
                 cursor = self.conn.cursor()
                 cursor.execute('''
                 INSERT OR REPLACE INTO ai_reply_settings
                 (cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                  max_discount_percent, max_discount_amount, max_bargain_rounds,
-                 custom_prompts, updated_at)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
+                 custom_prompts, bargain_config, use_auto_reply_as_prompt,
+                 use_item_chat_history_as_prompt, updated_at)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP)
                 ''', (
                     cookie_id,
                     settings.get('ai_enabled', False),
@@ -3443,7 +3468,10 @@ Cookie数量: {cookie_count}
                     settings.get('max_discount_percent', 10),
                     settings.get('max_discount_amount', 100),
                     settings.get('max_bargain_rounds', 3),
-                    settings.get('custom_prompts', '')
+                    settings.get('custom_prompts', ''),
+                    bargain_config_str,
+                    use_auto_reply_as_prompt,
+                    use_item_chat_history_as_prompt,
                 ))
                 self.conn.commit()
                 logger.debug(f"AI回复设置保存成功: {cookie_id}")
@@ -3461,7 +3489,8 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, bargain_config, use_auto_reply_as_prompt,
+                       use_item_chat_history_as_prompt
                 FROM ai_reply_settings WHERE cookie_id = ?
                 ''', (cookie_id,))
 
@@ -3476,7 +3505,10 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': result[5],
                         'max_discount_amount': result[6],
                         'max_bargain_rounds': result[7],
-                        'custom_prompts': result[8]
+                        'custom_prompts': result[8],
+                        'bargain_config': result[9] or '',
+                        'use_auto_reply_as_prompt': bool(result[10]),
+                        'use_item_chat_history_as_prompt': bool(result[11]),
                     }
                 else:
                     # 返回默认设置
@@ -3489,7 +3521,10 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': 10,
                         'max_discount_amount': 100,
                         'max_bargain_rounds': 3,
-                        'custom_prompts': ''
+                        'custom_prompts': '',
+                        'bargain_config': '',
+                        'use_auto_reply_as_prompt': False,
+                        'use_item_chat_history_as_prompt': False,
                     }
             except Exception as e:
                 logger.error(f"获取AI回复设置失败: {e}")
@@ -3502,7 +3537,10 @@ Cookie数量: {cookie_count}
                     'max_discount_percent': 10,
                     'max_discount_amount': 100,
                     'max_bargain_rounds': 3,
-                    'custom_prompts': ''
+                    'custom_prompts': '',
+                    'bargain_config': '',
+                    'use_auto_reply_as_prompt': False,
+                    'use_item_chat_history_as_prompt': False,
                 }
 
     def get_all_ai_reply_settings(self) -> Dict[str, dict]:
@@ -3513,7 +3551,8 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                 SELECT cookie_id, ai_enabled, model_name, api_key, base_url, api_type,
                        max_discount_percent, max_discount_amount, max_bargain_rounds,
-                       custom_prompts
+                       custom_prompts, bargain_config, use_auto_reply_as_prompt,
+                       use_item_chat_history_as_prompt
                 FROM ai_reply_settings
                 ''')
 
@@ -3529,7 +3568,10 @@ Cookie数量: {cookie_count}
                         'max_discount_percent': row[6],
                         'max_discount_amount': row[7],
                         'max_bargain_rounds': row[8],
-                        'custom_prompts': row[9]
+                        'custom_prompts': row[9],
+                        'bargain_config': row[10] or '',
+                        'use_auto_reply_as_prompt': bool(row[11]),
+                        'use_item_chat_history_as_prompt': bool(row[12]),
                     }
 
                 return result
@@ -7568,6 +7610,139 @@ Cookie数量: {cookie_count}
             logger.error(f"获取商品信息失败: {e}")
             return None
 
+    def get_latest_chat_item_id(self, cookie_id: str, chat_id: str) -> Optional[str]:
+        """按会话ID回查最近一次记录的有效商品ID（过滤auto_占位ID）。"""
+        normalized_chat_id = str(chat_id or '').strip().split('@')[0]
+        if not cookie_id or not normalized_chat_id:
+            return None
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT item_id FROM chat_messages
+                WHERE cookie_id = ? AND chat_id = ?
+                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
+                  AND item_id NOT LIKE 'auto_%' AND item_id != '未知商品'
+                ORDER BY id DESC LIMIT 1
+                ''', (cookie_id, normalized_chat_id))
+                row = cursor.fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+
+                cursor.execute('''
+                SELECT item_id FROM ai_conversations
+                WHERE cookie_id = ? AND chat_id = ?
+                  AND item_id IS NOT NULL AND TRIM(item_id) != ''
+                  AND item_id NOT LIKE 'auto_%' AND item_id NOT IN ('未知商品', 'test_item')
+                ORDER BY id DESC LIMIT 1
+                ''', (cookie_id, normalized_chat_id))
+                row = cursor.fetchone()
+                if row and row[0]:
+                    return str(row[0]).strip()
+                return None
+        except Exception as e:
+            logger.debug(f"回查会话商品ID失败: cookie_id={cookie_id}, chat_id={normalized_chat_id}, error={e}")
+            return None
+
+    def upsert_item_context_from_api(self, cookie_id: str, item_id: str, fields: dict, overwrite_detail: bool = False) -> bool:
+        """从商品详情API提取的字段安全写入或补全 item_info，仅写入 item_detail（避免 item_description 遮蔽后续编辑/强制刷新）且不覆盖 ai_prompt。"""
+        normalized_item_id = str(item_id or '').strip()
+        if not cookie_id or not normalized_item_id or normalized_item_id.startswith('auto_'):
+            return False
+        if not isinstance(fields, dict):
+            return False
+
+        new_title = str(fields.get('item_title') or '').strip()
+        new_desc = str(fields.get('item_description') or '').strip()
+        new_price = str(fields.get('item_price') or '').strip()
+        new_category = str(fields.get('item_category') or '').strip()
+        new_detail = str(fields.get('item_detail') or '').strip() or new_desc
+        new_is_multi_spec = bool(fields.get('is_multi_spec'))
+
+        if not new_title and not new_detail:
+            return False
+
+        try:
+            from utils.ai_item_context import readable_description
+
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                SELECT item_title, item_description, item_category, item_price, item_detail, is_multi_spec
+                FROM item_info
+                WHERE cookie_id = ? AND item_id = ?
+                ''', (cookie_id, normalized_item_id))
+                existing = cursor.fetchone()
+
+                if not existing:
+                    cursor.execute('''
+                    INSERT INTO item_info (
+                        cookie_id, item_id, item_title, item_description,
+                        item_category, item_price, item_detail, is_multi_spec,
+                        created_at, updated_at
+                    )
+                    VALUES (?, ?, ?, '', ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                    ''', (
+                        cookie_id,
+                        normalized_item_id,
+                        new_title,
+                        new_category,
+                        new_price,
+                        new_detail,
+                        1 if new_is_multi_spec else 0,
+                    ))
+                    self.conn.commit()
+                    logger.info(f"API补充新增商品信息: {normalized_item_id} - {new_title}")
+                    return True
+
+                old_title, old_desc, old_cat, old_price, old_detail, old_multi_spec = existing
+                update_parts = []
+                params = []
+
+                if new_title and not str(old_title or '').strip():
+                    update_parts.append("item_title = ?")
+                    params.append(new_title)
+                if new_category and not str(old_cat or '').strip():
+                    update_parts.append("item_category = ?")
+                    params.append(new_category)
+                if new_price and not str(old_price or '').strip():
+                    update_parts.append("item_price = ?")
+                    params.append(new_price)
+
+                old_detail_str = str(old_detail or '').strip()
+                should_update_detail = bool(
+                    new_detail and (
+                        overwrite_detail
+                        or not old_detail_str
+                        or readable_description(old_detail_str) == '暂无商品描述'
+                    )
+                )
+                if should_update_detail:
+                    if new_detail != old_detail_str:
+                        update_parts.append("item_detail = ?")
+                        params.append(new_detail)
+                    if str(old_desc or '').strip():
+                        update_parts.append("item_description = ''")
+
+                if new_is_multi_spec and not bool(old_multi_spec):
+                    update_parts.append("is_multi_spec = 1")
+
+                if update_parts:
+                    update_parts.append("updated_at = CURRENT_TIMESTAMP")
+                    params.extend([cookie_id, normalized_item_id])
+                    sql = f"UPDATE item_info SET {', '.join(update_parts)} WHERE cookie_id = ? AND item_id = ?"
+                    self._execute_sql(cursor, sql, params)
+                    self.conn.commit()
+                    logger.info(f"API补全商品上下文: {normalized_item_id}")
+                return True
+        except Exception as e:
+            logger.error(f"API写入商品上下文失败: {e}")
+            try:
+                self.conn.rollback()
+            except Exception:
+                pass
+            return False
+
     def update_item_multi_spec_status(self, cookie_id: str, item_id: str, is_multi_spec: bool) -> bool:
         """更新商品的多规格状态"""
         try:
@@ -7781,8 +7956,8 @@ Cookie数量: {cookie_count}
         try:
             with self.lock:
                 cursor = self.conn.cursor()
-                # 只更新item_detail字段，不影响其他字段
-                fields = ['item_detail = ?', 'updated_at = CURRENT_TIMESTAMP']
+                # 更新 item_detail 时同步清空历史遗留的 item_description，避免遮蔽最新编辑或强制刷新内容
+                fields = ['item_detail = ?', "item_description = ''", 'updated_at = CURRENT_TIMESTAMP']
                 values = [item_detail]
                 if ai_prompt is not None:
                     fields.append('ai_prompt = ?')
@@ -9914,6 +10089,152 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"获取指定商品回复失败: {e}")
             return None
+
+    def get_item_auto_reply_context(self, cookie_id: str, item_id: str) -> str:
+        """获取指定商品的自动回复内容与商品专用关键词，整理为 AI 提示词参考文本。"""
+        normalized_item_id = str(item_id or '').strip()
+        if (
+            not cookie_id
+            or not normalized_item_id
+            or normalized_item_id.startswith('auto_')
+            or normalized_item_id in ('未知商品', 'test_item')
+        ):
+            return ''
+        try:
+            from utils.ai_item_context import format_item_auto_reply_context
+
+            item_reply = self.get_item_reply(cookie_id, normalized_item_id)
+            reply_content = item_reply.get('reply_content', '') if item_reply else ''
+            item_keywords = self.get_keywords_by_item_id(cookie_id, normalized_item_id)
+            return format_item_auto_reply_context(reply_content, item_keywords)
+        except Exception as e:
+            logger.debug(f"获取商品自动回复上下文失败: cookie_id={cookie_id}, item_id={normalized_item_id}, error={e}")
+            return ''
+
+    def get_item_chat_history_context(
+        self,
+        cookie_id: str,
+        item_id: str,
+        exclude_chat_id: str = None,
+        max_pairs: int = 8,
+        max_chars: int = 1200,
+        scan_limit: int = 200,
+    ) -> str:
+        """从同账号同商品的历史会话中提取去噪脱敏后的问答摘要（排除当前会话）。"""
+        normalized_item_id = str(item_id or '').strip()
+        if (
+            not cookie_id
+            or not normalized_item_id
+            or normalized_item_id.startswith('auto_')
+            or normalized_item_id in ('未知商品', 'test_item')
+        ):
+            return ''
+
+        norm_exclude_chat = str(exclude_chat_id or '').strip().split('@')[0]
+        try:
+            from utils.ai_item_context import build_item_chat_history_context
+
+            # 先在锁内读取原始记录，释放锁后再执行正则去噪与脱敏清洗，避免长时间持锁
+            with self.lock:
+                cursor = self.conn.cursor()
+                if norm_exclude_chat:
+                    cursor.execute('''
+                        SELECT id, chat_id, content, content_type, direction, reply_source
+                        FROM chat_messages
+                        WHERE cookie_id = ? AND item_id = ? AND chat_id != ?
+                        ORDER BY id DESC LIMIT ?
+                    ''', (cookie_id, normalized_item_id, norm_exclude_chat, scan_limit))
+                else:
+                    cursor.execute('''
+                        SELECT id, chat_id, content, content_type, direction, reply_source
+                        FROM chat_messages
+                        WHERE cookie_id = ? AND item_id = ?
+                        ORDER BY id DESC LIMIT ?
+                    ''', (cookie_id, normalized_item_id, scan_limit))
+                chat_rows = cursor.fetchall()
+
+            if chat_rows:
+                ordered_msgs = [
+                    {
+                        'chat_id': row[1],
+                        'content': row[2],
+                        'content_type': row[3],
+                        'direction': row[4],
+                        'reply_source': row[5],
+                    }
+                    for row in reversed(chat_rows)
+                ]
+                summary = build_item_chat_history_context(
+                    ordered_msgs, max_pairs=max_pairs, max_chars=max_chars
+                )
+                if summary:
+                    return summary
+
+            # 兜底：若 chat_messages 暂无有效记录，则回查 ai_conversations（同样释放锁后再清洗）
+            with self.lock:
+                cursor = self.conn.cursor()
+                if norm_exclude_chat:
+                    cursor.execute('''
+                        SELECT id, chat_id, role, content
+                        FROM ai_conversations
+                        WHERE cookie_id = ? AND item_id = ?
+                          AND chat_id NOT LIKE 'test_%' AND chat_id != ?
+                        ORDER BY id DESC LIMIT ?
+                    ''', (cookie_id, normalized_item_id, norm_exclude_chat, scan_limit))
+                else:
+                    cursor.execute('''
+                        SELECT id, chat_id, role, content
+                        FROM ai_conversations
+                        WHERE cookie_id = ? AND item_id = ?
+                          AND chat_id NOT LIKE 'test_%'
+                        ORDER BY id DESC LIMIT ?
+                    ''', (cookie_id, normalized_item_id, scan_limit))
+                ai_rows = cursor.fetchall()
+
+            if ai_rows:
+                ordered_ai_msgs = [
+                    {
+                        'chat_id': row[1],
+                        'direction': 2 if row[2] == 'user' else 1,
+                        'content': row[3],
+                        'content_type': 1,
+                        'reply_source': 'AI' if row[2] != 'user' else '',
+                    }
+                    for row in reversed(ai_rows)
+                ]
+                return build_item_chat_history_context(
+                    ordered_ai_msgs, max_pairs=max_pairs, max_chars=max_chars
+                )
+            return ''
+        except Exception as e:
+            logger.debug(
+                f"获取同商品历史聊天摘要失败: cookie_id={cookie_id}, item_id={normalized_item_id}, error={e}"
+            )
+            return ''
+
+    def get_item_chat_counts_by_cookie(self, cookie_id: str) -> Dict[str, int]:
+        """按商品统计当前账号下 chat_messages 的历史消息条数。"""
+        if not cookie_id:
+            return {}
+        try:
+            with self.lock:
+                cursor = self.conn.cursor()
+                cursor.execute('''
+                    SELECT item_id, COUNT(*)
+                    FROM chat_messages
+                    WHERE cookie_id = ?
+                      AND item_id IS NOT NULL AND TRIM(item_id) != ''
+                      AND item_id NOT LIKE 'auto_%'
+                    GROUP BY item_id
+                ''', (cookie_id,))
+                return {
+                    str(row[0]).strip(): int(row[1] or 0)
+                    for row in cursor.fetchall()
+                    if row[0]
+                }
+        except Exception as e:
+            logger.debug(f"统计商品历史聊天数失败: cookie_id={cookie_id}, error={e}")
+            return {}
 
     def update_item_reply(self, cookie_id: str, item_id: str, reply_content: str) -> bool:
         """

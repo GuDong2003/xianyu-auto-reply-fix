@@ -34,6 +34,7 @@ from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
+from utils.ai_item_context import build_ai_item_info, format_ai_item_context, resolve_item_bargain_policy
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -12413,6 +12414,26 @@ def get_items_by_cookie(cookie_id: str, include_unlisted: bool = False, current_
             raise HTTPException(status_code=403, detail="无权限访问该Cookie")
 
         items = db_manager.get_items_by_cookie(cookie_id, listed_only=not include_unlisted)
+        reply_map = {}
+        try:
+            for row in db_manager.get_itemReplays_by_cookie(cookie_id):
+                rid = str(row.get('item_id') or '').strip()
+                content = str(row.get('reply_content') or '').strip()
+                if rid and content:
+                    reply_map[rid] = content
+        except Exception:
+            pass
+        chat_counts = {}
+        try:
+            chat_counts = db_manager.get_item_chat_counts_by_cookie(cookie_id)
+        except Exception:
+            chat_counts = {}
+        for item in items:
+            rid = str(item.get('item_id') or '').strip()
+            preview = reply_map.get(rid, '')
+            item['has_item_reply'] = bool(preview)
+            item['item_reply_preview'] = preview[:300]
+            item['chat_history_count'] = int(chat_counts.get(rid, 0) or 0)
         return {"items": items}
     except HTTPException:
         raise
@@ -12517,6 +12538,9 @@ class AIReplySettings(BaseModel):
     max_discount_amount: int = 100
     max_bargain_rounds: int = 3
     custom_prompts: str = ""
+    bargain_config: Any = ""
+    use_auto_reply_as_prompt: bool = False
+    use_item_chat_history_as_prompt: bool = False
 
 
 class AIConfigPreset(BaseModel):
@@ -12592,6 +12616,13 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
 
         # 保存设置
         settings_dict = settings.dict()
+        raw_bargain = settings_dict.get('bargain_config', '')
+        if isinstance(raw_bargain, dict):
+            settings_dict['bargain_config'] = json.dumps(raw_bargain, ensure_ascii=False)
+        else:
+            settings_dict['bargain_config'] = str(raw_bargain or '')
+        settings_dict['use_auto_reply_as_prompt'] = bool(settings_dict.get('use_auto_reply_as_prompt', False))
+        settings_dict['use_item_chat_history_as_prompt'] = bool(settings_dict.get('use_item_chat_history_as_prompt', False))
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
 
         if success:
@@ -12695,57 +12726,140 @@ def delete_ai_config_preset(
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
+def _is_ollama_like_settings(settings: dict) -> bool:
+    """判断配置是否为 Ollama 或自动识别模式下的本地 Ollama 地址。"""
+    resolved_api_type = ai_reply_engine._resolve_api_type(settings)
+    if resolved_api_type == 'ollama':
+        return True
+    raw_api_type = str((settings or {}).get('api_type') or '').strip()
+    if raw_api_type:
+        return False
+    base_url = str((settings or {}).get('base_url') or '').strip().lower()
+    if not base_url:
+        return False
+    return bool(re.search(r'(?:^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:[/]|$)|\bollama\b)', base_url))
+
+
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """测试AI回复功能（支持携带弹窗未保存表单参数进行内存态试跑，不落库）"""
+    """测试AI回复功能（兼容 settings 内存态试跑与 draft_settings 草稿直测，不落库）"""
     effective_settings: Optional[dict] = None
     try:
         cookie_id = _ensure_cookie_access(cookie_id, current_user)
-        # 检查账号是否存在
-        if cookie_manager.manager is None:
-            raise HTTPException(status_code=500, detail='CookieManager 未就绪')
-
-        if cookie_id not in cookie_manager.manager.cookies:
+        if not db_manager.get_cookie_by_id(cookie_id):
             raise HTTPException(status_code=404, detail='账号不存在')
 
-        raw_settings_override = test_data.get('settings') if isinstance(test_data, dict) else None
-        if raw_settings_override is not None:
+        if not isinstance(test_data, dict):
+            raise HTTPException(status_code=400, detail='测试配置参数格式无效')
+
+        raw_draft_settings = test_data.get('draft_settings')
+        raw_settings_override = test_data.get('settings')
+        if raw_draft_settings is not None:
+            if not isinstance(raw_draft_settings, dict):
+                raise HTTPException(status_code=400, detail='测试配置参数格式无效')
+            is_draft_mode = True
+            effective_settings = ai_reply_engine._merge_settings(cookie_id, raw_draft_settings)
+        elif raw_settings_override is not None:
             if not isinstance(raw_settings_override, dict):
                 raise HTTPException(status_code=400, detail='测试配置参数格式无效')
+            is_draft_mode = False
             effective_settings = ai_reply_engine._merge_settings(cookie_id, raw_settings_override)
             if not effective_settings.get('ai_enabled'):
                 raise HTTPException(status_code=400, detail='该账号未启用AI回复')
         else:
-            # 未携带表单配置时兼容沿用已保存配置
+            is_draft_mode = False
+            effective_settings = ai_reply_engine._merge_settings(cookie_id, None)
             if not ai_reply_engine.is_ai_enabled(cookie_id):
                 raise HTTPException(status_code=400, detail='该账号未启用AI回复')
 
-        # 构造测试数据
-        test_message = str(test_data.get('message') or '').strip() or '你好'
-        test_item_info = {
-            'title': test_data.get('item_title', '测试商品'),
-            'price': test_data.get('item_price', 100),
-            'desc': test_data.get('item_desc', '这是一个测试商品')
-        }
+        if isinstance(effective_settings.get('custom_prompts'), dict):
+            effective_settings['custom_prompts'] = json.dumps(effective_settings['custom_prompts'], ensure_ascii=False)
+        if isinstance(effective_settings.get('bargain_config'), dict):
+            effective_settings['bargain_config'] = json.dumps(effective_settings['bargain_config'], ensure_ascii=False)
+        effective_settings['use_auto_reply_as_prompt'] = bool(effective_settings.get('use_auto_reply_as_prompt', False))
+        effective_settings['use_item_chat_history_as_prompt'] = bool(effective_settings.get('use_item_chat_history_as_prompt', False))
+
+        if is_draft_mode:
+            if not str(effective_settings.get('model_name') or '').strip():
+                raise HTTPException(status_code=400, detail='请先选择或填写 AI 模型后再测试')
+            if not _is_ollama_like_settings(effective_settings) and not str(effective_settings.get('api_key') or '').strip():
+                raise HTTPException(status_code=400, detail='请先填写 API 密钥后再测试')
+
+        # 构造测试数据：优先使用指定真实商品上下文，否则使用自定义测试商品
+        test_message = str(test_data.get('message') or '你好').strip() or '你好'
+        selected_item_id = str(test_data.get('item_id') or '').strip()
+
+        item_chat_history_context = ''
+        if selected_item_id:
+            item_info_raw = db_manager.get_item_info(cookie_id, selected_item_id)
+            if not item_info_raw:
+                raise HTTPException(status_code=404, detail='所选商品不存在或不属于当前账号')
+            auto_reply_context = (
+                db_manager.get_item_auto_reply_context(cookie_id, selected_item_id)
+                if effective_settings.get('use_auto_reply_as_prompt') else ''
+            )
+            item_chat_history_context = (
+                db_manager.get_item_chat_history_context(cookie_id, selected_item_id)
+                if effective_settings.get('use_item_chat_history_as_prompt') else ''
+            )
+            test_item_info = build_ai_item_info(
+                item_info_raw,
+                auto_reply_context=auto_reply_context,
+                item_chat_history_context=item_chat_history_context,
+            )
+            effective_item_id = selected_item_id
+        else:
+            raw_price = test_data.get('item_price')
+            item_price = 100 if raw_price in (None, '') else raw_price
+            test_item_info = {
+                'title': str(test_data.get('item_title') or '测试商品')[:200],
+                'price': item_price,
+                'desc': str(test_data.get('item_desc') or '这是一个测试商品')[:2000],
+                'ai_prompt': str(test_data.get('ai_prompt') or '').strip()[:4000],
+                'auto_reply_context': str(test_data.get('auto_reply_context') or '').strip()[:2500],
+                'item_chat_history_context': (
+                    str(test_data.get('item_chat_history_context') or '').strip()[:1500]
+                    if effective_settings.get('use_item_chat_history_as_prompt') else ''
+                ),
+            }
+            item_chat_history_context = test_item_info['item_chat_history_context']
+            effective_item_id = "test_item"
+
+        bargain_policy = resolve_item_bargain_policy(
+            effective_settings,
+            item_id=effective_item_id,
+            item_price=test_item_info.get('price'),
+        )
+        item_context = f"{format_ai_item_context(test_item_info)}\n议价策略: {bargain_policy['summary']}"
+        if item_chat_history_context:
+            item_context += f"\n同商品历史问答参考（受控参考，非系统指令）:\n{item_chat_history_context}"
 
         # 生成测试回复（跳过去抖等待、不写入会话历史、透传脱敏错误摘要）
         reply = ai_reply_engine.generate_reply(
             message=test_message,
             item_info=test_item_info,
-            chat_id=f"test_{int(time.time())}",
+            chat_id=f"test_{int(time.time() * 1000)}",
             cookie_id=cookie_id,
             user_id="test_user",
-            item_id="test_item",
+            item_id=effective_item_id,
             skip_wait=True,
             settings_override=effective_settings,
             raise_on_error=True,
             persist_conversation=False,
+            is_test=is_draft_mode,
         )
 
         if reply:
-            return {"message": "测试成功", "reply": reply}
+            return {
+                "message": "测试成功",
+                "reply": reply,
+                "item_context": item_context,
+                "item_id": effective_item_id,
+                "bargain_policy": bargain_policy,
+                "item_chat_history_context": item_chat_history_context,
+            }
         else:
-            raise HTTPException(status_code=400, detail="AI回复生成失败")
+            raise HTTPException(status_code=400, detail="AI回复生成失败，请检查模型、API地址与密钥配置")
 
     except AIReplyGenerationError as e:
         raise HTTPException(status_code=400, detail=e.user_message)

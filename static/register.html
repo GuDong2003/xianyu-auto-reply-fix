@@ -7,19 +7,55 @@
     <link rel="icon" type="image/png" href="/static/favicon.png">
     <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
     <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
+    <script>
+        (function() {
+            var c = localStorage.getItem('themeColor');
+            if (/^#[0-9A-Fa-f]{6}$/.test(c)) {
+                document.documentElement.style.setProperty('--primary-color', c);
+            }
+            if (localStorage.getItem('darkMode') === 'dark') {
+                document.documentElement.setAttribute('data-theme', 'dark');
+            }
+        })();
+    </script>
     <style>
+        :root {
+            --primary-color: #4f46e5;
+            --primary-hover: #4338ca;
+            --bg-color: #f7f8fa;
+            --card-bg: #ffffff;
+            --border-color: #e5e7eb;
+            --input-bg: #ffffff;
+            --input-border: #d1d5db;
+            --text-color: #111827;
+            --text-secondary: #6b7280;
+        }
+        [data-theme="dark"] {
+            --bg-color: #0b0f17;
+            --card-bg: #141a24;
+            --border-color: #263042;
+            --input-bg: #18202c;
+            --input-border: #334155;
+            --text-color: #f3f4f6;
+            --text-secondary: #9ca3af;
+        }
         body {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+            background: var(--bg-color);
+            color: var(--text-color);
             min-height: 100vh;
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 10px;
+            padding: 16px;
+            margin: 0;
+            -webkit-font-smoothing: antialiased;
         }
         .register-container {
-            background: white;
+            background: var(--card-bg);
+            border: 1px solid var(--border-color);
             border-radius: 12px;
-            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.1);
+            box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
             overflow: hidden;
             max-width: 420px;
             width: 100%;
@@ -27,87 +63,98 @@
             overflow-y: auto;
         }
         .register-header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            color: white;
-            padding: 1.2rem;
+            background: var(--card-bg);
+            color: var(--text-color);
+            padding: 1.25rem 1.5rem 1rem;
             text-align: center;
+            border-bottom: 1px solid var(--border-color);
         }
         .register-header h2 {
-            margin-bottom: 0.3rem;
-            font-size: 1.4rem;
+            margin-bottom: 0.25rem;
+            font-size: 1.25rem;
+            font-weight: 600;
         }
         .register-header p {
             margin-bottom: 0;
             font-size: 0.85rem;
+            color: var(--text-secondary);
         }
         .register-body {
-            padding: 1.2rem;
+            padding: 1.25rem 1.5rem 1.5rem;
         }
         .form-control {
             border-radius: 8px;
-            border: 1px solid #e9ecef;
+            border: 1px solid var(--input-border);
+            background-color: var(--input-bg);
+            color: var(--text-color);
             padding: 8px 12px;
-            transition: all 0.3s ease;
+            transition: border-color 0.15s ease, box-shadow 0.15s ease;
             font-size: 0.9rem;
         }
         .form-control:focus {
-            border-color: #667eea;
-            box-shadow: 0 0 0 0.15rem rgba(102, 126, 234, 0.2);
+            background-color: var(--input-bg);
+            color: var(--text-color);
+            border-color: var(--primary-color);
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15);
+        }
+        .form-control::placeholder {
+            color: var(--text-secondary);
+            opacity: 0.75;
         }
         .btn-register {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
-            border: none;
+            background-color: var(--primary-color);
+            border-color: var(--primary-color);
             border-radius: 8px;
             padding: 10px;
             font-weight: 600;
-            transition: all 0.3s ease;
-            font-size: 0.9rem;
+            transition: background-color 0.15s ease;
+            font-size: 0.92rem;
         }
-        .btn-register:hover {
-            transform: translateY(-1px);
-            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+        .btn-register:hover,
+        .btn-register:focus {
+            background-color: var(--primary-hover);
+            border-color: var(--primary-hover);
         }
         .btn-code {
             border-radius: 8px;
-            border: 1px solid #667eea;
-            color: #667eea;
-            font-weight: 600;
-            transition: all 0.3s ease;
+            border: 1px solid var(--primary-color);
+            color: var(--primary-color);
+            font-weight: 500;
+            transition: background-color 0.15s ease, color 0.15s ease;
             padding: 8px 12px;
             font-size: 0.85rem;
         }
         .btn-code:hover {
-            background: #667eea;
-            color: white;
+            background: var(--primary-color);
+            color: #ffffff;
         }
         .btn-code:disabled {
-            opacity: 0.6;
+            opacity: 0.55;
             cursor: not-allowed;
         }
         .login-link {
             text-align: center;
-            margin-top: 0.8rem;
+            margin-top: 0.9rem;
+            font-size: 0.875rem;
         }
         .login-link a {
-            color: #667eea;
+            color: var(--primary-color);
             text-decoration: none;
             font-weight: 600;
-            font-size: 0.9rem;
         }
         .login-link a:hover {
             text-decoration: underline;
         }
         .alert {
             border-radius: 8px;
-            border: none;
             padding: 0.6rem 1rem;
             font-size: 0.85rem;
         }
         .input-group {
-            margin-bottom: 0.8rem;
+            margin-bottom: 0.5rem;
         }
         .countdown {
-            color: #6c757d;
+            color: var(--text-secondary);
             font-size: 0.8rem;
         }
         .mb-3 {
@@ -115,32 +162,30 @@
         }
         .form-label {
             margin-bottom: 0.3rem;
-            font-weight: 600;
-            font-size: 0.85rem;
-            color: #495057;
+            font-weight: 500;
+            font-size: 0.84rem;
+            color: var(--text-color);
         }
-        .form-text {
+        .form-text,
+        .text-muted {
             margin-top: 0.2rem;
-            font-size: 0.75rem;
+            font-size: 0.76rem;
+            color: var(--text-secondary) !important;
         }
         .captcha-container img {
             height: 32px !important;
         }
 
-        /* 响应式优化 */
         @media (max-height: 700px) {
             .register-header {
-                padding: 1rem;
+                padding: 0.9rem 1.25rem;
             }
             .register-header h2 {
-                font-size: 1.2rem;
-                margin-bottom: 0.2rem;
-            }
-            .register-header p {
-                font-size: 0.8rem;
+                font-size: 1.15rem;
+                margin-bottom: 0.15rem;
             }
             .register-body {
-                padding: 1rem;
+                padding: 1rem 1.25rem;
             }
             .mb-3 {
                 margin-bottom: 0.6rem !important;

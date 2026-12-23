@@ -14716,7 +14716,8 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
         # 获取所有订单数据
         all_orders = []
         for cookie_id in user_cookies.keys():
-            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000)  # 增加限制数量
+            # 截取前先按下单时间排序，避免补录的历史订单挤掉近期订单。
+            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000, by_platform_time=True)
             # 为每个订单添加cookie_id信息
             for order in orders:
                 order['cookie_id'] = cookie_id

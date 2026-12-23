@@ -188,16 +188,45 @@
   border: 1px solid var(--input-border);
   background-color: var(--input-bg);
   color: var(--text-color);
-  padding: 0.5rem 0.75rem;
   font-size: 0.875rem;
   transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.form-control {
+  padding: 0.5rem 0.75rem;
+}
+
+.form-select {
+  padding: 0.5rem 2.25rem 0.5rem 0.75rem;
 }
 
 .form-control-sm,
 .form-select-sm {
   border-radius: var(--radius-sm);
-  padding: 0.3rem 0.55rem;
   font-size: 0.8125rem;
+}
+
+.form-control-sm {
+  padding: 0.3rem 0.55rem;
+}
+
+.form-select-sm {
+  padding: 0.3rem 2rem 0.3rem 0.55rem;
+}
+
+.form-check-input {
+  background-color: var(--input-bg);
+  border-color: #9ca3af;
+}
+
+.form-check-input:focus {
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 3px var(--primary-ring);
+}
+
+.form-check-input:checked {
+  background-color: var(--primary-color);
+  border-color: var(--primary-color);
 }
 
 .form-control:focus,
@@ -450,7 +479,10 @@
 
 #aiReplyConfigModal .ai-enable-panel {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 6px;
 }
 
 #aiReplyConfigModal .ai-enable-switch {

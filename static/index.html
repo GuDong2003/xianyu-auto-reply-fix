@@ -680,7 +680,7 @@
                          data-bs-placement="top"
                          title="检测到手动发出消息后，自动回复暂停的时间长度（分钟）。设置为0表示不暂停。如果在暂停期间再次手动发出消息，会重新开始计时。"></i>
                     </th>
-                    <th style="width: 30%; min-width: 340px;">操作</th>
+                    <th style="width: 28%; min-width: 280px;">操作</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
@@ -5911,20 +5911,20 @@
                     </label>
                   </div>
                   <small class="form-text text-muted d-block">
-                    开启后，对已配置「指定商品回复」或「商品专用关键词」的商品，AI 会自动带上这些内容作为回复依据，结合买家提问自然回复（AI 生成失败时仍回退原指定商品回复）。
+                    开启后，对已配置「指定商品回复」或「商品专用关键词」的商品，AI 会自动带上这些内容作为回复依据，结合买家提问自然回复（注：商品专用关键词仍优先静态命中，仅未命中关键词时作为 AI 参考；AI 生成失败时仍回退原指定商品回复）。
                   </small>
                 </div>
 
                 <div class="ai-autoreply-prompt-box mb-3">
                   <div class="form-check form-switch mb-1">
-                    <input class="form-check-input" type="checkbox" id="aiUseItemChatHistoryAsPrompt" checked
+                    <input class="form-check-input" type="checkbox" id="aiUseItemChatHistoryAsPrompt"
                            onchange="onTestItemSelectChange()">
                     <label class="form-check-label fw-semibold" for="aiUseItemChatHistoryAsPrompt">
-                      将同商品历史聊天记录去噪后加入系统提示词
+                      将同商品历史聊天记录去噪后作为受控参考上下文（默认关闭）
                     </label>
                   </div>
                   <small class="form-text text-muted d-block">
-                    开启后，AI 会自动提取同一商品过往买家的有效问答与卖家真实答复（自动过滤寒暄、系统消息、卡密发货并脱敏隐私）注入系统提示词，帮助模型更准确理解商品上下文。
+                    默认关闭。开启后，AI 会提取同一商品过往买家的有效问答与卖家真实答复（自动过滤寒暄、系统消息、卡密发货并脱敏隐私）放入用户消息的受控参考块中（非系统指令）。请谨慎开启：历史人工回复可能包含对个别老客的特批低价或一次性承诺，仍需以当前商品信息与议价边界为准。
                   </small>
                 </div>
 

@@ -110,6 +110,52 @@ body {
   color: var(--text-color);
 }
 
+[data-theme="dark"] .form-select {
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23cbd5e1' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+  background-repeat: no-repeat;
+  background-position: right 0.75rem center;
+  background-size: 16px 12px;
+}
+
+[data-theme="dark"] .form-check-input {
+  background-color: var(--input-bg);
+  border-color: #475569;
+}
+
+[data-theme="dark"] .form-check-input:checked {
+  background-color: var(--primary-light);
+  border-color: var(--primary-light);
+}
+
+[data-theme="dark"] .form-switch .form-check-input:not(:checked) {
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='-4 -4 8 8'%3e%3ccircle r='3' fill='%2394a3b8'/%3e%3c/svg%3e");
+}
+
+[data-theme="dark"] code {
+  color: #f472b6;
+  background-color: rgba(148, 163, 184, 0.14);
+  padding: 0.1em 0.35em;
+  border-radius: 4px;
+}
+
+[data-theme="dark"] pre code {
+  color: #e2e8f0;
+  background-color: transparent;
+  padding: 0;
+}
+
+[data-theme="dark"] .btn-outline-primary {
+  color: #a5b4fc;
+  border-color: rgba(165, 180, 252, 0.65);
+}
+
+[data-theme="dark"] .btn-outline-primary:hover,
+[data-theme="dark"] .btn-outline-primary:focus {
+  background-color: var(--primary-color);
+  border-color: var(--primary-color);
+  color: #ffffff;
+}
+
 [data-theme="dark"] .form-control:focus,
 [data-theme="dark"] .form-select:focus {
   background-color: var(--input-bg);

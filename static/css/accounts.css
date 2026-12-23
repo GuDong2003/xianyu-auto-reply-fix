@@ -184,8 +184,34 @@ input:checked + .status-slider:before {
   white-space: nowrap;
 }
 
+#cookieTable th,
+#cookieTable td {
+  padding: 0.55rem 0.45rem;
+}
+
 #cookieTable thead th:nth-child(5) {
   min-width: 4.5rem;
+}
+
+#cookieTable .remark-cell,
+#cookieTable .pause-duration-cell {
+  white-space: nowrap;
+}
+
+#cookieTable .remark-cell {
+  min-width: 84px;
+}
+
+#cookieTable .pause-duration-cell {
+  min-width: 78px;
+}
+
+#cookieTable .remark-display,
+#cookieTable .pause-duration-display {
+  white-space: nowrap;
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
 }
 
 .account-row.disabled {
@@ -198,7 +224,7 @@ input:checked + .status-slider:before {
 }
 
 .account-actions-cell {
-  min-width: 340px;
+  min-width: 280px;
 }
 
 .account-actions-toolbar {
@@ -315,6 +341,7 @@ input:checked + .status-slider:before {
 .qr-login-btn {
   background: var(--success-color);
   border: 1px solid var(--success-color);
+  color: #ffffff;
   transition: background-color 0.15s ease;
   position: relative;
   overflow: hidden;
@@ -325,9 +352,27 @@ input:checked + .status-slider:before {
   opacity: 0.92 !important;
 }
 
-.qr-login-btn:hover {
+.qr-login-btn:hover,
+.qr-login-btn:focus {
   background: #059669;
   border-color: #059669;
+  color: #ffffff;
+}
+
+[data-theme="dark"] .qr-loading-tip,
+[data-theme="dark"] .bg-light-warning {
+  background-color: rgba(245, 158, 11, 0.15) !important;
+  color: #fcd34d;
+}
+
+[data-theme="dark"] .qr-loading-tip .text-warning,
+[data-theme="dark"] .qr-loading-tip small {
+  color: #fcd34d !important;
+}
+
+[data-theme="dark"] .qr-login-btn small.opacity-75 {
+  color: #ecfdf5;
+  opacity: 1 !important;
 }
 
 .qr-code-wrapper {

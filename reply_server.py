@@ -12536,7 +12536,7 @@ class AIReplySettings(BaseModel):
     custom_prompts: str = ""
     bargain_config: Any = ""
     use_auto_reply_as_prompt: bool = False
-    use_item_chat_history_as_prompt: bool = True
+    use_item_chat_history_as_prompt: bool = False
 
 
 class AIConfigPreset(BaseModel):
@@ -12618,7 +12618,7 @@ def update_ai_reply_settings(cookie_id: str, settings: AIReplySettings, current_
         else:
             settings_dict['bargain_config'] = str(raw_bargain or '')
         settings_dict['use_auto_reply_as_prompt'] = bool(settings_dict.get('use_auto_reply_as_prompt', False))
-        settings_dict['use_item_chat_history_as_prompt'] = bool(settings_dict.get('use_item_chat_history_as_prompt', True))
+        settings_dict['use_item_chat_history_as_prompt'] = bool(settings_dict.get('use_item_chat_history_as_prompt', False))
         success = db_manager.save_ai_reply_settings(cookie_id, settings_dict)
 
         if success:
@@ -12722,6 +12722,20 @@ def delete_ai_config_preset(
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
+def _is_ollama_like_settings(settings: dict) -> bool:
+    """判断配置是否为 Ollama 或自动识别模式下的本地 Ollama 地址。"""
+    resolved_api_type = ai_reply_engine._resolve_api_type(settings)
+    if resolved_api_type == 'ollama':
+        return True
+    raw_api_type = str((settings or {}).get('api_type') or '').strip()
+    if raw_api_type:
+        return False
+    base_url = str((settings or {}).get('base_url') or '').strip().lower()
+    if not base_url:
+        return False
+    return bool(re.search(r'(?:^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:[/]|$)|\bollama\b)', base_url))
+
+
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
     """测试AI回复功能（兼容 settings 内存态试跑与 draft_settings 草稿直测，不落库）"""
@@ -12759,13 +12773,12 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         if isinstance(effective_settings.get('bargain_config'), dict):
             effective_settings['bargain_config'] = json.dumps(effective_settings['bargain_config'], ensure_ascii=False)
         effective_settings['use_auto_reply_as_prompt'] = bool(effective_settings.get('use_auto_reply_as_prompt', False))
-        effective_settings['use_item_chat_history_as_prompt'] = bool(effective_settings.get('use_item_chat_history_as_prompt', True))
+        effective_settings['use_item_chat_history_as_prompt'] = bool(effective_settings.get('use_item_chat_history_as_prompt', False))
 
         if is_draft_mode:
-            resolved_api_type = ai_reply_engine._resolve_api_type(effective_settings)
             if not str(effective_settings.get('model_name') or '').strip():
                 raise HTTPException(status_code=400, detail='请先选择或填写 AI 模型后再测试')
-            if resolved_api_type != 'ollama' and not str(effective_settings.get('api_key') or '').strip():
+            if not _is_ollama_like_settings(effective_settings) and not str(effective_settings.get('api_key') or '').strip():
                 raise HTTPException(status_code=400, detail='请先填写 API 密钥后再测试')
 
         # 构造测试数据：优先使用指定真实商品上下文，否则使用自定义测试商品
@@ -12815,7 +12828,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
         )
         item_context = f"{format_ai_item_context(test_item_info)}\n议价策略: {bargain_policy['summary']}"
         if item_chat_history_context:
-            item_context += f"\n同商品历史问答参考（注入系统提示词）:\n{item_chat_history_context}"
+            item_context += f"\n同商品历史问答参考（受控参考，非系统指令）:\n{item_chat_history_context}"
 
         # 生成测试回复（跳过去抖等待、不写入会话历史、透传脱敏错误摘要）
         reply = ai_reply_engine.generate_reply(

@@ -7464,7 +7464,7 @@ function onTestItemSelectChange() {
         html += `<div class="ai-test-context-preview-body mt-1">自动回复提示词参考：${escapeHtml(shortReply)}</div>`;
     }
     if (useItemChatHistoryAsPrompt && chatHistoryCount > 0) {
-        html += `<div class="ai-test-context-preview-body mt-1">历史问答参考：测试与正式回复时将自动去噪提取该商品历史问答加入系统提示词</div>`;
+        html += `<div class="ai-test-context-preview-body mt-1">历史问答参考：测试与正式回复时将自动去噪提取该商品历史问答作为受控参考上下文附带（非系统指令）</div>`;
     }
 
     previewEl.innerHTML = html;
@@ -7607,7 +7607,7 @@ async function configAIReply(accountId) {
     const autoReplyPromptCheck = document.getElementById('aiUseAutoReplyAsPrompt');
     if (autoReplyPromptCheck) autoReplyPromptCheck.checked = Boolean(settings.use_auto_reply_as_prompt);
     const itemChatHistoryCheck = document.getElementById('aiUseItemChatHistoryAsPrompt');
-    if (itemChatHistoryCheck) itemChatHistoryCheck.checked = settings.use_item_chat_history_as_prompt !== false;
+    if (itemChatHistoryCheck) itemChatHistoryCheck.checked = Boolean(settings.use_item_chat_history_as_prompt);
 
     // 解析自定义提示词 JSON，填入三个独立文本框
     let prompts = {};
@@ -7733,20 +7733,31 @@ function toggleAIReplySettings() {
     }
 }
 
+// 判断当前 AI 配置是否为 Ollama 或自动识别模式下的本地 Ollama 地址
+function _isOllamaLikeAISettings(settings) {
+    const apiType = String((settings && settings.api_type) || '').trim();
+    if (apiType === 'ollama') return true;
+    if (apiType) return false;
+    const baseUrl = String((settings && settings.base_url) || '').trim().toLowerCase();
+    if (!baseUrl) return false;
+    return /(?:^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:\/|$)|\bollama\b)/.test(baseUrl);
+}
+
 // 保存AI回复配置
 async function saveAIReplyConfig() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
-    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
+    const settings = collectAIReplyFormSettings({ validateCustomModel: enabled });
     if (!settings) {
         return;
     }
 
-    if (!settings.model_name) {
+    if (settings.ai_enabled && !settings.model_name) {
         showToast('请选择或输入自定义模型名称', 'warning');
         return;
     }
-    if (settings.ai_enabled && settings.api_type !== 'ollama' && !settings.api_key.trim()) {
+    if (settings.ai_enabled && !_isOllamaLikeAISettings(settings) && !settings.api_key.trim()) {
         showToast('请输入API密钥', 'warning');
         return;
     }
@@ -7844,7 +7855,7 @@ async function testAIReply() {
         showToast('请先选择或输入 AI 模型名称', 'warning');
         return;
     }
-    if (draftSettings.api_type !== 'ollama' && !draftSettings.api_key.trim()) {
+    if (!_isOllamaLikeAISettings(draftSettings) && !draftSettings.api_key.trim()) {
         showToast('请先填写 API 密钥再测试', 'warning');
         return;
     }

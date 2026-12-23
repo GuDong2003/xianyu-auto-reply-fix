@@ -8693,19 +8693,22 @@ Cookie数量: {cookie_count}
 
         return None
 
-    def get_orders_by_cookie(self, cookie_id: str, limit: int = 100):
-        """根据Cookie ID获取订单列表"""
+    def get_orders_by_cookie(self, cookie_id: str, limit: int = 100, *, by_platform_time: bool = False):
+        """订单管理按平台下单时间取最近订单，默认保留会话回退使用的入库顺序。"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                cursor.execute('''
+                order_by = "created_at DESC"
+                if by_platform_time:
+                    order_by = "COALESCE(NULLIF(platform_created_at, ''), created_at) DESC, created_at DESC"
+                cursor.execute(f'''
                 SELECT order_id, item_id, buyer_id, buyer_nick, sid, spec_name, spec_value,
                        spec_name_2, spec_value_2, quantity, amount, order_status,
                        platform_created_at, platform_paid_at, platform_completed_at,
                        is_rated, rated_at, rate_error,
                        is_red_flower, red_flower_at, red_flower_error, created_at, updated_at
                 FROM orders WHERE cookie_id = ?
-                ORDER BY created_at DESC LIMIT ?
+                ORDER BY {order_by} LIMIT ?
                 ''', (cookie_id, limit))
 
                 orders = []

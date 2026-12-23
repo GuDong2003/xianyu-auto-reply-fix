@@ -4268,7 +4268,11 @@ def _build_chat_sessions_from_recent_orders(cookie_id: str, limit: int = 50) -> 
     """当本地 chat_messages 为空时，基于最近订单构造可点击会话入口。"""
     sessions: List[Dict[str, Any]] = []
     seen_chat_ids = set()
-    orders = db_manager.get_orders_by_cookie(cookie_id, limit=max(limit * 4, 100))
+    orders = db_manager.get_orders_by_cookie(
+        cookie_id,
+        limit=max(limit * 4, 100),
+        require_sid=True,
+    )
 
     for order in orders:
         sid = str(order.get('sid') or '').strip()
@@ -14741,8 +14745,11 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
 
         # 历史订单补录后优先按平台下单时间展示，回退到本地入库时间
         all_orders.sort(
-            key=lambda x: x.get('platform_created_at') or x.get('created_at') or '',
-            reverse=True
+            key=lambda x: (
+                str(x.get('platform_created_at') or '').strip() or str(x.get('created_at') or '').strip(),
+                str(x.get('created_at') or '').strip(),
+            ),
+            reverse=True,
         )
 
         log_with_user('info', f"用户订单查询成功，共 {len(all_orders)} 条记录", current_user)

@@ -24467,11 +24467,14 @@ async function showVersionInfo(version) {
 // 热更新功能
 // =============================================================================
 
+let lastHotUpdateCheckError = '';
+
 /**
  * 检查热更新
- * 调用后端API检查是否有可用的文件更新
+ * 调用后端API检查是否有可用的版本更新
  */
 async function checkHotUpdate() {
+    lastHotUpdateCheckError = '';
     try {
         const response = await fetch('/api/update/check', {
             method: 'GET',
@@ -24482,6 +24485,7 @@ async function checkHotUpdate() {
         });
         
         if (!response.ok) {
+            lastHotUpdateCheckError = `检查更新请求失败（HTTP ${response.status}）`;
             console.warn('热更新检查请求失败:', response.status);
             return null;
         }
@@ -24489,7 +24493,8 @@ async function checkHotUpdate() {
         const result = await response.json();
         
         if (!result.success) {
-            console.warn('热更新检查返回错误:', result.message);
+            lastHotUpdateCheckError = result.message || result.data?.message || '检查更新失败，请稍后重试';
+            console.warn('热更新检查返回错误:', lastHotUpdateCheckError);
             return null;
         }
 
@@ -24500,6 +24505,7 @@ async function checkHotUpdate() {
         return result.data;
         
     } catch (error) {
+        lastHotUpdateCheckError = `检查更新失败: ${error.message || '网络异常'}`;
         console.error('热更新检查失败:', error);
         return null;
     }
@@ -24517,13 +24523,17 @@ async function performHotUpdate() {
         const checkResult = await checkHotUpdate();
         
         if (!checkResult) {
-            showToast('检查更新失败，请稍后重试', 'danger');
+            showToast(lastHotUpdateCheckError || '检查更新失败，请稍后重试', 'danger');
             resetHotUpdateBtn();
             return;
         }
         
         if (!checkResult.has_update) {
-            showToast('已是最新版本，无需更新', 'info');
+            const commitSuffix = checkResult.git_commit ? ` (${checkResult.git_commit})` : '';
+            const infoMsg = checkResult.status === 'local_ahead'
+                ? `${checkResult.message}${commitSuffix}`
+                : `${checkResult.message || '已是最新版本'} (${checkResult.current_version || LOCAL_VERSION}${commitSuffix})`;
+            showToast(infoMsg, 'info');
             resetHotUpdateBtn();
             return;
         }

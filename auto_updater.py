@@ -18,6 +18,7 @@
 """
 
 import os
+import re
 import sys
 import json
 import hashlib
@@ -42,6 +43,64 @@ class UpdateStatus(Enum):
     COMPLETED = "completed"            # 完成
     FAILED = "failed"                  # 失败
     RESTART_REQUIRED = "restart_required"  # 需要重启
+
+
+_SEMVER_RE = re.compile(
+    r'^[vV]?(?P<core>\d+(?:\.\d+)*)(?:-(?P<pre>[0-9A-Za-z.-]+))?(?:\+[0-9A-Za-z.-]+)?$'
+)
+
+
+def parse_semver(version: Optional[str]) -> Optional[Tuple[Tuple[int, ...], Optional[Tuple[Tuple[int, Any], ...]]]]:
+    """解析语义化版本号，兼容 v 前缀、多段数字与预发布后缀。"""
+    text = str(version or '').strip()
+    if not text:
+        return None
+    match = _SEMVER_RE.match(text)
+    if not match:
+        return None
+
+    core_parts = tuple(int(part) for part in match.group('core').split('.'))
+    pre_raw = match.group('pre')
+    if not pre_raw:
+        return core_parts, None
+
+    pre_parts = []
+    for token in pre_raw.split('.'):
+        if token.isdigit():
+            # 语义化版本规范：纯数字标识符优先级低于非数字标识符
+            pre_parts.append((0, int(token)))
+        else:
+            pre_parts.append((1, token.lower()))
+    return core_parts, tuple(pre_parts)
+
+
+def compare_versions(remote_version: Optional[str], local_version: Optional[str]) -> Optional[int]:
+    """比较远端版本与本地版本：1 表示远端更新，0 表示同版本，-1 表示本地领先，None 表示无法解析。"""
+    parsed_remote = parse_semver(remote_version)
+    parsed_local = parse_semver(local_version)
+    if parsed_remote is None or parsed_local is None:
+        return None
+
+    remote_core, remote_pre = parsed_remote
+    local_core, local_pre = parsed_local
+    max_len = max(len(remote_core), len(local_core))
+    padded_remote = remote_core + (0,) * (max_len - len(remote_core))
+    padded_local = local_core + (0,) * (max_len - len(local_core))
+
+    if padded_remote != padded_local:
+        return 1 if padded_remote > padded_local else -1
+
+    # 同主次修订号时，正式版（无预发布后缀）高于预发布版
+    if remote_pre is None and local_pre is None:
+        return 0
+    if remote_pre is None:
+        return 1
+    if local_pre is None:
+        return -1
+
+    if remote_pre != local_pre:
+        return 1 if remote_pre > local_pre else -1
+    return 0
 
 
 @dataclass
@@ -167,6 +226,9 @@ class AutoUpdater:
         # 更新状态
         self.progress = UpdateProgress(status=UpdateStatus.IDLE)
         self._update_callbacks: List[callable] = []
+        self.last_check_error: str = ""
+        self.last_remote_version: str = ""
+        self.last_version_relation: str = ""
         
         # 确保备份目录存在
         self.backup_dir.mkdir(parents=True, exist_ok=True)
@@ -273,6 +335,46 @@ class AutoUpdater:
 
         return self.current_version
 
+    def get_local_git_commit(self) -> str:
+        """只读读取本地 .git 短提交号（不依赖外部 git 命令）。"""
+        try:
+            git_entry = self.app_dir / ".git"
+            if git_entry.is_file():
+                gitdir_line = git_entry.read_text(encoding="utf-8").strip()
+                if gitdir_line.lower().startswith("gitdir:"):
+                    raw_dir = gitdir_line.split(":", 1)[1].strip()
+                    git_dir = Path(raw_dir) if Path(raw_dir).is_absolute() else (self.app_dir / raw_dir)
+                else:
+                    return ""
+            elif git_entry.is_dir():
+                git_dir = git_entry
+            else:
+                return ""
+
+            head_file = git_dir / "HEAD"
+            if not head_file.is_file():
+                return ""
+            head_text = head_file.read_text(encoding="utf-8").strip()
+            if head_text.startswith("ref:"):
+                ref_name = head_text.split(":", 1)[1].strip()
+                ref_file = git_dir / ref_name
+                if ref_file.is_file():
+                    commit_sha = ref_file.read_text(encoding="utf-8").strip()
+                    return commit_sha[:7] if commit_sha else ""
+                packed_refs = git_dir / "packed-refs"
+                if packed_refs.is_file():
+                    for line in packed_refs.read_text(encoding="utf-8").splitlines():
+                        line = line.strip()
+                        if not line or line.startswith("#") or line.startswith("^"):
+                            continue
+                        parts = line.split()
+                        if len(parts) >= 2 and parts[1] == ref_name:
+                            return parts[0][:7]
+                return ""
+            return head_text[:7] if len(head_text) >= 7 else ""
+        except Exception:
+            return ""
+
     def _build_request_headers(self, accept_json: bool = True) -> Dict[str, str]:
         """构建 GitHub 请求头"""
         headers = {
@@ -324,12 +426,15 @@ class AutoUpdater:
     
     async def check_for_updates(self) -> Optional[UpdateManifest]:
         """
-        检查是否有可用更新
+        检查是否有可用更新（语义化版本号优先，不因本地修改/领先误判或降级）。
         
         Returns:
-            UpdateManifest: 更新清单，如果没有更新则返回None
+            UpdateManifest: 仅当远端版本高于本地版本时返回更新清单，否则返回 None
         """
         self.refresh_current_version()
+        self.last_check_error = ""
+        self.last_remote_version = ""
+        self.last_version_relation = ""
         self._update_progress(status=UpdateStatus.CHECKING, message="正在检查更新...")
         
         try:
@@ -341,16 +446,48 @@ class AutoUpdater:
                     timeout=aiohttp.ClientTimeout(total=30)
                 ) as response:
                     if response.status != 200:
-                        logger.warning(f"获取 GitHub Release 失败: HTTP {response.status}")
-                        self._update_progress(status=UpdateStatus.IDLE, message="检查更新失败")
+                        rate_remaining = response.headers.get("X-RateLimit-Remaining", "")
+                        if response.status == 403 and rate_remaining == "0":
+                            err_msg = "GitHub API 请求频率受限（403），请稍后重试或配置 UPDATE_GITHUB_TOKEN"
+                        elif response.status == 403:
+                            err_msg = "GitHub API 访问受限（HTTP 403），请稍后重试或配置 UPDATE_GITHUB_TOKEN"
+                        elif response.status == 404:
+                            err_msg = "未找到远程 Release 发布记录（HTTP 404）"
+                        else:
+                            err_msg = f"获取 GitHub Release 失败（HTTP {response.status}）"
+                        logger.warning(err_msg)
+                        self.last_check_error = err_msg
+                        self.last_version_relation = "check_failed"
+                        self._update_progress(status=UpdateStatus.IDLE, message=err_msg)
                         return None
 
                     release_data = await response.json()
 
                 release_tag = (release_data.get("tag_name") or "").strip()
                 if not release_tag:
-                    logger.warning("GitHub Release 缺少 tag_name，无法检查更新")
-                    self._update_progress(status=UpdateStatus.IDLE, message="检查更新失败")
+                    err_msg = "GitHub Release 缺少 tag_name，无法检查更新"
+                    logger.warning(err_msg)
+                    self.last_check_error = err_msg
+                    self.last_version_relation = "check_failed"
+                    self._update_progress(status=UpdateStatus.IDLE, message=err_msg)
+                    return None
+
+                self.last_remote_version = release_tag
+
+                # 先按语义化版本号比较，避免同版本/本地领先时重复下载清单或误判有更新
+                tag_cmp = compare_versions(release_tag, self.current_version)
+                if tag_cmp == 0:
+                    self.last_version_relation = "up_to_date"
+                    logger.info(f"当前版本 {self.current_version} 与最新发布 {release_tag} 一致，已是最新版本")
+                    self._update_progress(status=UpdateStatus.IDLE, message="已是最新版本")
+                    return None
+                if tag_cmp == -1:
+                    self.last_version_relation = "local_ahead"
+                    logger.info(f"当前版本 {self.current_version} 领先于最新发布 {release_tag}，跳过更新")
+                    self._update_progress(
+                        status=UpdateStatus.IDLE,
+                        message=f"当前版本 {self.current_version} 领先于最新发布 {release_tag}",
+                    )
                     return None
 
                 manifest_url = self._find_asset_download_url(release_data, "update_files.json")
@@ -363,19 +500,39 @@ class AutoUpdater:
                     timeout=aiohttp.ClientTimeout(total=30)
                 ) as response:
                     if response.status != 200:
-                        logger.warning(f"获取更新清单失败: HTTP {response.status}")
-                        self._update_progress(status=UpdateStatus.IDLE, message="检查更新失败")
+                        err_msg = f"获取更新清单失败（HTTP {response.status}）"
+                        logger.warning(err_msg)
+                        self.last_check_error = err_msg
+                        self.last_version_relation = "check_failed"
+                        self._update_progress(status=UpdateStatus.IDLE, message=err_msg)
                         return None
 
                     manifest_text = await response.text()
                     try:
                         manifest_data = json.loads(manifest_text)
                     except json.JSONDecodeError as exc:
-                        logger.warning(f"解析更新清单失败: {exc}")
-                        self._update_progress(status=UpdateStatus.IDLE, message="检查更新失败")
+                        err_msg = f"解析更新清单失败: {exc}"
+                        logger.warning(err_msg)
+                        self.last_check_error = err_msg
+                        self.last_version_relation = "check_failed"
+                        self._update_progress(status=UpdateStatus.IDLE, message=err_msg)
                         return None
 
-                manifest_version = manifest_data.get("version") or release_tag
+                manifest_version = str(manifest_data.get("version") or release_tag).strip()
+                self.last_remote_version = manifest_version
+                manifest_cmp = compare_versions(manifest_version, self.current_version)
+                if manifest_cmp == 0:
+                    self.last_version_relation = "up_to_date"
+                    self._update_progress(status=UpdateStatus.IDLE, message="已是最新版本")
+                    return None
+                if manifest_cmp == -1:
+                    self.last_version_relation = "local_ahead"
+                    self._update_progress(
+                        status=UpdateStatus.IDLE,
+                        message=f"当前版本 {self.current_version} 领先于最新发布 {manifest_version}",
+                    )
+                    return None
+
                 changelog = manifest_data.get("changelog") or self._extract_changelog(release_data)
 
                 files = []
@@ -411,8 +568,9 @@ class AutoUpdater:
                     changelog=changelog
                 )
 
+                self.last_version_relation = "update_available"
                 logger.info(
-                    f"发现发布版本: {manifest.version}, 共 {len(files)} 个文件可用于比对更新, "
+                    f"发现新版本: {self.current_version} -> {manifest.version}, 共 {len(files)} 个文件可用于比对更新, "
                     f"{len(deleted_files)} 个文件待删除"
                 )
                 self._update_progress(status=UpdateStatus.IDLE, message=f"已获取版本 {manifest.version} 的更新清单")
@@ -420,11 +578,17 @@ class AutoUpdater:
                 return manifest
                     
         except asyncio.TimeoutError:
-            logger.error("检查更新超时")
-            self._update_progress(status=UpdateStatus.FAILED, error="检查更新超时")
+            err_msg = "检查更新超时，请检查网络连接"
+            logger.error(err_msg)
+            self.last_check_error = err_msg
+            self.last_version_relation = "check_failed"
+            self._update_progress(status=UpdateStatus.FAILED, error=err_msg)
             return None
         except Exception as e:
-            logger.error(f"检查更新失败: {e}")
+            err_msg = f"检查更新失败: {e}"
+            logger.error(err_msg)
+            self.last_check_error = err_msg
+            self.last_version_relation = "check_failed"
             self._update_progress(status=UpdateStatus.FAILED, error=str(e))
             return None
     
@@ -779,8 +943,29 @@ class AutoUpdater:
                 manifest = await self.check_for_updates()
             
             if manifest is None:
-                result["message"] = "没有可用更新"
+                if self.last_version_relation == "check_failed":
+                    result["message"] = self.last_check_error or "检查更新失败"
+                    result["success"] = False
+                elif self.last_version_relation == "local_ahead":
+                    result["message"] = (
+                        f"当前版本 {self.current_version} 领先于最新发布 {self.last_remote_version}，无需更新"
+                    )
+                    result["success"] = True
+                else:
+                    result["message"] = "当前已是最新版本，无需更新"
+                    result["success"] = True
+                return result
+
+            version_cmp = compare_versions(manifest.version, self.current_version)
+            if version_cmp == 0:
+                result["message"] = f"当前已是最新版本 ({self.current_version})"
                 result["success"] = True
+                return result
+            if version_cmp == -1:
+                result["message"] = (
+                    f"拒绝降级覆盖：当前版本 {self.current_version} 领先于目标版本 {manifest.version}"
+                )
+                result["success"] = False
                 return result
             
             result["new_version"] = manifest.version

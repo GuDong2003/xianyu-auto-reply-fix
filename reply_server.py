@@ -18491,13 +18491,45 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
     try:
         updater = get_updater()
         manifest = await updater.check_for_updates()
+        git_commit = updater.get_local_git_commit()
         
         if manifest is None:
+            if updater.last_version_relation == "check_failed":
+                err_msg = updater.last_check_error or "检查更新失败，请稍后重试"
+                return {
+                    "success": False,
+                    "message": err_msg,
+                    "data": {
+                        "has_update": False,
+                        "status": "check_failed",
+                        "current_version": updater.current_version,
+                        "git_commit": git_commit,
+                        "message": err_msg,
+                    }
+                }
+            if updater.last_version_relation == "local_ahead":
+                ahead_msg = (
+                    f"当前版本 {updater.current_version} 领先于最新发布 {updater.last_remote_version}"
+                )
+                return {
+                    "success": True,
+                    "data": {
+                        "has_update": False,
+                        "status": "local_ahead",
+                        "current_version": updater.current_version,
+                        "latest_version": updater.last_remote_version,
+                        "git_commit": git_commit,
+                        "message": ahead_msg,
+                    }
+                }
             return {
                 "success": True,
                 "data": {
                     "has_update": False,
+                    "status": "up_to_date",
                     "current_version": updater.current_version,
+                    "latest_version": updater.last_remote_version or updater.current_version,
+                    "git_commit": git_commit,
                     "message": "已是最新版本"
                 }
             }
@@ -18512,7 +18544,10 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
                 "success": True,
                 "data": {
                     "has_update": False,
+                    "status": "up_to_date",
                     "current_version": updater.current_version,
+                    "latest_version": manifest.version,
+                    "git_commit": git_commit,
                     "message": "已是最新版本"
                 }
             }
@@ -18521,8 +18556,11 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
             "success": True,
             "data": {
                 "has_update": True,
+                "status": "update_available",
                 "current_version": updater.current_version,
+                "latest_version": manifest.version,
                 "new_version": manifest.version,
+                "git_commit": git_commit,
                 "description": manifest.description,
                 "changelog": manifest.changelog or [],
                 "files_count": len(files_to_update),

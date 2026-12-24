@@ -3808,6 +3808,105 @@
           </div>
         </div>
 
+        <!-- 第二行：站点品牌与图标设置 (仅管理员可见，占满两列) -->
+        <div id="site-branding-settings" class="row mt-4" style="display: none;">
+          <div class="col-12">
+            <div class="card">
+              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div class="d-flex align-items-center">
+                  <i class="bi bi-image me-2"></i>站点品牌与图标
+                  <span class="badge bg-warning ms-2">管理员专用</span>
+                </div>
+                <small class="text-muted">保存在 data/branding/，全站即时生效且更新代码不丢失</small>
+              </div>
+              <div class="card-body">
+                <!-- 站点名称 -->
+                <div class="site-branding-name-row mb-4">
+                  <label for="siteBrandNameInput" class="form-label fw-bold mb-1">站点名称</label>
+                  <div class="d-flex flex-wrap align-items-center gap-2">
+                    <input type="text" class="form-control site-branding-name-input" id="siteBrandNameInput" maxlength="24" placeholder="闲鱼管理系统">
+                    <button type="button" class="btn btn-primary" id="saveSiteBrandNameBtn" onclick="saveSiteBrandName()">
+                      <i class="bi bi-check-circle me-1"></i>保存名称
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary" id="resetSiteBrandNameBtn" onclick="resetSiteBrandName()">
+                      <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认
+                    </button>
+                  </div>
+                  <div class="form-text">同步修改左上角侧边栏名称、登录/注册页说明和浏览器标签页标题（最多 24 字）</div>
+                </div>
+
+                <!-- 图标双槽：左上角/登录页 Logo + 网页 Favicon -->
+                <div class="row g-3">
+                  <div class="col-md-6">
+                    <div class="site-branding-slot h-100">
+                      <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <div>
+                          <div class="fw-bold">左上角 &amp; 登录页 Logo</div>
+                          <div class="small text-muted">用于后台左上角（24px）与登录页顶部（64px）</div>
+                        </div>
+                        <span class="badge bg-secondary-subtle text-secondary border" id="brandingLogoStatusBadge">默认图标</span>
+                      </div>
+
+                      <div class="site-branding-preview-row my-3">
+                        <div class="site-branding-mock-sidebar">
+                          <img id="brandingPreviewSidebarLogo" src="/static/favicon.png" alt="侧边栏Logo预览">
+                          <span id="brandingPreviewSidebarName">闲鱼管理系统</span>
+                        </div>
+                        <div class="site-branding-mock-login">
+                          <img id="brandingPreviewLoginLogo" src="/static/favicon.png" alt="登录页Logo预览">
+                          <span class="small text-muted">登录页预览</span>
+                        </div>
+                      </div>
+
+                      <input type="file" id="siteLogoFileInput" class="d-none" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" onchange="handleSiteBrandingFileSelected('logo', this)">
+                      <div class="d-flex flex-wrap gap-2 mt-auto">
+                        <button type="button" class="btn btn-primary btn-sm" id="uploadSiteLogoBtn" onclick="triggerSiteBrandingUpload('logo')">
+                          <i class="bi bi-upload me-1"></i>上传 Logo
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" id="resetSiteLogoBtn" onclick="resetSiteBrandingAsset('logo')" disabled>
+                          <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认
+                        </button>
+                      </div>
+                      <div class="form-text mt-2">支持 PNG / JPG / WebP / ICO，建议透明背景正方形，大小 ≤ 2MB</div>
+                    </div>
+                  </div>
+
+                  <div class="col-md-6">
+                    <div class="site-branding-slot h-100">
+                      <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <div>
+                          <div class="fw-bold">浏览器标签页图标（Favicon）</div>
+                          <div class="small text-muted">未单独上传时自动跟随左侧自定义 Logo</div>
+                        </div>
+                        <span class="badge bg-secondary-subtle text-secondary border" id="brandingFaviconStatusBadge">默认图标</span>
+                      </div>
+
+                      <div class="site-branding-preview-row my-3">
+                        <div class="site-branding-mock-tab">
+                          <img id="brandingPreviewFavicon" src="/static/favicon.png" alt="标签页图标预览">
+                          <span id="brandingPreviewTabName" class="text-truncate">闲鱼管理系统</span>
+                          <i class="bi bi-x text-muted ms-auto"></i>
+                        </div>
+                      </div>
+
+                      <input type="file" id="siteFaviconFileInput" class="d-none" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" onchange="handleSiteBrandingFileSelected('favicon', this)">
+                      <div class="d-flex flex-wrap gap-2 mt-auto">
+                        <button type="button" class="btn btn-primary btn-sm" id="uploadSiteFaviconBtn" onclick="triggerSiteBrandingUpload('favicon')">
+                          <i class="bi bi-upload me-1"></i>单独上传 Favicon
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" id="resetSiteFaviconBtn" onclick="resetSiteBrandingAsset('favicon')" disabled>
+                          <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认 / 跟随 Logo
+                        </button>
+                      </div>
+                      <div class="form-text mt-2">自动携带版本号刷新标签页图标，无需手动清浏览器缓存</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 第二行：登录与注册设置 (仅管理员可见，占满两列) -->
         <div id="login-info-settings" class="row mt-4" style="display: none;">
           <div class="col-12">

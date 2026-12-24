@@ -74,6 +74,20 @@
   color: var(--sidebar-brand);
 }
 
+.sidebar-brand img {
+  height: 24px;
+  max-width: 32px;
+  object-fit: contain;
+  border-radius: 4px;
+  flex-shrink: 0;
+}
+
+.sidebar-brand span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .sidebar-nav {
   padding: 0.75rem 0.65rem;
   flex: 1;

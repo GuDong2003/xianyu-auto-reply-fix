@@ -1672,6 +1672,9 @@ def _get_login_page_public_config() -> Dict[str, bool]:
 
 
 def _render_login_page_response() -> HTMLResponse:
+    from db_manager import db_manager
+    from utils.site_branding import apply_branding_to_html, get_public_site_branding
+
     login_path = os.path.join(static_dir, 'login.html')
     if not os.path.exists(login_path):
         return HTMLResponse('<h3>Login page not found</h3>')
@@ -1685,10 +1688,137 @@ def _render_login_page_response() -> HTMLResponse:
     if placeholder in html:
         html = html.replace(placeholder, config_script, 1)
 
+    html = apply_branding_to_html(html, get_public_site_branding(db_manager), page='login')
+
     return HTMLResponse(
         html,
         headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
     )
+
+
+@app.get('/favicon.ico')
+async def site_favicon_ico():
+    from db_manager import db_manager
+    from fastapi.responses import FileResponse
+    from utils.site_branding import resolve_branding_asset_path
+
+    asset_path, media_type, _is_custom = resolve_branding_asset_path(db_manager, static_dir, 'favicon')
+    if not asset_path.is_file():
+        raise HTTPException(status_code=404, detail='图标文件不存在')
+    return FileResponse(
+        str(asset_path),
+        media_type=media_type,
+        headers={
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
+@app.get('/api/branding')
+def get_site_branding_config():
+    """公开接口：获取当前站点名称、Logo 与 Favicon 配置。"""
+    from db_manager import db_manager
+    from utils.site_branding import get_public_site_branding
+
+    return JSONResponse(
+        content=get_public_site_branding(db_manager),
+        headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+    )
+
+
+@app.get('/api/branding/{slot}')
+def get_site_branding_asset(slot: str, v: Optional[str] = None):
+    """公开接口：读取站点自定义 Logo 或 Favicon，缺失时自动回退默认图标。"""
+    from db_manager import db_manager
+    from fastapi.responses import FileResponse
+    from utils.site_branding import resolve_branding_asset_path
+
+    try:
+        asset_path, media_type, _is_custom = resolve_branding_asset_path(db_manager, static_dir, slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    if not asset_path.is_file():
+        raise HTTPException(status_code=404, detail='图标文件不存在')
+
+    cache_control = 'public, max-age=31536000, immutable' if v else 'no-cache'
+    return FileResponse(
+        str(asset_path),
+        media_type=media_type,
+        headers={
+            'Cache-Control': cache_control,
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
+class SiteBrandingNameUpdate(BaseModel):
+    site_name: str = ''
+
+
+@app.put('/api/admin/branding/name')
+def update_site_branding_name(
+    payload: SiteBrandingNameUpdate,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：更新或重置站点名称。"""
+    from db_manager import db_manager
+    from utils.site_branding import save_site_name
+
+    try:
+        branding = save_site_name(db_manager, payload.site_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"更新站点名称: {branding['site_name']}", admin_user)
+    return {'success': True, 'branding': branding}
+
+
+@app.post('/api/admin/branding/{slot}')
+async def upload_site_branding_asset(
+    slot: str,
+    file: UploadFile = File(...),
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：上传自定义 Logo 或 Favicon。"""
+    from db_manager import db_manager
+    from utils.site_branding import MAX_BRANDING_IMAGE_BYTES, validate_and_save_branding_image
+
+    raw_bytes = await file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+    if len(raw_bytes) > MAX_BRANDING_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail='图片大小不能超过 2MB')
+
+    try:
+        branding = validate_and_save_branding_image(
+            db_manager,
+            slot,
+            raw_bytes,
+            filename=file.filename,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"上传自定义站点图标成功: slot={slot}, filename={file.filename}", admin_user)
+    return {'success': True, 'branding': branding}
+
+
+@app.delete('/api/admin/branding/{slot}')
+def delete_site_branding_asset(
+    slot: str,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：重置自定义 Logo 或 Favicon 为默认图标。"""
+    from db_manager import db_manager
+    from utils.site_branding import reset_branding_image
+
+    try:
+        branding = reset_branding_image(db_manager, slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"重置站点图标为默认: slot={slot}", admin_user)
+    return {'success': True, 'branding': branding}
 
 
 # 重定向根路径到登录页面
@@ -1808,8 +1938,17 @@ async def register_page():
 
     register_path = os.path.join(static_dir, 'register.html')
     if os.path.exists(register_path):
+        from utils.site_branding import apply_branding_to_html, get_public_site_branding
         with open(register_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
+            rendered_html = apply_branding_to_html(
+                f.read(),
+                get_public_site_branding(db_manager),
+                page='register',
+            )
+            return HTMLResponse(
+                rendered_html,
+                headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+            )
     else:
         return HTMLResponse('<h3>Register page not found</h3>')
 
@@ -1817,6 +1956,9 @@ async def register_page():
 # 管理页面（不需要服务器端认证，由前端JavaScript处理）
 @app.get('/admin', response_class=HTMLResponse)
 async def admin_page():
+    from db_manager import db_manager
+    from utils.site_branding import apply_branding_to_html, get_public_site_branding
+
     index_path = os.path.join(static_dir, 'index.html')
     if not os.path.exists(index_path):
         return HTMLResponse('<h3>No front-end found</h3>')
@@ -1824,6 +1966,11 @@ async def admin_page():
     try:
         with open(index_path, 'r', encoding='utf-8') as f:
             html_content = inject_admin_asset_versions(f.read(), static_dir)
+            html_content = apply_branding_to_html(
+                html_content,
+                get_public_site_branding(db_manager),
+                page='admin',
+            )
             return HTMLResponse(
                 html_content,
                 headers={'Cache-Control': 'no-cache'},

@@ -6729,6 +6729,11 @@ async function checkAuth() {
         }
 
         // 显示登录与注册设置
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
+        if (siteBrandingSettings) {
+        siteBrandingSettings.style.display = 'flex';
+        }
+
         const loginInfoSettings = document.getElementById('login-info-settings');
         if (loginInfoSettings) {
         loginInfoSettings.style.display = 'flex';
@@ -6746,6 +6751,10 @@ async function checkAuth() {
 
         await loadRiskControlNightSettings();
     } else {
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
+        if (siteBrandingSettings) {
+        siteBrandingSettings.style.display = 'none';
+        }
         const riskControlSettings = document.getElementById('risk-control-settings');
         if (riskControlSettings) {
         riskControlSettings.style.display = 'none';
@@ -18450,6 +18459,7 @@ async function loadSystemSettings() {
 
             // 显示/隐藏管理员专用设置（仅管理员可见）
             const apiSecuritySettings = document.getElementById('api-security-settings');
+            const siteBrandingSettings = document.getElementById('site-branding-settings');
             const loginInfoSettings = document.getElementById('login-info-settings');
             const riskControlSettings = document.getElementById('risk-control-settings');
             const outgoingConfigs = document.getElementById('outgoing-configs');
@@ -18459,6 +18469,9 @@ async function loadSystemSettings() {
 
             if (apiSecuritySettings) {
                 apiSecuritySettings.style.display = isAdmin ? 'block' : 'none';
+            }
+            if (siteBrandingSettings) {
+                siteBrandingSettings.style.display = isAdmin ? 'flex' : 'none';
             }
             if (loginInfoSettings) {
                 loginInfoSettings.style.display = isAdmin ? 'flex' : 'none';
@@ -18482,6 +18495,7 @@ async function loadSystemSettings() {
             // 如果是管理员，加载所有管理员设置
             if (isAdmin) {
                 refreshHotUpdatePreferencesMenu();
+                await loadSiteBrandingSettings();
                 await loadAPISecuritySettings();
                 await loadRegistrationSettings();
                 await loadLoginInfoSettings();
@@ -18492,9 +18506,13 @@ async function loadSystemSettings() {
     } catch (error) {
         console.error('获取用户信息失败:', error);
         // 出错时隐藏管理员功能
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
         const loginInfoSettings = document.getElementById('login-info-settings');
         const riskControlSettings = document.getElementById('risk-control-settings');
         const dashboardHotUpdateGroup = document.getElementById('dashboardHotUpdateGroup');
+        if (siteBrandingSettings) {
+            siteBrandingSettings.style.display = 'none';
+        }
         if (loginInfoSettings) {
             loginInfoSettings.style.display = 'none';
         }
@@ -19015,6 +19033,249 @@ async function loadRegistrationSettings() {
         showToast('加载注册设置失败', 'danger');
     }
 }
+
+// ==================== 站点品牌与图标设置 ====================
+
+let currentSiteBranding = null;
+
+function applySiteBrandingToDOM(branding) {
+    if (!branding || typeof branding !== 'object') return;
+    currentSiteBranding = branding;
+
+    const siteName = String(branding.site_name || branding.default_site_name || '闲鱼管理系统');
+    const logoUrl = String(branding.logo_url || branding.default_icon_url || '/static/favicon.png');
+    const faviconUrl = String(branding.favicon_url || branding.default_icon_url || '/static/favicon.png');
+
+    document.title = siteName;
+
+    const sidebarLogo = document.getElementById('sidebarBrandLogo') || document.querySelector('.sidebar-brand img');
+    if (sidebarLogo) {
+        sidebarLogo.src = logoUrl;
+    }
+
+    const sidebarName = document.getElementById('sidebarBrandName') || document.querySelector('.sidebar-brand span');
+    if (sidebarName) {
+        sidebarName.textContent = siteName;
+    }
+
+    // 替换 <link rel="icon"> 以强制浏览器标签页立即刷新图标
+    const oldLink = document.getElementById('siteFaviconLink') || document.querySelector('link[rel~="icon"]');
+    const nextLink = document.createElement('link');
+    nextLink.id = 'siteFaviconLink';
+    nextLink.rel = 'icon';
+    nextLink.href = faviconUrl;
+    if (oldLink && oldLink.parentNode) {
+        oldLink.parentNode.replaceChild(nextLink, oldLink);
+    } else {
+        document.head.appendChild(nextLink);
+    }
+
+    // 同步系统设置页内的预览区域与状态按钮
+    const nameInput = document.getElementById('siteBrandNameInput');
+    if (nameInput && document.activeElement !== nameInput) {
+        nameInput.value = siteName;
+    }
+    const resetNameBtn = document.getElementById('resetSiteBrandNameBtn');
+    if (resetNameBtn) {
+        resetNameBtn.disabled = !branding.has_custom_site_name;
+    }
+
+    const previewSidebarLogo = document.getElementById('brandingPreviewSidebarLogo');
+    const previewLoginLogo = document.getElementById('brandingPreviewLoginLogo');
+    const previewFavicon = document.getElementById('brandingPreviewFavicon');
+    const previewSidebarName = document.getElementById('brandingPreviewSidebarName');
+    const previewTabName = document.getElementById('brandingPreviewTabName');
+
+    if (previewSidebarLogo) previewSidebarLogo.src = logoUrl;
+    if (previewLoginLogo) previewLoginLogo.src = logoUrl;
+    if (previewFavicon) previewFavicon.src = faviconUrl;
+    if (previewSidebarName) previewSidebarName.textContent = siteName;
+    if (previewTabName) previewTabName.textContent = siteName;
+
+    const logoBadge = document.getElementById('brandingLogoStatusBadge');
+    if (logoBadge) {
+        logoBadge.textContent = branding.has_custom_logo ? '已自定义' : '默认图标';
+        logoBadge.className = branding.has_custom_logo
+            ? 'badge bg-primary-subtle text-primary border'
+            : 'badge bg-secondary-subtle text-secondary border';
+    }
+
+    const faviconBadge = document.getElementById('brandingFaviconStatusBadge');
+    if (faviconBadge) {
+        if (branding.has_custom_favicon) {
+            faviconBadge.textContent = '独立自定义';
+            faviconBadge.className = 'badge bg-primary-subtle text-primary border';
+        } else if (branding.favicon_follows_logo) {
+            faviconBadge.textContent = '跟随自定义 Logo';
+            faviconBadge.className = 'badge bg-info-subtle text-info border';
+        } else {
+            faviconBadge.textContent = '默认图标';
+            faviconBadge.className = 'badge bg-secondary-subtle text-secondary border';
+        }
+    }
+
+    const resetLogoBtn = document.getElementById('resetSiteLogoBtn');
+    if (resetLogoBtn) {
+        resetLogoBtn.disabled = !branding.has_custom_logo;
+    }
+
+    const resetFaviconBtn = document.getElementById('resetSiteFaviconBtn');
+    if (resetFaviconBtn) {
+        resetFaviconBtn.disabled = !branding.has_custom_favicon;
+    }
+}
+
+async function loadSiteBrandingSettings() {
+    try {
+        const response = await fetch('/api/branding', { cache: 'no-store' });
+        if (!response.ok) return;
+        const branding = await response.json();
+        applySiteBrandingToDOM(branding);
+    } catch (error) {
+        console.error('加载站点品牌配置失败:', error);
+    }
+}
+
+async function saveSiteBrandName() {
+    const input = document.getElementById('siteBrandNameInput');
+    const btn = document.getElementById('saveSiteBrandNameBtn');
+    if (!input) return;
+
+    const nextName = input.value.trim();
+    if (nextName.length > 24) {
+        showToast('站点名称不能超过 24 个字符', 'warning');
+        return;
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch('/api/admin/branding/name', {
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: JSON.stringify({ site_name: nextName })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '保存站点名称失败');
+        }
+        if (data.branding) {
+            input.value = data.branding.site_name;
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast('站点名称已更新', 'success');
+    } catch (error) {
+        showToast(error.message || '保存站点名称失败', 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function resetSiteBrandName() {
+    const input = document.getElementById('siteBrandNameInput');
+    if (input) input.value = '';
+    await saveSiteBrandName();
+}
+
+function triggerSiteBrandingUpload(slot) {
+    const inputId = slot === 'favicon' ? 'siteFaviconFileInput' : 'siteLogoFileInput';
+    const fileInput = document.getElementById(inputId);
+    if (fileInput) {
+        fileInput.value = '';
+        fileInput.click();
+    }
+}
+
+async function handleSiteBrandingFileSelected(slot, fileInput) {
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    if (!file) return;
+
+    if (file.size > 2 * 1024 * 1024) {
+        showToast('图片大小不能超过 2MB', 'warning');
+        fileInput.value = '';
+        return;
+    }
+    if (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name || '')) {
+        showToast('不支持 SVG 文件，请上传 PNG、JPG、WebP 或 ICO 图片', 'warning');
+        fileInput.value = '';
+        return;
+    }
+
+    const uploadBtn = document.getElementById(slot === 'favicon' ? 'uploadSiteFaviconBtn' : 'uploadSiteLogoBtn');
+    const originalHtml = uploadBtn ? uploadBtn.innerHTML : '';
+    if (uploadBtn) {
+        uploadBtn.disabled = true;
+        uploadBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>上传中...';
+    }
+
+    try {
+        const formData = new FormData();
+        formData.append('file', file);
+        const response = await fetch(`/api/admin/branding/${encodeURIComponent(slot)}`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: formData
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '上传图标失败');
+        }
+        if (data.branding) {
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast(slot === 'favicon' ? '网页 Favicon 已更新' : '站点 Logo 已更新', 'success');
+    } catch (error) {
+        showToast(error.message || '上传图标失败', 'danger');
+    } finally {
+        fileInput.value = '';
+        if (uploadBtn) {
+            uploadBtn.disabled = false;
+            uploadBtn.innerHTML = originalHtml;
+        }
+    }
+}
+
+async function resetSiteBrandingAsset(slot) {
+    const btn = document.getElementById(slot === 'favicon' ? 'resetSiteFaviconBtn' : 'resetSiteLogoBtn');
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch(`/api/admin/branding/${encodeURIComponent(slot)}`, {
+            method: 'DELETE',
+            headers: {
+                'Authorization': `Bearer ${authToken}`
+            }
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '恢复默认图标失败');
+        }
+        if (data.branding) {
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast(slot === 'favicon' ? '已恢复 Favicon（无独立图标时跟随 Logo）' : '已恢复默认 Logo', 'success');
+    } catch (error) {
+        showToast(error.message || '恢复默认图标失败', 'danger');
+        if (btn) btn.disabled = false;
+    }
+}
+
+// 站点名称输入时实时预览
+document.addEventListener('DOMContentLoaded', function() {
+    const nameInput = document.getElementById('siteBrandNameInput');
+    if (nameInput) {
+        nameInput.addEventListener('input', function() {
+            const preview = this.value.trim() || '闲鱼管理系统';
+            const sidebarPreview = document.getElementById('brandingPreviewSidebarName');
+            const tabPreview = document.getElementById('brandingPreviewTabName');
+            if (sidebarPreview) sidebarPreview.textContent = preview;
+            if (tabPreview) tabPreview.textContent = preview;
+        });
+    }
+});
 
 // 加载默认登录信息设置
 async function loadLoginInfoSettings() {

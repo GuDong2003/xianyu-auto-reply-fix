@@ -198,6 +198,93 @@
     font-size: 0.75rem;
 }
 
+/* 站点品牌与图标设置 */
+.site-branding-name-input {
+    max-width: 320px;
+}
+
+.site-branding-slot {
+    display: flex;
+    flex-direction: column;
+    padding: 1rem;
+    border-radius: 12px;
+    border: 1px solid var(--border-color);
+    background: var(--surface-subtle);
+}
+
+.site-branding-preview-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+}
+
+.site-branding-mock-sidebar {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border-color);
+    background: var(--card-bg);
+    color: var(--text-color);
+    font-size: 0.9rem;
+    font-weight: 600;
+    max-width: 100%;
+}
+
+.site-branding-mock-sidebar img {
+    width: 24px;
+    height: 24px;
+    object-fit: contain;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.site-branding-mock-login {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 14px;
+    border-radius: 9px;
+    border: 1px solid var(--border-color);
+    background: var(--card-bg);
+}
+
+.site-branding-mock-login img {
+    width: 44px;
+    height: 44px;
+    object-fit: contain;
+    border-radius: 8px;
+}
+
+.site-branding-mock-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 190px;
+    max-width: 260px;
+    padding: 7px 12px;
+    border-radius: 9px 9px 0 0;
+    border: 1px solid var(--border-color);
+    border-bottom-width: 2px;
+    border-bottom-color: var(--primary-color);
+    background: var(--card-bg);
+    color: var(--text-color);
+    font-size: 0.82rem;
+    font-weight: 500;
+}
+
+.site-branding-mock-tab img {
+    width: 16px;
+    height: 16px;
+    object-fit: contain;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+
+
 /* 统计卡片渐变背景 */
 .stats-card-primary {
     background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);

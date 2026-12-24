@@ -4756,9 +4756,15 @@ class XianyuLive:
 
         if not force_refresh:
             return False
+        if (
+            normalized_current == 'completed'
+            and normalized_incoming == 'shipped'
+            and normalized_source == 'structured_response'
+        ):
+            return True
         if normalized_current != 'shipped' or normalized_incoming != 'pending_ship':
             return False
-        if normalized_source not in {'selector', 'button'}:
+        if normalized_source not in {'structured_response', 'selector', 'button'}:
             return False
         if self._has_delivery_progress_evidence(order_id):
             return False
@@ -5521,10 +5527,20 @@ class XianyuLive:
                 '退货退款',
                 '退款关闭',
             )
+            waiting_receipt_markers = (
+                '[你已发货，请等待买家确认收货]',
+                '你已发货，请等待买家确认收货',
+                '已发货，待买家确认收货',
+                '待买家确认收货',
+                '等待买家确认收货',
+                '请等待买家确认收货',
+            )
             completed_markers = (
                 '[买家确认收货，交易成功]',
                 '[你已确认收货，交易成功]',
-                '买家确认收货',
+                '买家已确认收货',
+                '买家确认收货，交易成功',
+                '已确认收货，交易成功',
                 '交易成功',
             )
             shipped_markers = (
@@ -5573,6 +5589,8 @@ class XianyuLive:
                 order_status_signal = 'cancelled'
             elif _contains_any(refund_markers):
                 order_status_signal = 'refunding'
+            elif _contains_any(waiting_receipt_markers):
+                order_status_signal = 'shipped'
             elif _contains_any(completed_markers):
                 order_status_signal = 'completed'
             elif _contains_any(shipped_markers):
@@ -12588,7 +12606,7 @@ class XianyuLive:
                         ):
                             order_status_to_save = normalized_incoming_order_status
                             logger.warning(
-                                f"【{self.cookie_id}】检测到可疑已发货状态，允许强刷后的结构化待发货结果纠偏: "
+                                f"【{self.cookie_id}】允许强刷后的权威订单详情状态纠偏: "
                                 f"order_id={order_id}, current={current_order_status}, incoming={order_status}, "
                                 f"source={order_status_source}"
                             )

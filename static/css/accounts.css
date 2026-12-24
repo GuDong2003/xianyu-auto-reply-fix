@@ -436,7 +436,7 @@ input:checked + .status-slider:before {
 }
 
 .account-diagnostics-card .card-header .text-muted {
-  color: rgba(255, 255, 255, 0.78) !important;
+  color: var(--text-secondary) !important;
 }
 
 .account-diagnostics-toolbar {
@@ -453,50 +453,27 @@ input:checked + .status-slider:before {
 }
 
 .account-diagnostics-picker .form-label {
-  margin-bottom: 0.4rem;
-  font-size: 0.82rem;
-  color: rgba(255, 255, 255, 0.9);
+  margin-bottom: 0.35rem;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
 }
 
 .account-diagnostics-card .card-header .form-select {
-  border-color: rgba(255, 255, 255, 0.28);
-  background-color: rgba(255, 255, 255, 0.14);
-  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23ffffff' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
-  color: #fff;
+  border-color: var(--input-border);
+  background-color: var(--input-bg);
+  color: var(--text-color);
   box-shadow: none;
 }
 
 .account-diagnostics-card .card-header .form-select option {
-  color: #1f2937;
+  color: var(--text-color);
+  background: var(--card-bg);
 }
 
 .account-diagnostics-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 0.5rem;
-}
-
-.account-diagnostics-card .card-header .btn-outline-secondary {
-  border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.08);
-  color: #fff;
-}
-
-.account-diagnostics-card .card-header .btn-outline-secondary:hover {
-  border-color: rgba(255, 255, 255, 0.42);
-  background: rgba(255, 255, 255, 0.16);
-  color: #fff;
-}
-
-.account-diagnostics-card .card-header .btn-primary {
-  background: rgba(255, 255, 255, 0.96);
-  color: #4338ca;
-  border: none;
-}
-
-.account-diagnostics-card .card-header .btn-primary:hover {
-  background: #fff;
-  color: #312e81;
 }
 
 .account-diagnostics-summary {
@@ -1342,18 +1319,17 @@ input:checked + .status-slider:before {
 }
 
 [data-theme="dark"] .account-diagnostics-card .card-header .form-select {
-  border-color: rgba(255, 255, 255, 0.22);
-  background-color: rgba(255, 255, 255, 0.1);
-  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23ffffff' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
-  color: #fff;
+  border-color: var(--input-border);
+  background-color: var(--input-bg);
+  color: var(--text-color);
 }
 
 [data-theme="dark"] .account-diagnostics-card .card-header .text-muted {
-  color: rgba(255, 255, 255, 0.72) !important;
+  color: var(--text-secondary) !important;
 }
 
 [data-theme="dark"] .account-diagnostics-picker .form-label {
-  color: rgba(255, 255, 255, 0.85);
+  color: var(--text-secondary);
 }
 
 [data-theme="dark"] .account-diagnostics-main-panel {

@@ -34,9 +34,13 @@
 
       var cachedThemeColor = localStorage.getItem('themeColor');
       if (/^#[0-9A-Fa-f]{6}$/.test(cachedThemeColor)) {
+        var hoverHex = adjustBrightness(cachedThemeColor, -20);
         document.documentElement.style.setProperty('--primary-color', cachedThemeColor);
-        document.documentElement.style.setProperty('--primary-hover', adjustBrightness(cachedThemeColor, -20));
+        document.documentElement.style.setProperty('--primary-hover', hoverHex);
         document.documentElement.style.setProperty('--primary-light', adjustBrightness(cachedThemeColor, 40));
+        document.documentElement.style.setProperty('--bs-primary', cachedThemeColor);
+        document.documentElement.style.setProperty('--bs-link-color', cachedThemeColor);
+        document.documentElement.style.setProperty('--bs-link-hover-color', hoverHex);
       }
 
       var savedMode = localStorage.getItem('darkMode') || 'light';
@@ -56,7 +60,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
-  <link rel="stylesheet" href="/static/css/app.css?v=1.2.17">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.2.18">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -177,7 +181,7 @@
       <!-- 管理员专用菜单 -->
       <div id="adminMenuSection" style="display: none;">
         <div class="nav-divider mt-3 mb-2">
-          <small class="text-white-50">管理员功能</small>
+          <small>管理员功能</small>
         </div>
         <div class="nav-item" data-menu-id="user-management">
           <a href="javascript:void(0)" class="nav-link" onclick="showSection('user-management')">
@@ -214,7 +218,7 @@
 
       <!-- 底部分隔符 -->
       <div class="nav-divider mt-3 mb-2">
-        <small class="text-white-50">系统操作</small>
+        <small>系统操作</small>
       </div>
       <div class="nav-item">
         <a href="javascript:void(0)" class="nav-link" onclick="logout()">
@@ -5457,7 +5461,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.16"></script>
+  <script src="/static/js/app.js?v=1.2.17"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>

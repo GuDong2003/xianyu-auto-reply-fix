@@ -14,42 +14,62 @@
 .card {
   background: var(--card-bg);
   border: 1px solid var(--border-color);
-  border-radius: 16px;
+  border-radius: 14px;
   box-shadow: var(--shadow-md);
-  transition: box-shadow 0.25s ease, border-color 0.25s ease;
-  margin-bottom: 1.75rem;
+  transition: box-shadow 0.22s ease, border-color 0.22s ease;
+  margin-bottom: 1.5rem;
 }
 
 .card:hover {
   box-shadow: var(--shadow-lg);
 }
 
+/* 方向 A：干净中性卡片顶栏，仅用标题图标点缀主题色 */
 .card-header {
-  background: linear-gradient(135deg, var(--primary-color), var(--primary-hover));
-  color: #ffffff;
-  border: none;
-  border-radius: 16px 16px 0 0 !important;
+  background: var(--card-bg);
+  color: var(--text-color);
+  border-bottom: 1px solid var(--border-subtle, var(--border-color));
+  border-radius: 14px 14px 0 0 !important;
   font-weight: 600;
-  font-size: 1.05rem;
-  padding: 1rem 1.35rem;
+  font-size: 0.96rem;
+  padding: 0.95rem 1.25rem;
   gap: 0.5rem 0.75rem;
   flex-wrap: wrap;
 }
 
 .card-header h5,
 .card-header h6 {
-  font-size: 1.05rem;
+  font-size: 0.98rem;
   font-weight: 600;
-  color: #ffffff;
+  color: var(--text-color);
+}
+
+.card-header > i,
+.card-header > span > i,
+.card-header h5 > i,
+.card-header h6 > i,
+.card-header > div > h5 > i,
+.card-header > div > span > i,
+.card-header > div > div > i {
+  color: var(--primary-color);
+}
+
+[data-theme="dark"] .card-header > i,
+[data-theme="dark"] .card-header > span > i,
+[data-theme="dark"] .card-header h5 > i,
+[data-theme="dark"] .card-header h6 > i,
+[data-theme="dark"] .card-header > div > h5 > i,
+[data-theme="dark"] .card-header > div > span > i,
+[data-theme="dark"] .card-header > div > div > i {
+  color: color-mix(in srgb, var(--primary-color) 65%, #ffffff);
 }
 
 .card-header .text-muted,
 .card-header small.text-muted,
 .card-header span.text-muted {
-  color: rgba(255, 255, 255, 0.82) !important;
+  color: var(--text-secondary) !important;
 }
 
-/* 紫色渐变卡片头内按钮统一采用高对比磨砂风格，亮暗模式均清晰一致 */
 .card-header > .d-flex {
   flex-wrap: wrap;
 }
@@ -58,89 +78,8 @@
   white-space: nowrap;
 }
 
-.card-header .btn-outline-primary,
-.card-header .btn-outline-secondary,
-.card-header .btn-outline-success,
-.card-header .btn-outline-warning,
-.card-header .btn-outline-info,
-.card-header .btn-outline-dark {
-  background: rgba(255, 255, 255, 0.14);
-  border: 1px solid rgba(255, 255, 255, 0.34);
-  color: #ffffff;
-}
-
-.card-header .btn-outline-primary:hover,
-.card-header .btn-outline-secondary:hover,
-.card-header .btn-outline-success:hover,
-.card-header .btn-outline-warning:hover,
-.card-header .btn-outline-info:hover,
-.card-header .btn-outline-dark:hover,
-.card-header .btn-outline-primary:focus,
-.card-header .btn-outline-secondary:focus,
-.card-header .btn-outline-success:focus,
-.card-header .btn-outline-warning:focus,
-.card-header .btn-outline-info:focus,
-.card-header .btn-outline-dark:focus {
-  background: rgba(255, 255, 255, 0.26);
-  border-color: rgba(255, 255, 255, 0.58);
-  color: #ffffff;
-}
-
-.card-header .btn-primary {
-  background: rgba(255, 255, 255, 0.96);
-  border: 1px solid rgba(255, 255, 255, 0.96);
-  color: var(--primary-hover);
-  font-weight: 600;
-}
-
-.card-header .btn-primary:hover,
-.card-header .btn-primary:focus {
-  background: #ffffff;
-  border-color: #ffffff;
-  color: var(--primary-color);
-}
-
-.card-header .btn-outline-danger {
-  background: rgba(239, 68, 68, 0.24);
-  border: 1px solid rgba(254, 202, 202, 0.58);
-  color: #fff5f5;
-}
-
-.card-header .btn-outline-danger:hover,
-.card-header .btn-outline-danger:focus {
-  background: #ef4444;
-  border-color: #ef4444;
-  color: #ffffff;
-}
-
-.card-header .btn:disabled,
-.card-header .btn.disabled {
-  background: rgba(255, 255, 255, 0.1);
-  border-color: rgba(255, 255, 255, 0.24);
-  color: rgba(255, 255, 255, 0.65);
-  opacity: 0.72;
-}
-
-.card-header .input-group-text {
-  background: rgba(255, 255, 255, 0.16);
-  border-color: rgba(255, 255, 255, 0.34);
-  color: #ffffff;
-}
-
-.card-header .form-control {
-  background: rgba(255, 255, 255, 0.96);
-  border-color: rgba(255, 255, 255, 0.45);
-  color: #1f2937;
-}
-
-[data-theme="dark"] .card-header .form-control {
-  background: rgba(15, 23, 42, 0.74);
-  border-color: rgba(255, 255, 255, 0.28);
-  color: #f8fafc;
-}
-
 .card-body {
-  padding: 1.5rem;
+  padding: 1.25rem 1.35rem;
 }
 
 /* 统一全站两档控件标尺：标准 38px / 紧凑(-sm) 32px */
@@ -151,12 +90,11 @@
   line-height: 1.4;
   min-height: 38px;
   padding: 0.45rem 0.95rem;
-  transition: background-color 0.2s ease, border-color 0.2s ease, color 0.2s ease, box-shadow 0.2s ease, transform 0.2s ease;
+  transition: background-color 0.18s ease, border-color 0.18s ease, color 0.18s ease, box-shadow 0.18s ease;
 }
 
 .btn:hover {
-  transform: translateY(-1px);
-  box-shadow: 0 4px 10px -2px rgba(0, 0, 0, 0.12);
+  box-shadow: 0 2px 6px rgba(15, 23, 42, 0.08);
 }
 
 .btn-group .btn:hover,
@@ -164,7 +102,6 @@
 .table .btn:hover,
 .card-header .btn:hover,
 .btn-link:hover {
-  transform: none;
   box-shadow: none;
 }
 
@@ -192,23 +129,64 @@
 }
 
 .btn-primary {
-  background: linear-gradient(135deg, var(--primary-color), var(--primary-hover));
-  border: 1px solid transparent;
+  background: var(--primary-color);
+  border: 1px solid var(--primary-color);
+  color: #ffffff;
+}
+
+.btn-primary:hover,
+.btn-primary:focus {
+  background: var(--primary-hover);
+  border-color: var(--primary-hover);
+  color: #ffffff;
 }
 
 .btn-success {
-  background: linear-gradient(135deg, var(--success-color), #059669);
-  border: 1px solid transparent;
+  background: #10b981;
+  border: 1px solid #10b981;
+  color: #ffffff;
+}
+
+.btn-success:hover,
+.btn-success:focus {
+  background: #059669;
+  border-color: #059669;
+  color: #ffffff;
 }
 
 .btn-danger {
-  background: linear-gradient(135deg, var(--danger-color), #dc2626);
-  border: 1px solid transparent;
+  background: #ef4444;
+  border: 1px solid #ef4444;
+  color: #ffffff;
+}
+
+.btn-danger:hover,
+.btn-danger:focus {
+  background: #dc2626;
+  border-color: #dc2626;
+  color: #ffffff;
+}
+
+.btn-outline-secondary {
+  border: 1px solid var(--input-border);
+  color: var(--text-color);
+  background: var(--card-bg);
+}
+
+.btn-outline-secondary:hover {
+  background: var(--surface-hover);
+  border-color: var(--text-secondary);
+  color: var(--text-color);
 }
 
 .btn-outline-primary {
   border: 1px solid var(--primary-color);
   color: var(--primary-color);
+}
+
+[data-theme="dark"] .btn-outline-primary {
+  border-color: color-mix(in srgb, var(--primary-color) 68%, #ffffff);
+  color: color-mix(in srgb, var(--primary-color) 65%, #ffffff);
 }
 
 .btn-outline-primary:hover {
@@ -219,13 +197,17 @@
 
 .btn-outline-success {
   border: 1px solid var(--success-color);
-  color: var(--success-color);
+  color: #059669;
 }
 
 .btn-outline-success:hover {
   background: var(--success-color);
   border-color: var(--success-color);
   color: white;
+}
+
+[data-theme="dark"] .btn-outline-success {
+  color: #34d399;
 }
 
 .btn-outline-info {
@@ -271,21 +253,22 @@
 
 .table th {
   border-top: none;
-  border-bottom: 2px solid var(--border-color);
+  border-bottom: 1px solid var(--border-color);
   font-weight: 600;
-  color: var(--dark-color);
-  background: rgba(79, 70, 229, 0.05);
-  padding: 1rem;
+  font-size: 0.8rem;
+  color: var(--table-header-color);
+  background: var(--table-header-bg);
+  padding: 0.72rem 0.9rem;
 }
 
 .table td {
-  padding: 1rem;
-  border-bottom: 1px solid var(--border-color);
+  padding: 0.78rem 0.9rem;
+  border-bottom: 1px solid var(--border-subtle, var(--border-color));
   vertical-align: middle;
 }
 
 .table tbody tr:hover {
-  background: rgba(79, 70, 229, 0.02);
+  background: var(--table-hover-bg);
 }
 
 .badge {
@@ -442,7 +425,7 @@ textarea.form-control {
 .form-control:focus,
 .form-select:focus {
   border-color: var(--primary-color);
-  box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.16);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
 }
 
 .form-label {
@@ -503,27 +486,41 @@ textarea.form-control {
 }
 
 /* ================================
-   通用模态框样式 - 适用于所有菜单的模态框
+   通用模态框样式 - 极简中性顶栏
    ================================ */
 .modal-content {
-  border: none;
+  border: 1px solid var(--border-color);
   border-radius: 16px;
-  box-shadow: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
-  backdrop-filter: blur(10px);
+  background: var(--modal-bg);
+  color: var(--text-color);
+  box-shadow: 0 20px 48px rgba(15, 23, 42, 0.18);
 }
 
 .modal-header {
-  background: linear-gradient(135deg, var(--primary-color), var(--primary-hover));
-  color: white;
-  border: none;
+  background: var(--card-bg);
+  color: var(--text-color);
+  border-bottom: 1px solid var(--border-color);
   border-radius: 16px 16px 0 0;
+  padding: 1rem 1.25rem;
+}
+
+.modal-header .modal-title > i {
+  color: var(--primary-color);
 }
 
 .modal-header .text-muted {
+  color: var(--text-secondary) !important;
+}
+
+.modal-header.text-white .modal-title > i {
+  color: #ffffff;
+}
+
+.modal-header.text-white .text-muted {
   color: rgba(255, 255, 255, 0.84) !important;
 }
 
-.modal-header .btn-close {
+.modal-header.text-white .btn-close {
   filter: invert(1) grayscale(100%) brightness(200%);
 }
 
@@ -580,7 +577,7 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-reply-subtitle {
   font-size: 0.82rem;
-  color: rgba(255, 255, 255, 0.84);
+  color: var(--text-secondary);
 }
 
 #aiReplyConfigModal .ai-reply-form {
@@ -647,12 +644,20 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-section-tag {
   font-size: 0.68rem;
-  padding: 4px 10px;
+  padding: 3px 10px;
   border-radius: 999px;
-  border: 1px solid rgba(255, 255, 255, 0.45);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 28%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
   letter-spacing: 0.02em;
   text-transform: uppercase;
-  color: rgba(255, 255, 255, 0.92);
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
+[data-theme="dark"] #aiReplyConfigModal .ai-section-tag {
+  border-color: color-mix(in srgb, var(--primary-color) 42%, transparent);
+  background: color-mix(in srgb, var(--primary-color) 20%, transparent);
+  color: color-mix(in srgb, var(--primary-color) 45%, #ffffff);
 }
 
 #aiReplyConfigModal .ai-basic-card .card-body {

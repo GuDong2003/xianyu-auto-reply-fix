@@ -37,16 +37,17 @@
     background: var(--table-header-bg);
     color: var(--table-header-color);
     z-index: 2;
-    border: none;
+    border-top: none;
+    border-bottom: 1px solid var(--border-color);
     font-weight: 600;
-    font-size: 0.875rem;
-    padding: 0.75rem;
+    font-size: 0.8rem;
+    padding: 0.72rem 0.85rem;
 }
 
 .table td {
-    padding: 0.75rem;
+    padding: 0.75rem 0.85rem;
     font-size: 0.875rem;
-    border-bottom: 1px solid var(--border-color);
+    border-bottom: 1px solid var(--border-subtle, var(--border-color));
     vertical-align: middle;
 }
 
@@ -87,23 +88,19 @@
 
 /* 按钮组样式交由 Bootstrap 与 components.css 统一维护，避免与独立表格操作按钮冲突 */
 
-/* 表格选择器样式 */
+/* 表格选择器样式（复用全局 38px 控件标尺） */
 #tableSelect {
-    border: 2px solid var(--border-color);
-    border-radius: 8px;
-    padding: 0.75rem;
-    font-size: 0.875rem;
-    transition: border-color 0.2s ease;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 #tableSelect:focus {
     border-color: var(--primary-color);
-    box-shadow: 0 0 0 0.2rem rgba(79, 70, 229, 0.25);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
 }
 
 /* 记录计数样式 */
 #recordCount {
-    font-size: 1.5rem;
+    font-size: 1.05rem;
     font-weight: 700;
     color: var(--primary-color);
 }

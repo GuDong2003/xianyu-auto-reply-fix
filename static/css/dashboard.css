@@ -1725,41 +1725,41 @@
   margin-top: 2px;
   font-size: 0.8rem;
   font-weight: 400;
-  color: rgba(255, 255, 255, 0.86);
+  color: var(--text-secondary);
 }
 
 .external-delivery-header-btn {
-  background: rgba(255, 255, 255, 0.18);
-  color: #ffffff !important;
-  border: 1px solid rgba(255, 255, 255, 0.45);
+  background: var(--surface-subtle);
+  color: var(--text-color) !important;
+  border: 1px solid var(--border-color);
   white-space: nowrap;
 }
 
 .external-delivery-header-btn:hover,
 .external-delivery-header-btn:focus {
-  background: rgba(255, 255, 255, 0.3);
-  color: #ffffff !important;
-  border-color: rgba(255, 255, 255, 0.7);
+  background: var(--surface-hover);
+  color: var(--primary-color) !important;
+  border-color: var(--primary-color);
 }
 
 .external-delivery-header-switch .form-check-label {
-  color: rgba(255, 255, 255, 0.92);
+  color: var(--text-secondary);
   white-space: nowrap;
   cursor: pointer;
 }
 
 .external-delivery-example-box {
-  background: #f8fafc;
-  border: 1px solid #e2e8f0;
-  color: #334155;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-color);
+  color: var(--text-color);
   border-radius: 10px;
   padding: 12px;
 }
 
 .external-scope-badge {
-  background: #f1f5f9;
-  color: #1e293b;
-  border: 1px solid #cbd5e1;
+  background: var(--surface-subtle);
+  color: var(--text-color);
+  border: 1px solid var(--border-color);
   font-weight: 500;
   white-space: nowrap;
 }

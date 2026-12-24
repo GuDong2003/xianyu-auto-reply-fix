@@ -1,36 +1,38 @@
 /* ================================
-   通用布局 - 侧边栏和导航
+   通用布局 - 极简中性侧边栏与导航
    ================================ */
 .sidebar {
   position: fixed;
   top: 0;
   left: 0;
   height: 100vh;
-  width: 250px;
-  background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
-  color: white;
+  width: 244px;
+  background: var(--sidebar-bg);
+  color: var(--sidebar-text);
+  border-right: 1px solid var(--sidebar-border);
   z-index: 1000;
-  transition: all 0.3s ease;
-  box-shadow: 2px 0 10px rgba(0,0,0,0.1);
+  transition: width 0.25s ease, transform 0.25s ease, background-color 0.22s ease, border-color 0.22s ease;
+  box-shadow: none;
   display: flex;
   flex-direction: column;
   overflow: hidden;
 }
 
 .sidebar-header {
-  padding: 1.5rem 1rem;
-  border-bottom: 1px solid rgba(255,255,255,0.1);
+  padding: 1.05rem 1rem;
+  border-bottom: 1px solid var(--sidebar-border);
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  gap: 0.5rem;
 }
 
 /* 暗色模式切换按钮 */
 .dark-mode-toggle {
-  background: rgba(255, 255, 255, 0.15);
-  border: none;
-  color: white;
+  background: var(--sidebar-toggle-bg);
+  border: 1px solid transparent;
+  color: var(--sidebar-toggle-text);
   width: 32px;
   height: 32px;
   border-radius: 8px;
@@ -38,18 +40,19 @@
   align-items: center;
   justify-content: center;
   cursor: pointer;
-  transition: all 0.3s ease;
+  transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
   flex-shrink: 0;
 }
 
 .dark-mode-toggle:hover {
-  background: rgba(255, 255, 255, 0.25);
-  transform: scale(1.05);
+  background: var(--sidebar-hover-bg);
+  border-color: var(--sidebar-border);
+  color: var(--sidebar-hover-text);
 }
 
 .dark-mode-toggle i {
-  font-size: 1rem;
-  transition: transform 0.3s ease;
+  font-size: 0.95rem;
+  transition: transform 0.25s ease;
 }
 
 .dark-mode-toggle:hover i {
@@ -57,110 +60,146 @@
 }
 
 .sidebar-brand {
-  font-size: 1.25rem;
+  font-size: 1rem;
   font-weight: 700;
-  color: white;
+  letter-spacing: -0.01em;
+  color: var(--sidebar-brand);
   text-decoration: none;
   display: flex;
   align-items: center;
+  min-width: 0;
+}
+
+.sidebar-brand:hover {
+  color: var(--sidebar-brand);
 }
 
 .sidebar-nav {
-  padding: 1rem 0;
+  padding: 0.75rem 0.65rem;
   flex: 1;
   overflow-y: auto;
   overflow-x: hidden;
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }
 
 /* 侧边栏滚动条样式 */
 .sidebar-nav::-webkit-scrollbar {
-  width: 6px;
+  width: 5px;
 }
 
 .sidebar-nav::-webkit-scrollbar-track {
-  background: rgba(255, 255, 255, 0.1);
-  border-radius: 3px;
+  background: transparent;
 }
 
 .sidebar-nav::-webkit-scrollbar-thumb {
-  background: rgba(255, 255, 255, 0.3);
-  border-radius: 3px;
-  transition: background 0.3s ease;
+  background: var(--border-color);
+  border-radius: 999px;
 }
 
 .sidebar-nav::-webkit-scrollbar-thumb:hover {
-  background: rgba(255, 255, 255, 0.5);
+  background: var(--sidebar-muted);
 }
 
 /* Firefox滚动条样式 */
 .sidebar-nav {
   scrollbar-width: thin;
-  scrollbar-color: rgba(255, 255, 255, 0.3) rgba(255, 255, 255, 0.1);
+  scrollbar-color: var(--border-color) transparent;
 }
 
 .nav-item {
-  margin: 0.25rem 0;
+  margin: 0;
 }
 
 .nav-link {
   display: flex;
   align-items: center;
-  padding: 0.75rem 1.5rem;
-  color: rgba(255,255,255,0.8);
+  padding: 0.56rem 0.8rem;
+  border-radius: 9px;
+  font-size: 0.875rem;
+  font-weight: 500;
+  color: var(--sidebar-text);
   text-decoration: none;
-  transition: all 0.3s ease;
-  border-left: 3px solid transparent;
+  transition: background-color 0.16s ease, color 0.16s ease;
+  border: 1px solid transparent;
 }
 
 .nav-link:hover {
-  color: white;
-  background: rgba(255,255,255,0.1);
-  border-left-color: rgba(255,255,255,0.5);
+  color: var(--sidebar-hover-text);
+  background: var(--sidebar-hover-bg);
 }
 
 .nav-link.active {
-  color: white;
-  background: rgba(255,255,255,0.15);
-  border-left-color: white;
+  color: var(--sidebar-active-text);
+  background: var(--sidebar-active-bg);
+  font-weight: 600;
 }
 
 .nav-link i {
-  margin-right: 0.75rem;
-  width: 20px;
+  margin-right: 0.65rem;
+  width: 18px;
+  font-size: 0.96rem;
   text-align: center;
+  opacity: 0.82;
+}
+
+.nav-link.active i {
+  color: var(--sidebar-active-icon);
+  opacity: 1;
 }
 
 .nav-divider {
-  padding: 0.5rem 1rem;
-  border-top: 1px solid rgba(255,255,255,0.1);
+  padding: 0.7rem 0.75rem 0.25rem;
+  border-top: 1px solid var(--sidebar-border);
   margin-top: 0.5rem;
 }
 
 .nav-divider small {
-  font-weight: 500;
+  color: var(--sidebar-muted) !important;
+  font-size: 0.7rem;
+  font-weight: 600;
   text-transform: uppercase;
-  letter-spacing: 0.5px;
+  letter-spacing: 0.06em;
 }
 
 /* 主内容区域 */
 .main-content {
-  margin-left: 250px;
+  margin-left: 244px;
   min-height: 100vh;
   background: var(--bg-color);
-  transition: margin-left 0.3s ease;
+  transition: margin-left 0.25s ease;
 }
 
 .content-header {
-  background: white;
-  padding: 1.5rem 2rem;
+  background: var(--card-bg);
+  padding: 1.2rem 1.75rem;
   border-bottom: 1px solid var(--border-color);
-  box-shadow: var(--shadow-sm);
+  box-shadow: none;
+}
+
+.content-header h2 {
+  font-size: 1.32rem;
+  font-weight: 700;
+  letter-spacing: -0.02em;
+  color: var(--text-color);
+}
+
+.content-header h2 > i {
+  color: var(--primary-color);
+}
+
+[data-theme="dark"] .content-header h2 > i {
+  color: color-mix(in srgb, var(--primary-color) 65%, #ffffff);
+}
+
+.content-header p {
+  font-size: 0.85rem;
+  margin-top: 0.2rem;
 }
 
 .content-body {
-  padding: 2rem;
+  padding: 1.5rem 1.75rem;
 }
 
 /* 响应式设计 */
@@ -193,15 +232,15 @@
 .mobile-toggle {
   display: none;
   position: fixed;
-  top: 1rem;
-  left: 1rem;
+  top: 0.9rem;
+  left: 0.9rem;
   z-index: 1001;
-  background: var(--primary-color);
-  color: white;
-  border: none;
+  background: var(--card-bg);
+  color: var(--text-color);
+  border: 1px solid var(--border-color);
   border-radius: 8px;
-  padding: 0.5rem;
-  box-shadow: var(--shadow-md);
+  padding: 0.42rem 0.55rem;
+  box-shadow: var(--shadow-sm);
 }
 
 /* 侧边栏折叠样式 */
@@ -272,8 +311,8 @@ body.sidebar-collapsed .main-content {
 
 /* 侧边栏底部折叠按钮 */
 .sidebar-footer {
-  padding: 1rem;
-  border-top: 1px solid rgba(255,255,255,0.1);
+  padding: 0.75rem;
+  border-top: 1px solid var(--sidebar-border);
   flex-shrink: 0;
 }
 
@@ -281,18 +320,20 @@ body.sidebar-collapsed .main-content {
   display: flex;
   align-items: center;
   width: 100%;
-  padding: 0.5rem 1rem;
-  background: rgba(255,255,255,0.1);
-  color: rgba(255,255,255,0.8);
-  border: none;
-  border-radius: 6px;
+  padding: 0.5rem 0.8rem;
+  background: transparent;
+  color: var(--sidebar-text);
+  border: 1px solid var(--sidebar-border);
+  border-radius: 8px;
+  font-size: 0.82rem;
+  font-weight: 500;
   cursor: pointer;
-  transition: all 0.3s ease;
+  transition: background-color 0.2s ease, color 0.2s ease;
 }
 
 .sidebar-collapse-btn:hover {
-  background: rgba(255,255,255,0.2);
-  color: white;
+  background: var(--sidebar-hover-bg);
+  color: var(--sidebar-hover-text);
 }
 
 .sidebar-collapse-btn i {

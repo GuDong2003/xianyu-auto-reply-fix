@@ -11952,6 +11952,11 @@ function applyThemeColor(color) {
     const lightColor = adjustBrightness(color, 40);
     document.documentElement.style.setProperty('--primary-light', lightColor);
 
+    // 同步 Bootstrap 语义主色变量，让开关、链接、重点图标统一跟随主题设置
+    document.documentElement.style.setProperty('--bs-primary', color);
+    document.documentElement.style.setProperty('--bs-link-color', color);
+    document.documentElement.style.setProperty('--bs-link-hover-color', hoverColor);
+
     // 缓存主题色，供页面首次渲染前预应用，避免刷新闪回默认蓝色
     localStorage.setItem('themeColor', color);
 }
@@ -11972,8 +11977,8 @@ function adjustBrightness(hex, percent) {
 function updatePresetSelection(selectedColor) {
     document.querySelectorAll('.color-preset').forEach(btn => {
         if (btn.dataset.color === selectedColor) {
-            btn.style.border = '2px solid #333';
-            btn.style.boxShadow = '0 0 0 2px #fff, 0 0 0 4px #333';
+            btn.style.border = '2px solid var(--card-bg)';
+            btn.style.boxShadow = '0 0 0 2px var(--text-color)';
         } else {
             btn.style.border = '2px solid transparent';
             btn.style.boxShadow = 'none';

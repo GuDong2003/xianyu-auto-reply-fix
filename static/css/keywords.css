@@ -8,41 +8,43 @@
 }
 
 .keyword-header {
-  background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
-  color: white;
-  padding: 1.5rem 2rem;
+  background: var(--card-bg);
+  color: var(--text-color);
+  border-bottom: 1px solid var(--border-color);
+  padding: 1.05rem 1.35rem;
   display: flex;
   align-items: center;
   justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 0.75rem;
 }
 
 .keyword-header h3 {
   margin: 0;
+  font-size: 1.05rem;
   font-weight: 600;
   display: flex;
   align-items: center;
 }
 
+.keyword-header h3 > i {
+  color: var(--primary-color);
+}
+
 .keyword-header .account-badge {
-  background: rgba(255, 255, 255, 0.2);
-  padding: 0.4rem 0.9rem;
-  border-radius: 20px;
-  font-size: 0.875rem;
-  font-weight: 500;
+  background: color-mix(in srgb, var(--primary-color) 10%, transparent);
+  color: var(--primary-color);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 24%, transparent);
+  padding: 0.35rem 0.85rem;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 600;
 }
 
-.keyword-header .btn-outline-success,
-.keyword-header .btn-outline-primary {
-  background: rgba(255, 255, 255, 0.15);
-  border: 1px solid rgba(255, 255, 255, 0.36);
-  color: #ffffff;
-}
-
-.keyword-header .btn-outline-success:hover,
-.keyword-header .btn-outline-primary:hover {
-  background: rgba(255, 255, 255, 0.28);
-  border-color: rgba(255, 255, 255, 0.58);
-  color: #ffffff;
+[data-theme="dark"] .keyword-header .account-badge {
+  background: color-mix(in srgb, var(--primary-color) 20%, transparent);
+  color: color-mix(in srgb, var(--primary-color) 45%, #ffffff);
+  border-color: color-mix(in srgb, var(--primary-color) 36%, transparent);
 }
 
 .keyword-input-area {

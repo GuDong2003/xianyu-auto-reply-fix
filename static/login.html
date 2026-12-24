@@ -7,6 +7,10 @@
   <link rel="icon" type="image/png" href="/static/favicon.png">
   <script>
     (function() {
+      var cachedColor = localStorage.getItem('themeColor');
+      if (/^#[0-9A-Fa-f]{6}$/.test(cachedColor)) {
+        document.documentElement.style.setProperty('--primary-color', cachedColor);
+      }
       var savedMode = localStorage.getItem('darkMode') || 'light';
       var isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
       var shouldBeDark = savedMode === 'dark' || (savedMode === 'auto' && isSystemDark);
@@ -25,12 +29,13 @@
     :root {
       --primary-color: #4f46e5;
       --primary-hover: #4338ca;
-      --secondary-color: #6c757d;
-      --success-color: #198754;
-      --danger-color: #dc3545;
+      --secondary-color: #6b7280;
+      --success-color: #10b981;
+      --danger-color: #ef4444;
+      --bg-color: #f6f7f9;
       --card-bg: #ffffff;
       --surface-subtle: #f8fafc;
-      --text-color: #1f2937;
+      --text-color: #111827;
       --text-secondary: #6b7280;
       --input-bg: #ffffff;
       --input-border: #d1d5db;
@@ -39,30 +44,30 @@
 
     [data-theme="dark"] {
       color-scheme: dark;
-      --card-bg: #1e293b;
-      --surface-subtle: #0f172a;
+      --bg-color: #0c1017;
+      --card-bg: #141a24;
+      --surface-subtle: #1a2230;
       --text-color: #f1f5f9;
-      --text-secondary: #94a3b8;
-      --input-bg: #293548;
-      --input-border: #475569;
-      --border-color: #334155;
+      --text-secondary: #8b98ad;
+      --input-bg: #10151f;
+      --input-border: #2c384d;
+      --border-color: #242e3f;
     }
 
     body {
-      font-family: 'Inter', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
-      background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Inter', 'Segoe UI', sans-serif;
+      background: radial-gradient(circle at top center, color-mix(in srgb, var(--primary-color) 9%, transparent), transparent 52%), var(--bg-color);
       color: var(--text-color);
       min-height: 100vh;
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 16px;
-      transition: background 0.3s ease, color 0.3s ease;
+      transition: background-color 0.25s ease, color 0.25s ease;
     }
 
     [data-theme="dark"] body {
-      background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.28), transparent 45%),
-                  linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+      background: radial-gradient(circle at top center, color-mix(in srgb, var(--primary-color) 14%, transparent), transparent 48%), var(--bg-color);
     }
 
     .auth-theme-toggle {
@@ -72,67 +77,70 @@
       width: 38px;
       height: 38px;
       border-radius: 10px;
-      border: 1px solid rgba(255, 255, 255, 0.28);
-      background: rgba(255, 255, 255, 0.16);
-      color: #ffffff;
+      border: 1px solid var(--border-color);
+      background: var(--card-bg);
+      color: var(--text-secondary);
       display: inline-flex;
       align-items: center;
       justify-content: center;
       cursor: pointer;
-      backdrop-filter: blur(8px);
-      transition: background 0.2s ease, transform 0.2s ease;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+      transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
       z-index: 20;
     }
 
     .auth-theme-toggle:hover {
-      background: rgba(255, 255, 255, 0.28);
-      transform: scale(1.04);
+      color: var(--text-color);
+      border-color: var(--primary-color);
     }
 
     .login-container {
       background: var(--card-bg);
-      border: 1px solid rgba(255, 255, 255, 0.12);
-      border-radius: 20px;
-      box-shadow: 0 20px 40px rgba(0, 0, 0, 0.16);
+      border: 1px solid var(--border-color);
+      border-radius: 18px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
       overflow: hidden;
       width: 100%;
       max-width: 420px;
     }
 
     [data-theme="dark"] .login-container {
-      border-color: var(--border-color);
-      box-shadow: 0 24px 48px rgba(2, 6, 23, 0.55);
+      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
     }
 
     .login-header {
-      background: linear-gradient(135deg, var(--primary-color), var(--primary-hover));
-      color: white;
-      padding: 28px 30px;
+      background: var(--card-bg);
+      color: var(--text-color);
+      padding: 28px 28px 18px;
       text-align: center;
+      border-bottom: 1px solid var(--border-color);
     }
 
     .login-header h2 {
       margin: 0;
-      font-weight: 600;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
     }
 
     .login-header p {
-      margin: 8px 0 0 0;
-      opacity: 0.9;
+      margin: 6px 0 0 0;
+      font-size: 0.875rem;
+      color: var(--text-secondary);
     }
 
     .login-body {
-      padding: 32px 28px;
+      padding: 26px 28px 28px;
     }
 
     .form-control {
-      border-radius: 10px;
+      border-radius: 9px;
       border: 1px solid var(--input-border);
       background-color: var(--input-bg);
       color: var(--text-color);
       padding: 10px 14px;
-      font-size: 15px;
-      min-height: 44px;
+      font-size: 14.5px;
+      min-height: 42px;
       transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
 
@@ -144,28 +152,29 @@
       border-color: var(--primary-color);
       background-color: var(--input-bg);
       color: var(--text-color);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
     }
 
     .btn-login {
-      background: linear-gradient(135deg, var(--primary-color), var(--primary-hover));
-      border: none;
-      border-radius: 10px;
-      padding: 11px;
+      background: var(--primary-color);
+      border: 1px solid var(--primary-color);
+      border-radius: 9px;
+      padding: 10px;
       font-size: 15px;
       font-weight: 600;
       width: 100%;
-      transition: all 0.2s ease;
+      transition: filter 0.18s ease, background-color 0.18s ease;
     }
 
     .btn-login:hover {
-      background: var(--primary-hover);
-      transform: translateY(-1px);
+      background: var(--primary-color);
+      border-color: var(--primary-color);
+      filter: brightness(0.92);
     }
 
     .input-group {
       position: relative;
-      margin-bottom: 18px;
+      margin-bottom: 16px;
     }
 
     .input-group > i {
@@ -178,7 +187,7 @@
     }
 
     .input-group > i + .form-control {
-      padding-left: 42px;
+      padding-left: 40px;
     }
 
     .alert {
@@ -199,7 +208,7 @@
       color: var(--text-secondary) !important;
     }
 
-    [data-theme="dark"] #defaultLoginInfo {
+    #defaultLoginInfo {
       background-color: var(--surface-subtle) !important;
       border: 1px solid var(--border-color);
     }
@@ -212,7 +221,10 @@
     .login-tabs .btn-outline-primary,
     #defaultLoginInfo .btn-outline-primary {
       color: var(--primary-color);
-      border-color: var(--primary-color);
+      border-color: var(--border-color);
+      background: var(--surface-subtle);
+      font-size: 13.5px;
+      font-weight: 500;
     }
 
     .login-tabs .btn-outline-primary:hover,
@@ -224,11 +236,11 @@
     }
 
     .captcha-container {
-      height: 44px !important;
+      height: 42px !important;
     }
 
     .captcha-container img {
-      height: 44px !important;
+      height: 42px !important;
     }
 
     [data-theme="dark"] .captcha-container img {
@@ -237,8 +249,9 @@
     }
 
     [data-theme="dark"] .login-tabs .btn-outline-primary {
-      color: #a5b4fc;
-      border-color: rgba(129, 140, 248, 0.45);
+      color: #cbd5e1;
+      border-color: var(--border-color);
+      background: var(--surface-subtle);
     }
 
     [data-theme="dark"] .login-tabs .btn-check:checked + .btn-outline-primary {
@@ -247,8 +260,12 @@
       color: #ffffff;
     }
 
+    a {
+      color: var(--primary-color);
+    }
+
     [data-theme="dark"] a {
-      color: #93c5fd;
+      color: color-mix(in srgb, var(--primary-color) 55%, #ffffff);
     }
   </style>
 </head>

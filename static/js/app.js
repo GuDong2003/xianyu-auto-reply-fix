@@ -9392,14 +9392,14 @@ function renderCardsList(cards) {
         `${card.delay_seconds}秒` :
         '<span class="text-muted">立即</span>';
 
-    // 规格信息显示
-    let specDisplay = '<span class="text-muted">普通卡券</span>';
+    // 规格信息显示（卡券已回归纯内容；旧带规格卡券保留清晰标识便于平滑清理）
+    let specDisplay = '<span class="text-muted">通用卡券</span>';
     if (card.is_multi_spec && card.spec_name && card.spec_value) {
-        let specInfo = `${card.spec_name}: ${card.spec_value}`;
+        let specInfo = `${escapeHtml(card.spec_name)}: ${escapeHtml(card.spec_value)}`;
         if (card.spec_name_2 && card.spec_value_2) {
-            specInfo += `<br>${card.spec_name_2}: ${card.spec_value_2}`;
+            specInfo += `<br>${escapeHtml(card.spec_name_2)}: ${escapeHtml(card.spec_value_2)}`;
         }
-        specDisplay = `<span class="badge bg-primary">${specInfo}</span>`;
+        specDisplay = `<span class="badge bg-warning-subtle text-warning border" title="历史遗留规格标记，规格现已统一在发货规则管理">旧规格<br>${specInfo}</span>`;
     }
 
     tr.innerHTML = `
@@ -9569,8 +9569,11 @@ function handleParamClick(paramElement, textarea) {
 
 // 切换多规格字段显示
 function toggleMultiSpecFields() {
-    const isMultiSpec = document.getElementById('isMultiSpec').checked;
-    document.getElementById('multiSpecFields').style.display = isMultiSpec ? 'block' : 'none';
+    const cb = document.getElementById('isMultiSpec');
+    const fields = document.getElementById('multiSpecFields');
+    if (cb && fields) {
+        fields.style.display = cb.checked ? 'block' : 'none';
+    }
 }
 
 // 初始化卡券图片文件选择器
@@ -9773,31 +9776,25 @@ function hideEditCardImagePreview() {
     }
 }
 
-// 切换编辑多规格字段显示
+// 切换编辑卡券多规格字段（保留旧接口避免外部调用报错）
 function toggleEditMultiSpecFields() {
     const checkbox = document.getElementById('editIsMultiSpec');
-    const fieldsDiv = document.getElementById('editMultiSpecFields');
-
-    if (!checkbox) {
-    console.error('编辑多规格开关元素未找到');
-    return;
+    const legacyBox = document.getElementById('editLegacyCardSpecBox');
+    if (legacyBox && checkbox) {
+        legacyBox.style.display = checkbox.checked ? 'block' : 'none';
     }
+}
 
-    if (!fieldsDiv) {
-    console.error('编辑多规格字段容器未找到');
-    return;
-    }
-
-    const isMultiSpec = checkbox.checked;
-    const displayStyle = isMultiSpec ? 'block' : 'none';
-
-    console.log('toggleEditMultiSpecFields - 多规格状态:', isMultiSpec);
-    console.log('toggleEditMultiSpecFields - 设置显示样式:', displayStyle);
-
-    fieldsDiv.style.display = displayStyle;
-
-    // 验证设置是否生效
-    console.log('toggleEditMultiSpecFields - 实际显示样式:', fieldsDiv.style.display);
+function clearLegacyCardSpecInEditModal() {
+    const checkbox = document.getElementById('editIsMultiSpec');
+    if (checkbox) checkbox.checked = false;
+    ['editSpecName', 'editSpecValue', 'editSpecName2', 'editSpecValue2'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+    });
+    const legacyBox = document.getElementById('editLegacyCardSpecBox');
+    if (legacyBox) legacyBox.style.display = 'none';
+    showToast('已标记清除该卡券的旧规格标记，点击「保存修改」生效', 'info');
 }
 
 // 清空添加卡券表单
@@ -9812,17 +9809,6 @@ function clearAddCardForm() {
         } else {
             element.value = value;
         }
-        } else {
-        console.warn(`Element with id '${id}' not found`);
-        }
-    };
-
-    const setElementDisplay = (id, display) => {
-        const element = document.getElementById(id);
-        if (element) {
-        element.style.display = display;
-        } else {
-        console.warn(`Element with id '${id}' not found`);
         }
     };
 
@@ -9831,14 +9817,6 @@ function clearAddCardForm() {
     setElementValue('cardType', 'text');
     setElementValue('cardDescription', '');
     setElementValue('cardDelaySeconds', '0');
-    setElementValue('isMultiSpec', false);
-    setElementValue('specName', '');
-    setElementValue('specValue', '');
-    setElementValue('specName2', '');
-    setElementValue('specValue2', '');
-
-    // 隐藏多规格字段
-    setElementDisplay('multiSpecFields', 'none');
 
     // 清空类型相关字段
     setElementValue('textContent', '');
@@ -9862,7 +9840,7 @@ function clearAddCardForm() {
     }
 }
 
-// 保存卡券
+// 保存卡券（新建卡券统一为纯发货内容，规格由发货规则管理）
 async function saveCard() {
     try {
     const cardType = document.getElementById('cardType').value;
@@ -9873,37 +9851,17 @@ async function saveCard() {
         return;
     }
 
-    // 检查多规格设置
-    const isMultiSpec = document.getElementById('isMultiSpec').checked;
-    const specName = document.getElementById('specName').value;
-    const specValue = document.getElementById('specValue').value;
-    const specName2 = document.getElementById('specName2').value;
-    const specValue2 = document.getElementById('specValue2').value;
-
-    // 调试日志
-    console.log('[DEBUG] 创建卡券 - isMultiSpec:', isMultiSpec);
-    console.log('[DEBUG] 创建卡券 - specName:', specName);
-    console.log('[DEBUG] 创建卡券 - specValue:', specValue);
-    console.log('[DEBUG] 创建卡券 - specName2:', specName2);
-    console.log('[DEBUG] 创建卡券 - specValue2:', specValue2);
-
-    // 验证多规格字段
-    if (isMultiSpec && (!specName || !specValue)) {
-        showToast('多规格卡券必须填写规格1名称和规格1值', 'warning');
-        return;
-    }
-
     const cardData = {
         name: cardName,
         type: cardType,
         description: document.getElementById('cardDescription').value,
         delay_seconds: parseInt(document.getElementById('cardDelaySeconds').value) || 0,
         enabled: true,
-        is_multi_spec: isMultiSpec,
-        spec_name: isMultiSpec ? specName : null,
-        spec_value: isMultiSpec ? specValue : null,
-        spec_name_2: isMultiSpec ? specName2 : null,
-        spec_value_2: isMultiSpec ? specValue2 : null
+        is_multi_spec: false,
+        spec_name: null,
+        spec_value: null,
+        spec_name_2: null,
+        spec_value_2: null
     };
 
     // 调试日志 - 显示完整的 cardData
@@ -10147,8 +10105,23 @@ function renderDeliveryRulesList(rules) {
         }
     }
 
-    const specDetailsHtml = (rule.is_multi_spec && rule.spec_name && rule.spec_value)
-        ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
+    const ruleSpecList = Array.isArray(rule.spec_rules) ? rule.spec_rules : [];
+    const specBadgesHtml = ruleSpecList.length > 0
+        ? (() => {
+            const visibleSpecs = ruleSpecList.slice(0, 4);
+            const badges = visibleSpecs.map(s => {
+                const pair1 = `${s.spec_name}:${s.spec_value}`;
+                const pair2 = (s.spec_name_2 && s.spec_value_2) ? ` / ${s.spec_name_2}:${s.spec_value_2}` : '';
+                const itemPrefix = s.item_id && (new Set(ruleSpecList.map(x => x.item_id).filter(Boolean)).size > 1)
+                    ? `[${(window._itemTitleMap && window._itemTitleMap[s.item_id]) ? window._itemTitleMap[s.item_id].slice(0, 8) : s.item_id}] `
+                    : '';
+                return `<span class="badge delivery-rule-spec-badge me-1 mb-1" title="${escapeHtml(s.item_id ? '商品 ' + s.item_id + ' · ' : '')}${escapeHtml(pair1 + pair2)}"><i class="bi bi-tags me-1"></i>${escapeHtml(itemPrefix + pair1 + pair2)}</span>`;
+            }).join('');
+            const moreBadge = ruleSpecList.length > 4
+                ? `<span class="badge bg-secondary-subtle text-secondary border me-1 mb-1">+${ruleSpecList.length - 4} 组规格</span>`
+                : '';
+            return `<div class="mt-1">${badges}${moreBadge}</div>`;
+        })()
         : '';
 
     const keywordText = String(rule.keyword || '').trim();
@@ -10165,13 +10138,13 @@ function renderDeliveryRulesList(rules) {
         <td>
         ${keywordText ? `<div class="fw-bold">${escapeHtml(keywordText)}</div>` : '<div class="text-muted small">仅按绑定商品匹配</div>'}
         ${boundItemsHtml}
-        ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
+        ${specBadgesHtml}
+        ${rule.description ? `<small class="text-muted d-block mt-1">${escapeHtml(rule.description)}</small>` : ''}
         </td>
         <td>
         <div>
             <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
             ${cardTypeBadge}
-            ${specDetailsHtml}
         </div>
         </td>
         <td class="text-nowrap">${triggerModeBadge}</td>
@@ -10397,6 +10370,10 @@ function createBoundItemOptionNode(containerId, itemId, labelText, isSelected) {
         label.classList.toggle('is-selected', checkbox.checked);
         label.setAttribute('aria-selected', checkbox.checked ? 'true' : 'false');
         updateBoundItemCount(containerId);
+        const modalKey = containerId === 'editBoundItem' ? 'edit' : (containerId === 'boundItem' ? 'add' : '');
+        if (modalKey) {
+            syncDeliveryRuleSpecsForBoundItems(modalKey);
+        }
     });
 
     const textSpan = document.createElement('span');
@@ -10472,14 +10449,461 @@ async function loadItemsForSelect(containerId, selectedItemIds) {
     filterBoundItems(containerId, searchId);
 }
 
+// ==================== 发货规则「商品 + 规格」按商品分组多选器 ====================
+
+const _DELIVERY_SPEC_MODAL_CONFIG = {
+    add: {
+        itemContainerId: 'boundItem',
+        specContainerId: 'ruleSpecPicker',
+        countBadgeId: 'ruleSpecCount',
+        warningId: 'ruleSpecWarning',
+    },
+    edit: {
+        itemContainerId: 'editBoundItem',
+        specContainerId: 'editRuleSpecPicker',
+        countBadgeId: 'editRuleSpecCount',
+        warningId: 'editRuleSpecWarning',
+    },
+};
+
+function _getDeliverySpecState(modalKey) {
+    if (!window._deliveryRuleSpecState) {
+        window._deliveryRuleSpecState = {};
+    }
+    if (!window._deliveryRuleSpecState[modalKey]) {
+        window._deliveryRuleSpecState[modalKey] = {
+            specsByItem: {},
+            selectedMap: new Map(), // key -> { item_id, spec_name, spec_value, spec_name_2, spec_value_2 }
+            manualByItem: {},       // itemId || '__keyword__' -> [{...}]
+            refreshingItems: new Set(),
+            fetchSeq: 0,
+        };
+    }
+    return window._deliveryRuleSpecState[modalKey];
+}
+
+function _normDeliverySpecText(val) {
+    return String(val || '').trim().toLowerCase().replace(/[\s\u3000]+/g, '');
+}
+
+function _deliverySpecKey(itemId, s1n, s1v, s2n = '', s2v = '') {
+    return [
+        String(itemId || '').trim(),
+        _normDeliverySpecText(s1n),
+        _normDeliverySpecText(s1v),
+        _normDeliverySpecText(s2n),
+        _normDeliverySpecText(s2v),
+    ].join('\u001f');
+}
+
+function initDeliveryRuleSpecPicker(modalKey, initialSpecRules = []) {
+    const state = _getDeliverySpecState(modalKey);
+    state.selectedMap = new Map();
+    state.manualByItem = {};
+    state.refreshingItems = new Set();
+    state.fetchSeq += 1;
+
+    (Array.isArray(initialSpecRules) ? initialSpecRules : []).forEach(entry => {
+        if (!entry || !entry.spec_name || !entry.spec_value) return;
+        const normalized = {
+            item_id: String(entry.item_id || '').trim(),
+            spec_name: String(entry.spec_name || '').trim(),
+            spec_value: String(entry.spec_value || '').trim(),
+            spec_name_2: String(entry.spec_name_2 || '').trim(),
+            spec_value_2: String(entry.spec_value_2 || '').trim(),
+        };
+        const key = _deliverySpecKey(
+            normalized.item_id,
+            normalized.spec_name,
+            normalized.spec_value,
+            normalized.spec_name_2,
+            normalized.spec_value_2
+        );
+        state.selectedMap.set(key, normalized);
+        const bucketKey = normalized.item_id || '__keyword__';
+        if (!state.manualByItem[bucketKey]) state.manualByItem[bucketKey] = [];
+        state.manualByItem[bucketKey].push({ ...normalized, price: '', source: 'saved' });
+    });
+
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+async function syncDeliveryRuleSpecsForBoundItems(modalKey, { forceFetchIds = [] } = {}) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return;
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+
+    const forceSet = new Set(forceFetchIds || []);
+    const needFetchIds = boundIds.filter(id => forceSet.has(id) || !state.specsByItem[id]);
+
+    renderDeliveryRuleSpecPicker(modalKey);
+    if (needFetchIds.length === 0) return;
+
+    const seq = ++state.fetchSeq;
+    try {
+        const resp = await fetch(
+            `${apiBase}/delivery-rules/item-specs?item_ids=${encodeURIComponent(needFetchIds.join(','))}`,
+            { headers: { 'Authorization': `Bearer ${authToken}` } }
+        );
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (state.fetchSeq !== seq) return;
+        const itemsMap = (data && data.items) || {};
+        Object.keys(itemsMap).forEach(id => {
+            state.specsByItem[id] = itemsMap[id];
+        });
+        renderDeliveryRuleSpecPicker(modalKey);
+    } catch (e) {
+        console.error('加载商品SKU规格失败:', e);
+    }
+}
+
+async function refreshDeliveryRuleItemSpecs(modalKey, itemId) {
+    const state = _getDeliverySpecState(modalKey);
+    if (!itemId || state.refreshingItems.has(itemId)) return;
+
+    state.refreshingItems.add(itemId);
+    renderDeliveryRuleSpecPicker(modalKey);
+    try {
+        const resp = await fetch(
+            `${apiBase}/delivery-rules/item-specs/${encodeURIComponent(itemId)}/refresh`,
+            {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${authToken}` },
+            }
+        );
+        let data = {};
+        try { data = await resp.json(); } catch (e) {}
+        if (!resp.ok) {
+            showToast(data.detail || '刷新商品规格失败，请稍后重试或手动输入', 'warning');
+            return;
+        }
+        if (data.item) {
+            state.specsByItem[itemId] = data.item;
+        }
+        showToast(data.message || '商品规格已刷新', 'success');
+    } catch (e) {
+        console.error('刷新商品SKU规格失败:', e);
+        showToast('刷新商品规格失败，请检查网络连接', 'warning');
+    } finally {
+        state.refreshingItems.delete(itemId);
+        renderDeliveryRuleSpecPicker(modalKey);
+    }
+}
+
+function _getMergedSpecsForGroup(state, bucketKey, itemId) {
+    const cached = (itemId && state.specsByItem[itemId] && Array.isArray(state.specsByItem[itemId].specs))
+        ? state.specsByItem[itemId].specs
+        : [];
+    const extras = state.manualByItem[bucketKey] || [];
+    const seen = new Set();
+    const merged = [];
+
+    const pushItem = (raw, fallbackSource) => {
+        const s1n = String(raw.spec_name || '').trim();
+        const s1v = String(raw.spec_value || '').trim();
+        if (!s1n || !s1v) return;
+        const s2n = String(raw.spec_name_2 || '').trim();
+        const s2v = String(raw.spec_value_2 || '').trim();
+        const k = _deliverySpecKey(itemId, s1n, s1v, s2n, s2v);
+        if (seen.has(k)) return;
+        seen.add(k);
+        merged.push({
+            key: k,
+            item_id: itemId,
+            spec_name: s1n,
+            spec_value: s1v,
+            spec_name_2: s2n,
+            spec_value_2: s2v,
+            price: raw.price ? String(raw.price) : '',
+            source: raw.source || fallbackSource,
+        });
+    };
+
+    cached.forEach(s => pushItem(s, 'cache'));
+    extras.forEach(s => pushItem(s, 'manual'));
+    return merged;
+}
+
+function toggleDeliveryRuleSpecChoice(modalKey, itemId, specIndex, checked) {
+    const state = _getDeliverySpecState(modalKey);
+    const bucketKey = itemId || '__keyword__';
+    const specs = _getMergedSpecsForGroup(state, bucketKey, itemId);
+    const target = specs[specIndex];
+    if (!target) return;
+
+    if (checked) {
+        state.selectedMap.set(target.key, {
+            item_id: target.item_id,
+            spec_name: target.spec_name,
+            spec_value: target.spec_value,
+            spec_name_2: target.spec_name_2,
+            spec_value_2: target.spec_value_2,
+        });
+    } else {
+        state.selectedMap.delete(target.key);
+    }
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function toggleAllDeliveryRuleSpecsForItem(modalKey, itemId) {
+    const state = _getDeliverySpecState(modalKey);
+    const bucketKey = itemId || '__keyword__';
+    const specs = _getMergedSpecsForGroup(state, bucketKey, itemId);
+    if (specs.length === 0) return;
+
+    const allChecked = specs.every(s => state.selectedMap.has(s.key));
+    if (allChecked) {
+        specs.forEach(s => state.selectedMap.delete(s.key));
+    } else {
+        specs.forEach(s => {
+            state.selectedMap.set(s.key, {
+                item_id: s.item_id,
+                spec_name: s.spec_name,
+                spec_value: s.spec_value,
+                spec_name_2: s.spec_name_2,
+                spec_value_2: s.spec_value_2,
+            });
+        });
+    }
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function addManualDeliveryRuleSpec(modalKey, itemId) {
+    const bucketKey = itemId || '__keyword__';
+    const domSuffix = `${modalKey}_${bucketKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const s1nEl = document.getElementById(`manualSpec1Name_${domSuffix}`);
+    const s1vEl = document.getElementById(`manualSpec1Val_${domSuffix}`);
+    const s2nEl = document.getElementById(`manualSpec2Name_${domSuffix}`);
+    const s2vEl = document.getElementById(`manualSpec2Val_${domSuffix}`);
+
+    const s1n = (s1nEl ? s1nEl.value : '').trim();
+    const s1v = (s1vEl ? s1vEl.value : '').trim();
+    const s2n = (s2nEl ? s2nEl.value : '').trim();
+    const s2v = (s2vEl ? s2vEl.value : '').trim();
+
+    if (!s1n || !s1v) {
+        showToast('请至少填写规格1名称和规格1值', 'warning');
+        return;
+    }
+    if (Boolean(s2n) !== Boolean(s2v)) {
+        showToast('规格2名称和规格2值需要同时填写，或同时留空', 'warning');
+        return;
+    }
+
+    const state = _getDeliverySpecState(modalKey);
+    if (!state.manualByItem[bucketKey]) state.manualByItem[bucketKey] = [];
+    const entry = {
+        item_id: itemId || '',
+        spec_name: s1n,
+        spec_value: s1v,
+        spec_name_2: s2n,
+        spec_value_2: s2v,
+        price: '',
+        source: 'manual',
+    };
+    const key = _deliverySpecKey(entry.item_id, s1n, s1v, s2n, s2v);
+    state.manualByItem[bucketKey].push(entry);
+    state.selectedMap.set(key, {
+        item_id: entry.item_id,
+        spec_name: s1n,
+        spec_value: s1v,
+        spec_name_2: s2n,
+        spec_value_2: s2v,
+    });
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function collectDeliveryRuleSpecRules(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return [];
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const boundSet = new Set(boundIds);
+
+    const active = [];
+    state.selectedMap.forEach(entry => {
+        if (boundIds.length > 0) {
+            // 有绑定商品时，只提交当前仍勾选商品的规格，或保留未限定商品ID的关键字兼容规格
+            if (entry.item_id && !boundSet.has(entry.item_id)) return;
+        } else {
+            if (entry.item_id) return;
+        }
+        active.push({
+            item_id: entry.item_id || '',
+            spec_name: entry.spec_name,
+            spec_value: entry.spec_value,
+            spec_name_2: entry.spec_name_2 || '',
+            spec_value_2: entry.spec_value_2 || '',
+        });
+    });
+    return active;
+}
+
+function getUncheckedMultiSpecBoundItems(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return [];
+    const state = _getDeliverySpecState(modalKey);
+    const activeSpecs = collectDeliveryRuleSpecRules(modalKey);
+    if (activeSpecs.length === 0) return [];
+
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const coveredItemIds = new Set(activeSpecs.map(s => s.item_id).filter(Boolean));
+    const hasGenericSpec = activeSpecs.some(s => !s.item_id);
+    if (hasGenericSpec) return [];
+
+    return boundIds.filter(itemId => !coveredItemIds.has(itemId));
+}
+
+function renderDeliveryRuleSpecPicker(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return;
+    const container = document.getElementById(cfg.specContainerId);
+    const countBadge = document.getElementById(cfg.countBadgeId);
+    const warningEl = document.getElementById(cfg.warningId);
+    if (!container) return;
+
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const activeSpecs = collectDeliveryRuleSpecRules(modalKey);
+    const uncheckedItemIds = getUncheckedMultiSpecBoundItems(modalKey);
+    const titleMap = window._itemTitleMap || {};
+
+    if (countBadge) {
+        if (activeSpecs.length > 0) {
+            countBadge.textContent = `已选 ${activeSpecs.length} 组规格`;
+            countBadge.className = 'badge bg-primary';
+        } else {
+            countBadge.textContent = '不限规格（通用）';
+            countBadge.className = 'badge bg-secondary';
+        }
+    }
+
+    const renderGroupHtml = ({ itemId, bucketKey, title, subtitle, sourceBadge, specs, showRefresh, warnUnchecked }) => {
+        const domSuffix = `${modalKey}_${bucketKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        const isRefreshing = itemId ? state.refreshingItems.has(itemId) : false;
+        const allChecked = specs.length > 0 && specs.every(s => state.selectedMap.has(s.key));
+        const chipsHtml = specs.length > 0
+            ? `<div class="delivery-spec-grid">${specs.map((s, idx) => {
+                const isChecked = state.selectedMap.has(s.key);
+                const priceTag = s.price ? `<span class="delivery-spec-price">¥${escapeHtml(s.price)}</span>` : '';
+                const srcTag = s.source === 'orders'
+                    ? '<span class="badge bg-info-subtle text-info border ms-1">订单</span>'
+                    : (s.source === 'manual' ? '<span class="badge bg-secondary-subtle text-secondary border ms-1">手动</span>' : '');
+                return `
+                    <label class="delivery-spec-chip ${isChecked ? 'is-checked' : ''}">
+                        <input type="checkbox" class="form-check-input mt-0" ${isChecked ? 'checked' : ''}
+                            onchange="toggleDeliveryRuleSpecChoice('${modalKey}', '${escapeHtml(itemId)}', ${idx}, this.checked)">
+                        <span class="delivery-spec-chip-body">
+                            <span class="d-block"><strong>${escapeHtml(s.spec_name)}</strong>: ${escapeHtml(s.spec_value)}</span>
+                            ${s.spec_name_2 ? `<span class="d-block"><strong>${escapeHtml(s.spec_name_2)}</strong>: ${escapeHtml(s.spec_value_2)}</span>` : ''}
+                            ${(priceTag || srcTag) ? `<span class="d-block mt-1">${priceTag}${srcTag}</span>` : ''}
+                        </span>
+                    </label>
+                `;
+            }).join('')}</div>`
+            : `<div class="text-muted small py-1">${itemId ? '暂未拉取到该商品的 SKU 规格，可点击右侧「刷新规格」拉取，或下方手动补充。' : '未绑定商品：留空则走通用关键字匹配；如需按关键字 + 规格匹配，可在下方手动添加。'}</div>`;
+
+        return `
+            <div class="delivery-spec-group ${warnUnchecked ? 'is-warning' : ''}">
+                <div class="delivery-spec-group-head">
+                    <div class="min-w-0">
+                        <div class="fw-semibold small text-truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+                        <div class="text-muted" style="font-size: 0.75rem;">${escapeHtml(subtitle)} ${sourceBadge}</div>
+                    </div>
+                    <div class="d-flex gap-1 flex-shrink-0">
+                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="toggleAllDeliveryRuleSpecsForItem('${modalKey}', '${escapeHtml(itemId)}')">${allChecked ? '取消全选' : '全选'}</button>` : ''}
+                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} onclick="refreshDeliveryRuleItemSpecs('${modalKey}', '${escapeHtml(itemId)}')">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
+                    </div>
+                </div>
+                ${chipsHtml}
+                <div class="delivery-spec-manual-row mt-2">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec1Name_${domSuffix}" placeholder="规格1名(如 款式)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec1Val_${domSuffix}" placeholder="规格1值(如 win 版)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec2Name_${domSuffix}" placeholder="规格2名(可选)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec2Val_${domSuffix}" placeholder="规格2值(可选)">
+                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" onclick="addManualDeliveryRuleSpec('${modalKey}', '${escapeHtml(itemId)}')">+添加</button>
+                </div>
+            </div>
+        `;
+    };
+
+    const groups = [];
+    if (boundIds.length === 0) {
+        const kwSpecs = _getMergedSpecsForGroup(state, '__keyword__', '');
+        groups.push(renderGroupHtml({
+            itemId: '',
+            bucketKey: '__keyword__',
+            title: '关键字模式规格（可选）',
+            subtitle: '未勾选绑定商品时生效',
+            sourceBadge: '',
+            specs: kwSpecs,
+            showRefresh: false,
+            warnUnchecked: false,
+        }));
+    } else {
+        boundIds.forEach(itemId => {
+            const info = state.specsByItem[itemId] || {};
+            const title = info.item_title || titleMap[itemId] || `商品 ${itemId}`;
+            const specs = _getMergedSpecsForGroup(state, itemId, itemId);
+            let sourceBadge = '<span class="badge bg-secondary-subtle text-secondary border ms-1">未同步SKU</span>';
+            if (info.source === 'cache') {
+                sourceBadge = `<span class="badge bg-success-subtle text-success border ms-1">已缓存 ${specs.length} 个SKU</span>`;
+            } else if (info.source === 'orders') {
+                sourceBadge = '<span class="badge bg-info-subtle text-info border ms-1">来自历史订单</span>';
+            } else if (info.source === 'cache_empty') {
+                sourceBadge = '<span class="badge bg-light text-muted border ms-1">无多规格SKU</span>';
+            }
+            groups.push(renderGroupHtml({
+                itemId,
+                bucketKey: itemId,
+                title,
+                subtitle: `ID: ${itemId}`,
+                sourceBadge,
+                specs,
+                showRefresh: true,
+                warnUnchecked: uncheckedItemIds.includes(itemId),
+            }));
+        });
+
+        // 若存在未限定商品ID的旧迁移规格，一并展示以免编辑时不可见
+        const legacyGenericSpecs = _getMergedSpecsForGroup(state, '__keyword__', '');
+        if (legacyGenericSpecs.length > 0) {
+            groups.push(renderGroupHtml({
+                itemId: '',
+                bucketKey: '__keyword__',
+                title: '通用/历史迁移规格（适用于上述已绑商品）',
+                subtitle: '未限定单个商品ID',
+                sourceBadge: '<span class="badge bg-warning-subtle text-warning border ms-1">兼容旧规则</span>',
+                specs: legacyGenericSpecs,
+                showRefresh: false,
+                warnUnchecked: false,
+            }));
+        }
+    }
+
+    container.innerHTML = groups.join('');
+
+    if (warningEl) {
+        if (uncheckedItemIds.length > 0) {
+            const names = uncheckedItemIds.map(id => titleMap[id] || id).join('、');
+            warningEl.innerHTML = `<div class="alert alert-warning py-2 px-3 small mt-2 mb-0"><i class="bi bi-exclamation-triangle me-1"></i><strong>防错发提醒：</strong>已开启指定规格模式，但「${escapeHtml(names)}」下尚未勾选任何规格。保存后本规则不会对该商品触发发货（也不会错发给其他规格）。</div>`;
+        } else {
+            warningEl.innerHTML = '';
+        }
+    }
+}
+
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
     const modeEl = document.getElementById('ruleTriggerMode');
     if (modeEl) modeEl.value = 'auto';
     updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
+    initDeliveryRuleSpecPicker('add', []);
     loadCardsForSelect(); // 加载卡券选项
-    loadItemsForSelect('boundItem', []); // 加载商品多选列表
+    loadItemsForSelect('boundItem', []).then(() => syncDeliveryRuleSpecsForBoundItems('add')); // 加载商品多选列表
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
 }
@@ -10528,13 +10952,13 @@ async function loadCardsForSelect() {
             }
             displayText += ` (${typeText})`;
 
-            // 添加规格信息
+            // 仅对历史带规格旧卡券保留标识，避免旧同名卡券难以区分
             if (card.is_multi_spec && card.spec_name && card.spec_value) {
             let specInfo = `${card.spec_name}:${card.spec_value}`;
             if (card.spec_name_2 && card.spec_value_2) {
                 specInfo += `, ${card.spec_name_2}:${card.spec_value_2}`;
             }
-            displayText += ` [${specInfo}]`;
+            displayText += ` [旧规格: ${specInfo}]`;
             }
 
             option.textContent = displayText;
@@ -10557,9 +10981,15 @@ async function saveDeliveryRule() {
     const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
     const itemIds = getSelectedBoundItemIds('boundItem');
+    const specRules = collectDeliveryRuleSpecRules('add');
+    const uncheckedMulti = getUncheckedMultiSpecBoundItems('add');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
+        return;
+    }
+
+    if (uncheckedMulti.length > 0 && !confirm('存在已绑定但尚未勾选任何规格的商品，保存后本规则不会对未勾规格的商品触发发货，确定继续保存吗？')) {
         return;
     }
 
@@ -10570,7 +11000,8 @@ async function saveDeliveryRule() {
         enabled: enabled,
         trigger_mode: triggerMode,
         description: description,
-        item_id: itemIds
+        item_id: itemIds,
+        spec_rules: specRules
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10617,20 +11048,24 @@ async function editCard(cardId) {
         document.getElementById('editCardDelaySeconds').value = card.delay_seconds || 0;
         document.getElementById('editCardEnabled').checked = card.enabled;
 
-        // 填充多规格字段
-        const isMultiSpec = card.is_multi_spec || false;
-        document.getElementById('editIsMultiSpec').checked = isMultiSpec;
-        document.getElementById('editSpecName').value = card.spec_name || '';
-        document.getElementById('editSpecValue').value = card.spec_value || '';
-        document.getElementById('editSpecName2').value = card.spec_name_2 || '';
-        document.getElementById('editSpecValue2').value = card.spec_value_2 || '';
-
-        // 添加调试日志
-        console.log('编辑卡券 - 多规格状态:', isMultiSpec);
-        console.log('编辑卡券 - 规格1名称:', card.spec_name);
-        console.log('编辑卡券 - 规格1值:', card.spec_value);
-        console.log('编辑卡券 - 规格2名称:', card.spec_name_2);
-        console.log('编辑卡券 - 规格2值:', card.spec_value_2);
+        // 历史带规格卡券平滑兼容展示（新卡券不展示此区）
+        const isMultiSpec = Boolean(card.is_multi_spec && card.spec_name && card.spec_value);
+        const editMultiCb = document.getElementById('editIsMultiSpec');
+        if (editMultiCb) editMultiCb.checked = isMultiSpec;
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ''; };
+        setVal('editSpecName', card.spec_name);
+        setVal('editSpecValue', card.spec_value);
+        setVal('editSpecName2', card.spec_name_2);
+        setVal('editSpecValue2', card.spec_value_2);
+        const legacyBox = document.getElementById('editLegacyCardSpecBox');
+        const legacyText = document.getElementById('editLegacyCardSpecText');
+        if (legacyBox) {
+            legacyBox.style.display = isMultiSpec ? 'block' : 'none';
+        }
+        if (legacyText && isMultiSpec) {
+            const part2 = (card.spec_name_2 && card.spec_value_2) ? ` / ${card.spec_name_2}: ${card.spec_value_2}` : '';
+            legacyText.textContent = `${card.spec_name}: ${card.spec_value}${part2}`;
+        }
 
         // 根据类型填充特定字段
         if (card.type === 'api' && card.api_config) {
@@ -10681,18 +11116,7 @@ async function editCard(cardId) {
         // 显示对应的字段
         toggleEditCardTypeFields();
 
-        // 使用延迟调用确保DOM更新完成后再显示多规格字段
-        setTimeout(() => {
-        console.log('延迟调用 toggleEditMultiSpecFields');
         toggleEditMultiSpecFields();
-
-        // 验证多规格字段是否正确显示
-        const multiSpecElement = document.getElementById('editMultiSpecFields');
-        const isChecked = document.getElementById('editIsMultiSpec').checked;
-        console.log('多规格元素存在:', !!multiSpecElement);
-        console.log('多规格开关状态:', isChecked);
-        console.log('多规格字段显示状态:', multiSpecElement ? multiSpecElement.style.display : 'element not found');
-        }, 100);
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editCardModal'));
@@ -10999,7 +11423,9 @@ async function editDeliveryRule(ruleId) {
         const editSearchEl = document.getElementById('editBoundItemSearch');
         if (editSearchEl) editSearchEl.value = '';
         const boundIds = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
+        initDeliveryRuleSpecPicker('edit', Array.isArray(rule.spec_rules) ? rule.spec_rules : []);
         await loadItemsForSelect('editBoundItem', boundIds);
+        await syncDeliveryRuleSpecsForBoundItems('edit');
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editDeliveryRuleModal'));
@@ -11057,13 +11483,13 @@ async function loadCardsForEditSelect() {
             }
             displayText += ` (${typeText})`;
 
-            // 添加规格信息
+            // 仅对历史带规格旧卡券保留标识，避免旧同名卡券难以区分
             if (card.is_multi_spec && card.spec_name && card.spec_value) {
             let specInfo = `${card.spec_name}:${card.spec_value}`;
             if (card.spec_name_2 && card.spec_value_2) {
                 specInfo += `, ${card.spec_name_2}:${card.spec_value_2}`;
             }
-            displayText += ` [${specInfo}]`;
+            displayText += ` [旧规格: ${specInfo}]`;
             }
 
             option.textContent = displayText;
@@ -11087,9 +11513,15 @@ async function updateDeliveryRule() {
     const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
     const itemIds = getSelectedBoundItemIds('editBoundItem');
+    const specRules = collectDeliveryRuleSpecRules('edit');
+    const uncheckedMulti = getUncheckedMultiSpecBoundItems('edit');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
+        return;
+    }
+
+    if (uncheckedMulti.length > 0 && !confirm('存在已绑定但尚未勾选任何规格的商品，保存后本规则不会对未勾规格的商品触发发货，确定继续保存吗？')) {
         return;
     }
 
@@ -11100,7 +11532,8 @@ async function updateDeliveryRule() {
         enabled: enabled,
         trigger_mode: triggerMode,
         description: description,
-        item_id: itemIds
+        item_id: itemIds,
+        spec_rules: specRules
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {

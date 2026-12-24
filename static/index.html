@@ -50,7 +50,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
-  <link rel="stylesheet" href="/static/css/app.css?v=1.2.14">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.2.15">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -4826,61 +4826,9 @@
               </small>
             </div>
 
-            <!-- 多规格设置 -->
-            <div class="mb-3">
-              <div class="form-check form-switch">
-                <input class="form-check-input" type="checkbox" id="isMultiSpec" onchange="toggleMultiSpecFields()">
-                <label class="form-check-label" for="isMultiSpec">
-                  <strong>多规格卡券</strong>
-                </label>
-              </div>
-              <div class="form-text">开启后可以为同一商品的不同规格创建不同的卡券</div>
-            </div>
-
-            <!-- 多规格字段 -->
-            <div id="multiSpecFields" style="display: none;">
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1名称 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="specName" placeholder="例如：套餐类型、颜色、尺寸">
-                    <div class="form-text">规格1的名称，如套餐类型、颜色等</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1值 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="specValue" placeholder="例如：30天、红色、XL">
-                    <div class="form-text">规格1的具体值，如30天、红色等</div>
-                  </div>
-                </div>
-              </div>
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2名称 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="specName2" placeholder="例如：版本、规格">
-                    <div class="form-text">规格2的名称（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2值 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="specValue2" placeholder="例如：标准版、加强版">
-                    <div class="form-text">规格2的具体值（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-              </div>
-              <div class="alert alert-info">
-                <i class="bi bi-info-circle"></i>
-                <strong>多规格说明：</strong>
-                <ul class="mb-0 mt-2">
-                  <li>同一卡券名称可以创建多个不同规格的卡券</li>
-                  <li>卡券名称+规格1+规格2必须唯一</li>
-                  <li>自动发货时会优先匹配精确规格，找不到时使用普通卡券兜底</li>
-                  <li>规格2为可选项，仅在商品有双规格时需要填写</li>
-                </ul>
-              </div>
+            <div class="alert alert-light border mb-0 py-2 px-3 small text-muted">
+              <i class="bi bi-info-circle me-1"></i>
+              商品规格匹配已统一迁移至「自动发货规则」管理；卡券只需维护发货内容，可在不同商品与规格之间自由复用。
             </div>
           </form>
         </div>
@@ -5192,61 +5140,23 @@
               </small>
             </div>
 
-            <!-- 多规格设置 -->
-            <div class="mb-3">
-              <div class="form-check form-switch">
-                <input class="form-check-input" type="checkbox" id="editIsMultiSpec" onchange="toggleEditMultiSpecFields()">
-                <label class="form-check-label" for="editIsMultiSpec">
-                  <strong>多规格卡券</strong>
-                </label>
-              </div>
-              <div class="form-text">开启后可以为同一商品的不同规格创建不同的卡券</div>
-            </div>
-
-            <!-- 多规格字段 -->
-            <div id="editMultiSpecFields" style="display: none;">
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1名称 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="editSpecName" placeholder="例如：套餐类型、颜色、尺寸">
-                    <div class="form-text">规格1的名称，如套餐类型、颜色等</div>
-                  </div>
+            <!-- 历史多规格卡券平滑兼容提示（仅对旧数据展示，新卡券不再维护规格） -->
+            <div id="editLegacyCardSpecBox" class="alert alert-warning py-2 px-3 mb-3" style="display: none;">
+              <div class="d-flex justify-content-between align-items-start gap-2 flex-wrap">
+                <div>
+                  <div class="fw-semibold small"><i class="bi bi-tags me-1"></i>历史规格标记（兼容保留）</div>
+                  <div class="small mt-1" id="editLegacyCardSpecText"></div>
+                  <div class="text-muted small mt-1">商品规格现已统一在「自动发货规则」中配置，历史规则已自动迁移。确认规则无误后，可清除本卡券的旧规格标记。</div>
                 </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1值 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="editSpecValue" placeholder="例如：30天、红色、XL">
-                    <div class="form-text">规格1的具体值，如30天、红色等</div>
-                  </div>
-                </div>
+                <button type="button" class="btn btn-outline-danger btn-sm text-nowrap" onclick="clearLegacyCardSpecInEditModal()">
+                  清除旧规格标记
+                </button>
               </div>
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2名称 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="editSpecName2" placeholder="例如：版本、规格">
-                    <div class="form-text">规格2的名称（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2值 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="editSpecValue2" placeholder="例如：标准版、加强版">
-                    <div class="form-text">规格2的具体值（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-              </div>
-              <div class="alert alert-info">
-                <i class="bi bi-info-circle"></i>
-                <strong>多规格说明：</strong>
-                <ul class="mb-0 mt-2">
-                  <li>同一卡券名称可以创建多个不同规格的卡券</li>
-                  <li>卡券名称+规格1+规格2必须唯一</li>
-                  <li>自动发货时会优先匹配精确规格，找不到时使用普通卡券兜底</li>
-                  <li>规格2为可选项，仅在商品有双规格时需要填写</li>
-                </ul>
-              </div>
+              <input type="checkbox" id="editIsMultiSpec" class="d-none">
+              <input type="hidden" id="editSpecName">
+              <input type="hidden" id="editSpecValue">
+              <input type="hidden" id="editSpecName2">
+              <input type="hidden" id="editSpecValue2">
             </div>
           </form>
         </div>
@@ -5260,7 +5170,7 @@
 
   <!-- 添加发货规则模态框 -->
   <div class="modal fade" id="addDeliveryRuleModal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title">
@@ -5285,6 +5195,15 @@
                 <span class="badge bg-secondary" id="boundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+            </div>
+            <div class="mb-3">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <label class="form-label mb-0">匹配规格（可多选，按商品分组）</label>
+                <span class="badge bg-secondary" id="ruleSpecCount">不限规格</span>
+              </div>
+              <div class="delivery-spec-picker" id="ruleSpecPicker"></div>
+              <div id="ruleSpecWarning"></div>
+              <small class="form-text text-muted">不勾选任何规格 = 通用规则；勾选后仅匹配已选中的商品 SKU（同一张卡券可同时覆盖多个商品或规格）</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5327,7 +5246,7 @@
 
   <!-- 编辑发货规则模态框 -->
   <div class="modal fade" id="editDeliveryRuleModal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title">
@@ -5353,6 +5272,15 @@
                 <span class="badge bg-secondary" id="editBoundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+            </div>
+            <div class="mb-3">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <label class="form-label mb-0">匹配规格（可多选，按商品分组）</label>
+                <span class="badge bg-secondary" id="editRuleSpecCount">不限规格</span>
+              </div>
+              <div class="delivery-spec-picker" id="editRuleSpecPicker"></div>
+              <div id="editRuleSpecWarning"></div>
+              <small class="form-text text-muted">不勾选任何规格 = 通用规则；勾选后仅匹配已选中的商品 SKU（同一张卡券可同时覆盖多个商品或规格）</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5517,7 +5445,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.13"></script>
+  <script src="/static/js/app.js?v=1.2.14"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>

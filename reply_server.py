@@ -10779,6 +10779,89 @@ def _normalize_delivery_item_ids(value):
     return '\n'.join(result) if result else None
 
 
+@app.get("/delivery-rules/item-specs")
+def get_delivery_rule_item_specs(
+    item_ids: str = "",
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:read')),
+):
+    """批量获取已同步商品的可用 SKU 规格列表（优先本地缓存，自动合并历史订单规格）"""
+    try:
+        from db_manager import db_manager
+        from utils.delivery_spec import split_bound_item_ids
+
+        user_id = current_user['user_id']
+        clean_ids = split_bound_item_ids(item_ids)
+        return {"items": db_manager.get_items_sku_specs_batch(clean_ids, user_id=user_id)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/delivery-rules/item-specs/{item_id}/refresh")
+async def refresh_delivery_rule_item_specs(
+    item_id: str,
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write')),
+):
+    """按需通过详情浏览器拉取单个商品的最新闲鱼 SKU 规格并写入本地缓存"""
+    try:
+        from db_manager import db_manager
+        from XianyuAutoAsync import XianyuLive
+
+        user_id = current_user['user_id']
+        clean_item_id = str(item_id or '').strip()
+        if not clean_item_id:
+            raise HTTPException(status_code=400, detail="商品ID不能为空")
+
+        item_spec_info = db_manager.get_item_sku_specs(clean_item_id, user_id=user_id)
+        cookie_id = str(item_spec_info.get('cookie_id') or '').strip()
+        if not cookie_id:
+            raise HTTPException(status_code=404, detail="未找到该商品对应的账号记录，请先在商品管理同步商品")
+
+        cookie_id = _ensure_cookie_access(cookie_id, current_user)
+        live_instance = XianyuLive.get_instance(cookie_id)
+
+        if live_instance is not None:
+            manager = getattr(cookie_manager, 'manager', None)
+            target_loop = getattr(manager, 'loop', None)
+            if target_loop and not target_loop.is_closed() and target_loop.is_running():
+                fetch_res = await _run_live_instance_on_manager_loop(
+                    cookie_id,
+                    lambda: live_instance.fetch_item_sku_specs(clean_item_id),
+                    timeout=35,
+                )
+            else:
+                fetch_res = await live_instance.fetch_item_sku_specs(clean_item_id)
+        else:
+            cookie_info = db_manager.get_cookie_by_id(cookie_id)
+            cookies_str = (cookie_info or {}).get('cookies_str') or ''
+            if not cookies_str:
+                raise HTTPException(status_code=400, detail="对应账号未运行且 Cookie 为空，无法拉取商品规格")
+            temp_live = XianyuLive(cookies_str, cookie_id=cookie_id, user_id=user_id, register_instance=False)
+            try:
+                fetch_res = await temp_live.fetch_item_sku_specs(clean_item_id)
+            finally:
+                try:
+                    await temp_live._close_detail_browser()
+                except Exception:
+                    pass
+
+        latest = db_manager.get_item_sku_specs(clean_item_id, user_id=user_id, cookie_id=cookie_id)
+        if not (fetch_res or {}).get('success'):
+            raise HTTPException(
+                status_code=400,
+                detail=(fetch_res or {}).get('error') or "拉取商品规格失败，请稍后重试或手动输入",
+            )
+        return {
+            "success": True,
+            "message": (fetch_res or {}).get('message') or "商品规格已刷新",
+            "item": latest,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"刷新商品SKU规格失败 (item_id={item_id}): {e}")
+        raise HTTPException(status_code=500, detail=f"刷新商品规格失败: {str(e)}")
+
+
 @app.post("/delivery-rules")
 def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """创建新发货规则"""
@@ -10788,6 +10871,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
         card_id = rule_data.get('card_id')
         keyword = str(rule_data.get('keyword') or '').strip()
         item_id = _normalize_delivery_item_ids(rule_data.get('item_id'))
+        spec_rules = rule_data.get('spec_rules') if 'spec_rules' in rule_data else None
 
         if not keyword and not item_id:
             raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
@@ -10806,6 +10890,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode', 'auto'),
             item_id=item_id,
+            spec_rules=spec_rules,
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
     except ValueError as e:
@@ -10876,6 +10961,7 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
             item_id=item_id_param,
+            spec_rules=rule_data.get('spec_rules') if 'spec_rules' in rule_data else None,
         )
         if success:
             return {"message": "发货规则更新成功"}

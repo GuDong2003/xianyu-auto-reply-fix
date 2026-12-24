@@ -1835,6 +1835,128 @@
   background-color: rgba(99, 102, 241, 0.24);
 }
 
+.delivery-spec-picker {
+  display: flex;
+  flex-direction: column;
+  gap: 0.65rem;
+}
+
+.delivery-spec-group {
+  border: 1px solid var(--input-border, #dbe3ef);
+  border-radius: 0.5rem;
+  background-color: var(--input-bg, #f8fafc);
+  padding: 0.65rem 0.75rem;
+}
+
+.delivery-spec-group.is-warning {
+  border-color: #f59e0b;
+  background-color: #fffdf5;
+}
+
+.delivery-spec-group-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-bottom: 0.5rem;
+  flex-wrap: wrap;
+}
+
+.delivery-spec-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 0.45rem;
+}
+
+@media (max-width: 576px) {
+  .delivery-spec-grid {
+    grid-template-columns: 1fr;
+  }
+}
+
+.delivery-spec-chip {
+  display: flex;
+  align-items: flex-start;
+  gap: 0.45rem;
+  padding: 0.45rem 0.6rem;
+  margin: 0;
+  border: 1px solid var(--input-border, #d1d5db);
+  border-radius: 0.45rem;
+  background-color: var(--card-bg, #ffffff);
+  font-size: 0.8rem;
+  line-height: 1.35;
+  cursor: pointer;
+  user-select: none;
+  transition: border-color 0.15s ease, background-color 0.15s ease;
+}
+
+.delivery-spec-chip:hover {
+  border-color: rgba(79, 70, 229, 0.55);
+}
+
+.delivery-spec-chip.is-checked {
+  border-color: #4f46e5;
+  background-color: rgba(79, 70, 229, 0.09);
+}
+
+.delivery-spec-chip-body {
+  flex: 1;
+  min-width: 0;
+  word-break: break-word;
+}
+
+.delivery-spec-price {
+  font-weight: 600;
+  color: #059669;
+  font-size: 0.75rem;
+}
+
+.delivery-spec-manual-row {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr)) auto;
+  gap: 0.35rem;
+  align-items: center;
+}
+
+@media (max-width: 768px) {
+  .delivery-spec-manual-row {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+.delivery-rule-spec-badge {
+  background-color: rgba(79, 70, 229, 0.1);
+  color: #4338ca;
+  border: 1px solid rgba(79, 70, 229, 0.22);
+  font-weight: 500;
+}
+
+[data-theme="dark"] .delivery-spec-group {
+  background-color: rgba(15, 23, 42, 0.55);
+  border-color: rgba(148, 163, 184, 0.25);
+}
+
+[data-theme="dark"] .delivery-spec-group.is-warning {
+  border-color: rgba(245, 158, 11, 0.7);
+  background-color: rgba(120, 53, 15, 0.22);
+}
+
+[data-theme="dark"] .delivery-spec-chip {
+  background-color: rgba(30, 41, 59, 0.85);
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+[data-theme="dark"] .delivery-spec-chip.is-checked {
+  border-color: #818cf8;
+  background-color: rgba(99, 102, 241, 0.24);
+}
+
+[data-theme="dark"] .delivery-rule-spec-badge {
+  background-color: rgba(99, 102, 241, 0.2);
+  color: #c7d2fe;
+  border-color: rgba(129, 140, 248, 0.35);
+}
+
 .external-tokens-table td:first-child {
   min-width: 135px;
 }

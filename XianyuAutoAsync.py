@@ -10184,14 +10184,137 @@ class XianyuLive:
             pass
         return '\n'.join(parts) if parts else ''
 
-    async def _fetch_item_detail_from_browser(self, item_id: str) -> str:
-        """使用浏览器获取商品详情（复用浏览器 + domcontentloaded + 滚动懒加载 + 展开全文 + 兜底）"""
+    @staticmethod
+    def _create_item_sku_capture_hook(page):
+        """为商品详情页挂载被动响应监听，顺路提取 mtop.taobao.idle.awesome.detail 中的真实 SKU。"""
+        from utils.delivery_spec import extract_sku_specs_from_awesome_detail
+
+        state = {
+            'seen_success': False,
+            'sku_specs': [],
+            'error_ret': '',
+            'tasks': [],
+            'event': asyncio.Event(),
+        }
+
+        async def _consume_response(resp):
+            try:
+                txt = await resp.text()
+                cleaned = (txt or '').strip()
+                if cleaned.startswith('mtopjsonp') and '(' in cleaned and cleaned.endswith(')'):
+                    cleaned = cleaned[cleaned.index('(') + 1:-1].strip()
+                payload = json.loads(cleaned)
+                ret_list = payload.get('ret') if isinstance(payload, dict) else None
+                if isinstance(ret_list, list) and any('SUCCESS::调用成功' in str(r) for r in ret_list):
+                    state['seen_success'] = True
+                    state['sku_specs'] = extract_sku_specs_from_awesome_detail(payload)
+                    state['event'].set()
+                elif isinstance(ret_list, list) and ret_list:
+                    state['error_ret'] = str(ret_list[0])
+            except Exception:
+                pass
+
+        def _on_response(resp):
+            try:
+                url = str(getattr(resp, 'url', '') or '')
+            except Exception:
+                return
+            if 'mtop.taobao.idle.awesome.detail' in url or 'mtop.taobao.idle.pc.detail' in url:
+                try:
+                    task = asyncio.create_task(_consume_response(resp))
+                    state['tasks'].append(task)
+                except Exception:
+                    pass
+
+        if hasattr(page, 'on'):
+            try:
+                page.on('response', _on_response)
+            except Exception:
+                pass
+        return state
+
+    async def _finalize_item_sku_capture(self, item_id: str, capture_state: dict):
+        """等待响应解析协程收尾，并将成功捕获的 SKU 规格写入 item_info 缓存。"""
+        tasks = list(capture_state.get('tasks') or [])
+        if tasks:
+            try:
+                await asyncio.wait_for(asyncio.gather(*tasks, return_exceptions=True), timeout=2.5)
+            except Exception:
+                pass
+        if capture_state.get('seen_success'):
+            try:
+                from db_manager import db_manager
+                sku_specs = capture_state.get('sku_specs') or []
+                db_manager.update_item_sku_specs(
+                    self.cookie_id,
+                    item_id,
+                    sku_specs,
+                    auto_mark_multi_spec=bool(sku_specs),
+                )
+            except Exception as save_exc:
+                logger.debug(f"保存商品SKU规格缓存失败 (item_id={item_id}): {self._safe_str(save_exc)}")
+
+    async def fetch_item_sku_specs(self, item_id: str, timeout: float = 15.0) -> dict:
+        """按需通过复用详情浏览器抓取单个商品的最新 SKU 规格列表并写入缓存。"""
         page = None
         acquired = False
         force_reset = False
+        capture_state = None
         try:
             page = await self._acquire_detail_page()
             acquired = True
+            capture_state = self._create_item_sku_capture_hook(page)
+
+            item_url = f"https://h5.m.goofish.com/item?id={item_id}"
+            logger.info(f"【{self.cookie_id}】按需抓取商品SKU规格: {item_url}")
+            await page.goto(item_url, wait_until='domcontentloaded', timeout=20000)
+
+            try:
+                await asyncio.wait_for(capture_state['event'].wait(), timeout=max(3.0, float(timeout)))
+            except asyncio.TimeoutError:
+                pass
+
+            await self._finalize_item_sku_capture(item_id, capture_state)
+
+            if capture_state.get('seen_success'):
+                specs = capture_state.get('sku_specs') or []
+                return {
+                    'success': True,
+                    'specs': specs,
+                    'is_multi_spec': bool(specs),
+                    'message': f"已刷新 {len(specs)} 个规格组合" if specs else "已刷新，该商品当前无多规格SKU",
+                }
+
+            err_ret = capture_state.get('error_ret') or ''
+            if 'RGV587' in err_ret or '挤爆' in err_ret:
+                force_reset = True
+                return {'success': False, 'specs': [], 'error': '闲鱼接口暂时触发风控，请稍后再试或手动填写规格'}
+            return {'success': False, 'specs': [], 'error': '未捕获到商品规格接口响应，请稍后重试或手动填写规格'}
+        except asyncio.CancelledError:
+            raise
+        except Exception as e:
+            force_reset = True
+            logger.error(f"抓取商品SKU规格异常 (item_id={item_id}): {self._safe_str(e)}")
+            return {'success': False, 'specs': [], 'error': f"抓取商品规格失败: {self._safe_str(e)}"}
+        finally:
+            if acquired:
+                await self._release_detail_page(page, force_reset=force_reset)
+            elif page is not None:
+                try:
+                    await page.close()
+                except Exception:
+                    pass
+
+    async def _fetch_item_detail_from_browser(self, item_id: str) -> str:
+        """使用浏览器获取商品详情（复用浏览器 + domcontentloaded + 滚动懒加载 + 展开全文 + 兜底；顺路缓存SKU规格）"""
+        page = None
+        acquired = False
+        force_reset = False
+        capture_state = None
+        try:
+            page = await self._acquire_detail_page()
+            acquired = True
+            capture_state = self._create_item_sku_capture_hook(page)
 
             item_url = f"https://h5.m.goofish.com/item?id={item_id}"
             logger.info(f"访问移动版商品页面: {item_url}")
@@ -10275,6 +10398,8 @@ class XianyuLive:
             logger.error(f"浏览器获取商品详情异常: {item_id}, 错误: {self._safe_str(e)}")
             return ""
         finally:
+            if capture_state is not None:
+                await self._finalize_item_sku_capture(item_id, capture_state)
             if acquired:
                 await self._release_detail_page(page, force_reset=force_reset)
             elif page is not None:
@@ -12767,6 +12892,11 @@ class XianyuLive:
                 if not rule:
                     return 'no_spec'
 
+                matched_spec = rule.get('matched_spec') if isinstance(rule, dict) else None
+                if isinstance(matched_spec, dict):
+                    from utils.delivery_spec import get_spec_entry_mode
+                    return get_spec_entry_mode(matched_spec)
+
                 rule_spec_name = (rule.get('spec_name') or '').strip()
                 rule_spec_value = (rule.get('spec_value') or '').strip()
                 rule_spec_name_2 = (rule.get('spec_name_2') or '').strip()
@@ -12861,17 +12991,38 @@ class XianyuLive:
                 match_mode_context = match_mode
                 logger.info(
                     f"尝试精确匹配两组规格发货规则: {search_text[:50]}... "
-                    f"[{spec_name}:{spec_value}, {spec_name_2}:{spec_value_2}]"
+                    f"[item_id={item_id or 'none'}, {spec_name}:{spec_value}, {spec_name_2}:{spec_value_2}]"
                 )
-                delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(
-                    search_text,
-                    spec_name,
-                    spec_value,
-                    spec_name_2,
-                    spec_value_2,
-                    user_id=self.user_id,
-                    expected_mode='two_spec'
-                )
+                # P1: 优先按 (item_id + 精确双规格) 匹配
+                if item_id:
+                    delivery_rules = db_manager.get_delivery_rules_by_item_id_and_spec(
+                        item_id,
+                        spec_name,
+                        spec_value,
+                        spec_name_2,
+                        spec_value_2,
+                        user_id=self.user_id,
+                        expected_mode='two_spec'
+                    )
+                    if len(delivery_rules) > 1:
+                        block_reason = (
+                            f"同一商品的同一双规格命中了{len(delivery_rules)}条发货规则，已阻断自动发货以避免错发: "
+                            f"order_id={order_id or 'unknown'}, item_id={item_id}, "
+                            f"spec={spec_name}:{spec_value}/{spec_name_2}:{spec_value_2}"
+                        )
+                        logger.error(block_reason)
+                        return build_result(False, error=block_reason, match_mode_value='blocked_multiple_item_spec_rules')
+                # P2: 未命中 item_id 规格绑定时，回退到关键字 + 双规格匹配
+                if not delivery_rules:
+                    delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(
+                        search_text,
+                        spec_name,
+                        spec_value,
+                        spec_name_2,
+                        spec_value_2,
+                        user_id=self.user_id,
+                        expected_mode='two_spec'
+                    )
                 if not delivery_rules:
                     error_message = "两组规格订单未找到匹配的发货规则"
                     logger.warning(f"{error_message}: {search_text[:50]}...")
@@ -12881,17 +13032,38 @@ class XianyuLive:
                 match_mode_context = match_mode
                 logger.info(
                     f"尝试精确匹配一组规格发货规则: {search_text[:50]}... "
-                    f"[{spec_name}:{spec_value}]"
+                    f"[item_id={item_id or 'none'}, {spec_name}:{spec_value}]"
                 )
-                delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(
-                    search_text,
-                    spec_name,
-                    spec_value,
-                    spec_name_2,
-                    spec_value_2,
-                    user_id=self.user_id,
-                    expected_mode='one_spec'
-                )
+                # P1: 优先按 (item_id + 精确单规格) 匹配
+                if item_id:
+                    delivery_rules = db_manager.get_delivery_rules_by_item_id_and_spec(
+                        item_id,
+                        spec_name,
+                        spec_value,
+                        None,
+                        None,
+                        user_id=self.user_id,
+                        expected_mode='one_spec'
+                    )
+                    if len(delivery_rules) > 1:
+                        block_reason = (
+                            f"同一商品的同一规格命中了{len(delivery_rules)}条发货规则，已阻断自动发货以避免错发: "
+                            f"order_id={order_id or 'unknown'}, item_id={item_id}, "
+                            f"spec={spec_name}:{spec_value}"
+                        )
+                        logger.error(block_reason)
+                        return build_result(False, error=block_reason, match_mode_value='blocked_multiple_item_spec_rules')
+                # P2: 回退到关键字 + 单规格匹配
+                if not delivery_rules:
+                    delivery_rules = db_manager.get_delivery_rules_by_keyword_and_spec(
+                        search_text,
+                        spec_name,
+                        spec_value,
+                        spec_name_2,
+                        spec_value_2,
+                        user_id=self.user_id,
+                        expected_mode='one_spec'
+                    )
                 if not delivery_rules:
                     logger.warning(
                         f"一组规格订单未找到精确规格规则，尝试降级匹配普通发货规则: {search_text[:50]}..."

@@ -10249,7 +10249,7 @@ class XianyuLive:
                     self.cookie_id,
                     item_id,
                     sku_specs,
-                    auto_mark_multi_spec=bool(sku_specs),
+                    sync_multi_spec=True,
                 )
             except Exception as save_exc:
                 logger.debug(f"保存商品SKU规格缓存失败 (item_id={item_id}): {self._safe_str(save_exc)}")
@@ -10418,6 +10418,7 @@ class XianyuLive:
         """
         try:
             from db_manager import db_manager
+            from utils.delivery_spec import detect_list_item_multi_spec
 
             # 准备批量数据，区分新商品和需要更新的商品
             batch_new_data = []  # 新商品，保存所有信息
@@ -10428,6 +10429,10 @@ class XianyuLive:
                 item_id = item.get('id')
                 if not item_id or item_id.startswith('auto_'):
                     continue
+
+                item_multi_spec = item.get('is_multi_spec')
+                if item_multi_spec is None:
+                    item_multi_spec = detect_list_item_multi_spec(item)
 
                 # 构造商品详情数据
                 item_detail = {
@@ -10449,14 +10454,17 @@ class XianyuLive:
                 existing_item = db_manager.get_item_info(self.cookie_id, item_id)
                 
                 if existing_item:
-                    # 商品已存在，先更新标题和价格；商品详情按同步模式单独处理
-                    batch_update_data.append({
+                    # 商品已存在，更新标题、价格及当前多规格状态；商品详情按同步模式单独处理
+                    update_entry = {
                         'cookie_id': self.cookie_id,
                         'item_id': item_id,
                         'item_title': item.get('title', ''),
                         'item_price': item.get('price_text', ''),
                         'item_category': str(item.get('category_id', ''))
-                    })
+                    }
+                    if item_multi_spec is not None:
+                        update_entry['is_multi_spec'] = bool(item_multi_spec)
+                    batch_update_data.append(update_entry)
                     if sync_item_details:
                         items_need_detail.append({
                             'item_id': item_id,
@@ -10464,8 +10472,8 @@ class XianyuLive:
                         })
                     logger.debug(f"商品 {item_id} 已存在，将更新标题和价格")
                 else:
-                    # 新商品，保存所有信息
-                    batch_new_data.append({
+                    # 新商品，保存所有信息（包含列表接口识别到的多规格状态）
+                    new_entry = {
                         'cookie_id': self.cookie_id,
                         'item_id': item_id,
                         'item_title': item.get('title', ''),
@@ -10473,7 +10481,10 @@ class XianyuLive:
                         'item_category': str(item.get('category_id', '')),
                         'item_price': item.get('price_text', ''),
                         'item_detail': json.dumps(item_detail, ensure_ascii=False)
-                    })
+                    }
+                    if item_multi_spec is not None:
+                        new_entry['is_multi_spec'] = bool(item_multi_spec)
+                    batch_new_data.append(new_entry)
                     
                     # 新商品需要获取详情
                     items_need_detail.append({
@@ -19442,7 +19453,8 @@ class XianyuLive:
                             if not raw_item_id and isinstance(detail_params, dict):
                                 raw_item_id = str(detail_params.get('itemId') or '').strip()
                         if isinstance(card_data, dict) and raw_item_id:
-                            # 提取商品基本信息
+                            from utils.delivery_spec import detect_list_item_multi_spec
+                            # 提取商品基本信息（含列表接口返回的多规格状态 isSKU）
                             item_info = {
                                 'id': raw_item_id,
                                 'title': card_data.get('title', ''),
@@ -19456,7 +19468,8 @@ class XianyuLive:
                                 'detail_params': card_data.get('detailParams', {}),
                                 'track_params': card_data.get('trackParams', {}),
                                 'item_label_data': card_data.get('itemLabelDataVO', {}),
-                                'card_type': card.get('cardType', 0)
+                                'card_type': card.get('cardType', 0),
+                                'is_multi_spec': detect_list_item_multi_spec(card_data),
                             }
                             items_list.append(item_info)
                         else:

@@ -7802,8 +7802,9 @@ Cookie数量: {cookie_count}
         sku_specs: List[Dict[str, Any]],
         *,
         auto_mark_multi_spec: bool = True,
+        sync_multi_spec: bool = False,
     ) -> bool:
-        """保存商品缓存的真实 SKU 规格列表；抓到有效规格时可选自动开启商品多规格标记。"""
+        """保存商品缓存的真实 SKU 规格列表；支持按当前规格结果自动开启或同步关闭商品多规格标记。"""
         from utils.delivery_spec import normalize_item_sku_specs
 
         normalized = normalize_item_sku_specs(sku_specs, default_source='cache')
@@ -7811,7 +7812,13 @@ Cookie数量: {cookie_count}
         try:
             with self.lock:
                 cursor = self.conn.cursor()
-                if auto_mark_multi_spec and normalized:
+                if sync_multi_spec:
+                    cursor.execute('''
+                    UPDATE item_info
+                    SET sku_specs_json = ?, is_multi_spec = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE cookie_id = ? AND item_id = ?
+                    ''', (serialized, 1 if normalized else 0, cookie_id, item_id))
+                elif auto_mark_multi_spec and normalized:
                     cursor.execute('''
                     UPDATE item_info
                     SET sku_specs_json = ?, is_multi_spec = 1, updated_at = CURRENT_TIMESTAMP
@@ -8241,6 +8248,9 @@ Cookie数量: {cookie_count}
                         item_category = item_data.get('item_category', '')
                         item_price = item_data.get('item_price', '')
                         item_detail = item_data.get('item_detail', '')
+                        raw_multi_spec = item_data.get('is_multi_spec')
+                        has_multi_spec_flag = raw_multi_spec is not None
+                        multi_spec_int = 1 if bool(raw_multi_spec) else 0
 
                         if not cookie_id or not item_id:
                             continue
@@ -8253,31 +8263,54 @@ Cookie数量: {cookie_count}
                         # 使用 INSERT OR IGNORE + UPDATE 模式
                         cursor.execute('''
                         INSERT OR IGNORE INTO item_info (cookie_id, item_id, item_title, item_description,
-                                                       item_category, item_price, item_detail, created_at, updated_at)
-                        VALUES (?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
+                                                       item_category, item_price, item_detail, is_multi_spec, created_at, updated_at)
+                        VALUES (?, ?, ?, ?, ?, ?, ?, ?, CURRENT_TIMESTAMP, CURRENT_TIMESTAMP)
                         ''', (cookie_id, item_id, item_title, item_description,
-                              item_category, item_price, item_detail))
+                              item_category, item_price, item_detail, multi_spec_int))
 
                         if cursor.rowcount == 0:
-                            # 记录已存在，进行条件更新
-                            update_sql = '''
-                            UPDATE item_info SET
-                                item_title = CASE WHEN (item_title IS NULL OR item_title = '') AND ? != '' THEN ? ELSE item_title END,
-                                item_description = CASE WHEN (item_description IS NULL OR item_description = '') AND ? != '' THEN ? ELSE item_description END,
-                                item_category = CASE WHEN (item_category IS NULL OR item_category = '') AND ? != '' THEN ? ELSE item_category END,
-                                item_price = CASE WHEN (item_price IS NULL OR item_price = '') AND ? != '' THEN ? ELSE item_price END,
-                                item_detail = CASE WHEN (item_detail IS NULL OR item_detail = '' OR TRIM(item_detail) = '') AND ? != '' THEN ? ELSE item_detail END,
-                                updated_at = CURRENT_TIMESTAMP
-                            WHERE cookie_id = ? AND item_id = ?
-                            '''
-                            self._execute_sql(cursor, update_sql, (
-                                item_title, item_title,
-                                item_description, item_description,
-                                item_category, item_category,
-                                item_price, item_price,
-                                item_detail, item_detail,
-                                cookie_id, item_id
-                            ))
+                            # 记录已存在，进行条件更新（若平台携带当前多规格状态，则按最新状态同步）
+                            if has_multi_spec_flag:
+                                update_sql = '''
+                                UPDATE item_info SET
+                                    item_title = CASE WHEN (item_title IS NULL OR item_title = '') AND ? != '' THEN ? ELSE item_title END,
+                                    item_description = CASE WHEN (item_description IS NULL OR item_description = '') AND ? != '' THEN ? ELSE item_description END,
+                                    item_category = CASE WHEN (item_category IS NULL OR item_category = '') AND ? != '' THEN ? ELSE item_category END,
+                                    item_price = CASE WHEN (item_price IS NULL OR item_price = '') AND ? != '' THEN ? ELSE item_price END,
+                                    item_detail = CASE WHEN (item_detail IS NULL OR item_detail = '' OR TRIM(item_detail) = '') AND ? != '' THEN ? ELSE item_detail END,
+                                    is_multi_spec = ?,
+                                    sku_specs_json = CASE WHEN ? = 0 THEN '[]' ELSE sku_specs_json END,
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE cookie_id = ? AND item_id = ?
+                                '''
+                                self._execute_sql(cursor, update_sql, (
+                                    item_title, item_title,
+                                    item_description, item_description,
+                                    item_category, item_category,
+                                    item_price, item_price,
+                                    item_detail, item_detail,
+                                    multi_spec_int, multi_spec_int,
+                                    cookie_id, item_id
+                                ))
+                            else:
+                                update_sql = '''
+                                UPDATE item_info SET
+                                    item_title = CASE WHEN (item_title IS NULL OR item_title = '') AND ? != '' THEN ? ELSE item_title END,
+                                    item_description = CASE WHEN (item_description IS NULL OR item_description = '') AND ? != '' THEN ? ELSE item_description END,
+                                    item_category = CASE WHEN (item_category IS NULL OR item_category = '') AND ? != '' THEN ? ELSE item_category END,
+                                    item_price = CASE WHEN (item_price IS NULL OR item_price = '') AND ? != '' THEN ? ELSE item_price END,
+                                    item_detail = CASE WHEN (item_detail IS NULL OR item_detail = '' OR TRIM(item_detail) = '') AND ? != '' THEN ? ELSE item_detail END,
+                                    updated_at = CURRENT_TIMESTAMP
+                                WHERE cookie_id = ? AND item_id = ?
+                                '''
+                                self._execute_sql(cursor, update_sql, (
+                                    item_title, item_title,
+                                    item_description, item_description,
+                                    item_category, item_category,
+                                    item_price, item_price,
+                                    item_detail, item_detail,
+                                    cookie_id, item_id
+                                ))
 
                         success_count += 1
 
@@ -8324,26 +8357,49 @@ Cookie数量: {cookie_count}
                         item_title = item_data.get('item_title', '')
                         item_price = item_data.get('item_price', '')
                         item_category = item_data.get('item_category', '')
-                        
+                        raw_multi_spec = item_data.get('is_multi_spec')
+
                         if not cookie_id or not item_id:
                             continue
-                        
-                        # 只更新标题、价格和分类，不更新商品详情
-                        update_sql = '''
-                        UPDATE item_info SET
-                            item_title = ?,
-                            item_price = ?,
-                            item_category = ?,
-                            updated_at = CURRENT_TIMESTAMP
-                        WHERE cookie_id = ? AND item_id = ?
-                        '''
-                        cursor.execute(update_sql, (
-                            item_title,
-                            item_price,
-                            item_category,
-                            cookie_id,
-                            item_id
-                        ))
+
+                        # 更新标题、价格和分类；若同步结果包含当前多规格状态，则按最新状态同步
+                        if raw_multi_spec is not None:
+                            multi_spec_int = 1 if bool(raw_multi_spec) else 0
+                            update_sql = '''
+                            UPDATE item_info SET
+                                item_title = ?,
+                                item_price = ?,
+                                item_category = ?,
+                                is_multi_spec = ?,
+                                sku_specs_json = CASE WHEN ? = 0 THEN '[]' ELSE sku_specs_json END,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE cookie_id = ? AND item_id = ?
+                            '''
+                            cursor.execute(update_sql, (
+                                item_title,
+                                item_price,
+                                item_category,
+                                multi_spec_int,
+                                multi_spec_int,
+                                cookie_id,
+                                item_id
+                            ))
+                        else:
+                            update_sql = '''
+                            UPDATE item_info SET
+                                item_title = ?,
+                                item_price = ?,
+                                item_category = ?,
+                                updated_at = CURRENT_TIMESTAMP
+                            WHERE cookie_id = ? AND item_id = ?
+                            '''
+                            cursor.execute(update_sql, (
+                                item_title,
+                                item_price,
+                                item_category,
+                                cookie_id,
+                                item_id
+                            ))
                         
                         if cursor.rowcount > 0:
                             success_count += 1

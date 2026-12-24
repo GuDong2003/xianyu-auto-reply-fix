@@ -390,6 +390,83 @@ class DeliveryRuleSpecBindingIntegrationTests(unittest.TestCase):
         self.assertEqual(r_refresh.status_code, 200, r_refresh.text)
         self.assertEqual(r_refresh.json()["item"]["specs"][0]["spec_value"], "mac 版")
 
+    def test_sync_auto_toggles_multi_spec_from_platform_state(self):
+        """商品同步时根据平台当前 isSKU / 详情 SKU 状态自动开启或关闭多规格开关。"""
+        from utils.delivery_spec import detect_list_item_multi_spec
+
+        # 1. detect_list_item_multi_spec 解析各种列表响应形态
+        self.assertIs(detect_list_item_multi_spec({"detailParams": {"itemId": "1", "isSKU": "1"}}), True)
+        self.assertIs(detect_list_item_multi_spec({"detailParams": {"itemId": "1", "isSKU": "0"}}), False)
+        self.assertIs(detect_list_item_multi_spec({"detailParams": {"itemId": "1", "title": "普通商品"}}), False)
+        self.assertIsNone(detect_list_item_multi_spec({"id": "1", "title": "mock"}))
+
+        # 2. 首次列表同步入库：多规格商品自动开启，普通商品保持关闭
+        live = self.xaa.XianyuLive.__new__(self.xaa.XianyuLive)
+        live.cookie_id = "acc_a"
+        with mock.patch.object(self.xaa, "db_manager", self.db):
+            saved = asyncio.run(live.save_items_list_to_db([
+                {
+                    "id": "SYNC_MULTI_1",
+                    "title": "多规格测试商品",
+                    "price_text": "¥9.90",
+                    "category_id": "50023914",
+                    "detail_params": {"itemId": "SYNC_MULTI_1", "isSKU": "1"},
+                },
+                {
+                    "id": "SYNC_PLAIN_1",
+                    "title": "普通测试商品",
+                    "price_text": "¥5.00",
+                    "category_id": "50023914",
+                    "detail_params": {"itemId": "SYNC_PLAIN_1", "title": "普通测试商品"},
+                },
+            ], sync_item_details=False, fetch_item_details=False))
+        self.assertEqual(saved, 2)
+        self.assertTrue(self.db.get_item_multi_spec_status("acc_a", "SYNC_MULTI_1"))
+        self.assertFalse(self.db.get_item_multi_spec_status("acc_a", "SYNC_PLAIN_1"))
+
+        # 先给 SYNC_MULTI_1 缓存一条 SKU，再模拟卖家在平台删除规格后重新同步
+        self.db.update_item_sku_specs(
+            "acc_a",
+            "SYNC_MULTI_1",
+            [{"sku_id": "99", "spec_name": "版本", "spec_value": "win", "price": "9.90"}],
+            sync_multi_spec=True,
+        )
+        self.assertEqual(len(self.db.get_item_sku_specs("SYNC_MULTI_1", user_id=self.user_a)["specs"]), 1)
+
+        # 3. 再次同步：SYNC_MULTI_1 去掉 isSKU 自动关回普通且清理陈旧 SKU；SYNC_PLAIN_1 加上 isSKU 自动打开
+        with mock.patch.object(self.xaa, "db_manager", self.db):
+            saved2 = asyncio.run(live.save_items_list_to_db([
+                {
+                    "id": "SYNC_MULTI_1",
+                    "title": "多规格测试商品（已改普通）",
+                    "price_text": "¥9.90",
+                    "category_id": "50023914",
+                    "detail_params": {"itemId": "SYNC_MULTI_1", "title": "多规格测试商品（已改普通）"},
+                },
+                {
+                    "id": "SYNC_PLAIN_1",
+                    "title": "普通测试商品（已加规格）",
+                    "price_text": "¥5.00",
+                    "category_id": "50023914",
+                    "detail_params": {"itemId": "SYNC_PLAIN_1", "isSKU": "1"},
+                },
+            ], sync_item_details=False, fetch_item_details=False))
+        self.assertEqual(saved2, 2)
+        self.assertFalse(self.db.get_item_multi_spec_status("acc_a", "SYNC_MULTI_1"))
+        self.assertEqual(self.db.get_item_sku_specs("SYNC_MULTI_1", user_id=self.user_a)["specs"], [])
+        self.assertTrue(self.db.get_item_multi_spec_status("acc_a", "SYNC_PLAIN_1"))
+
+        # 4. 详情抓取 sync_multi_spec=True：空列表同步关闭，非空列表同步打开
+        self.db.update_item_sku_specs("acc_a", "SYNC_PLAIN_1", [], sync_multi_spec=True)
+        self.assertFalse(self.db.get_item_multi_spec_status("acc_a", "SYNC_PLAIN_1"))
+        self.db.update_item_sku_specs(
+            "acc_a",
+            "SYNC_PLAIN_1",
+            [{"sku_id": "101", "spec_name": "版本", "spec_value": "mac", "price": "15.80"}],
+            sync_multi_spec=True,
+        )
+        self.assertTrue(self.db.get_item_multi_spec_status("acc_a", "SYNC_PLAIN_1"))
+
 
 if __name__ == "__main__":
     unittest.main()

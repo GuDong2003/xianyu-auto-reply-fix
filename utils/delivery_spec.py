@@ -412,6 +412,50 @@ def extract_sku_specs_from_awesome_detail(payload: Any) -> List[Dict[str, Any]]:
     return normalize_item_sku_specs(extracted, default_source='cache')
 
 
+def detect_list_item_multi_spec(card_data: Any) -> Optional[bool]:
+    """从闲鱼商品列表项（mtop.idle.web.xyh.item.list）解析当前是否为多规格商品。
+
+    - 明确携带 isSKU/hasSku/isMultiSpec 字段时按布尔真假返回；
+    - 携带非空 detailParams/detail_params（真实列表接口数据）但省略 isSKU 时，返回 False；
+    - 完全缺少相关元数据时返回 None（避免覆盖未知状态）。
+    """
+    if not isinstance(card_data, dict):
+        return None
+
+    def _parse_flag(raw: Any) -> Optional[bool]:
+        if raw is None:
+            return None
+        if isinstance(raw, bool):
+            return raw
+        if isinstance(raw, (int, float)):
+            return bool(raw)
+        text = str(raw).strip().lower()
+        if not text:
+            return None
+        if text in {'1', 'true', 'yes', 'y', 'on'}:
+            return True
+        if text in {'0', 'false', 'no', 'n', 'off'}:
+            return False
+        return None
+
+    detail_params = card_data.get('detailParams')
+    if not isinstance(detail_params, dict):
+        detail_params = card_data.get('detail_params')
+
+    for source in (detail_params, card_data):
+        if not isinstance(source, dict):
+            continue
+        for key in ('isSKU', 'isSku', 'is_sku', 'hasSku', 'hasSKU', 'isMultiSpec', 'is_multi_spec'):
+            if key in source:
+                parsed = _parse_flag(source.get(key))
+                if parsed is not None:
+                    return parsed
+
+    if isinstance(detail_params, dict) and detail_params:
+        return False
+    return None
+
+
 def migrate_spec_rules_item_id(raw_spec_rules_json: Any, old_item_id: str, new_item_id: str) -> Optional[str]:
     """自动续售替换商品ID时，为 spec_rules 中关联旧商品的规格条目追加新商品条目。"""
     parsed = parse_spec_rules_json(raw_spec_rules_json)

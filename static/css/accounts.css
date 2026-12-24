@@ -217,7 +217,9 @@ input:checked + .status-slider:before {
   align-items: center;
   justify-content: flex-start;
   gap: 0.35rem;
-  width: 100%;
+  width: fit-content;
+  max-width: 100%;
+  margin: 0 auto;
   overflow-x: auto;
   overflow-y: hidden;
   padding: 0.1rem 0;
@@ -264,7 +266,7 @@ input:checked + .status-slider:before {
 }
 
 .account-action-group-danger {
-  margin-left: auto;
+  margin-left: 0.5rem;
 }
 
 .account-action-delete {

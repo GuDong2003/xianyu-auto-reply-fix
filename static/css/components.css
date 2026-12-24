@@ -473,6 +473,40 @@
   grid-column: 1 / -1;
 }
 
+#aiReplyConfigModal .ai-model-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 6px;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status {
+  margin-top: 6px;
+  font-size: 0.82rem;
+  line-height: 1.4;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status.is-muted {
+  color: #64748b;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status.is-loading {
+  color: #4f46e5;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status.is-success {
+  color: #059669;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status.is-warning {
+  color: #b45309;
+}
+
+#aiReplyConfigModal .ai-model-fetch-status.is-error {
+  color: #dc2626;
+}
+
 #aiReplyConfigModal .ai-endpoint-preview {
   margin-top: 8px;
   padding: 8px 10px;

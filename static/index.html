@@ -50,7 +50,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.2.13">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -5517,7 +5517,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.12"></script>
+  <script src="/static/js/app.js?v=1.2.13"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
@@ -5766,8 +5766,46 @@
                   </div>
 
                   <div class="ai-config-grid">
+                    <div class="ai-config-item ai-config-item-wide">
+                      <label for="aiBaseUrl" class="form-label"><i class="bi bi-link-45deg me-1"></i>API地址</label>
+                      <input type="url" class="form-control" id="aiBaseUrl"
+                        value="https://dashscope.aliyuncs.com/compatible-mode/v1" placeholder="API Base URL"
+                        oninput="updateApiUrlPreview(); scheduleAIModelsFetch();">
+                      <div class="ai-endpoint-preview" id="apiUrlPreview"></div>
+                    </div>
+
                     <div class="ai-config-item">
-                      <label for="aiModelName" class="form-label"><i class="bi bi-cpu me-1"></i>AI模型</label>
+                      <label for="aiApiType" class="form-label"><i class="bi bi-diagram-3 me-1"></i>API类型</label>
+                      <select class="form-select" id="aiApiType" onchange="updateApiUrlPreview(); scheduleAIModelsFetch({ immediate: true });">
+                        <option value="">自动识别</option>
+                        <option value="openai">OpenAI (Chat Completions)</option>
+                        <option value="openai_responses">OpenAI (Responses API)</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="anthropic">Anthropic Claude</option>
+                        <option value="azure_openai">Azure OpenAI</option>
+                        <option value="ollama">Ollama</option>
+                      </select>
+                      <small class="form-text text-muted">选择你的API服务商，或使用自动识别</small>
+                    </div>
+
+                    <div class="ai-config-item">
+                      <label for="aiApiKey" class="form-label"><i class="bi bi-key me-1"></i>API密钥 <span class="text-danger">*</span></label>
+                      <input type="password" class="form-control" id="aiApiKey" placeholder="请输入API密钥"
+                        oninput="scheduleAIModelsFetch();" required>
+                      <small class="form-text text-muted">填写地址和密钥后会自动拉取可用模型列表</small>
+                    </div>
+
+                    <div class="ai-config-item ai-config-item-wide">
+                      <div class="ai-model-header">
+                        <label for="aiModelName" class="form-label mb-0"><i class="bi bi-cpu me-1"></i>AI模型</label>
+                        <button type="button" class="btn btn-outline-secondary btn-sm text-nowrap" id="aiFetchModelsBtn"
+                          onclick="fetchAIModels({ manual: true })">
+                          <i class="bi bi-arrow-clockwise me-1"></i>刷新模型
+                        </button>
+                      </div>
+                      <input type="search" class="form-control form-control-sm mb-2" id="aiModelFilter"
+                        placeholder="输入关键词筛选已拉取模型（如 gpt-5、claude、deepseek）..."
+                        oninput="filterAIModelOptions()" style="display: none;">
                       <select class="form-select" id="aiModelName" onchange="toggleCustomModelInput()">
                         <optgroup label="DashScope (推荐)">
                           <option value="deepseek-v3.2">DeepSeek V3.2</option>
@@ -5785,34 +5823,7 @@
                       </select>
                       <input type="text" class="form-control mt-2" id="customModelName" placeholder="请输入自定义模型名称"
                         style="display: none;">
-                    </div>
-
-                    <div class="ai-config-item">
-                      <label for="aiApiType" class="form-label"><i class="bi bi-diagram-3 me-1"></i>API类型</label>
-                      <select class="form-select" id="aiApiType" onchange="updateApiUrlPreview()">
-                        <option value="">自动识别</option>
-                        <option value="openai">OpenAI (Chat Completions)</option>
-                        <option value="openai_responses">OpenAI (Responses API)</option>
-                        <option value="gemini">Google Gemini</option>
-                        <option value="anthropic">Anthropic Claude</option>
-                        <option value="azure_openai">Azure OpenAI</option>
-                        <option value="ollama">Ollama</option>
-                      </select>
-                      <small class="form-text text-muted">选择你的API服务商，或使用自动识别</small>
-                    </div>
-
-                    <div class="ai-config-item ai-config-item-wide">
-                      <label for="aiBaseUrl" class="form-label"><i class="bi bi-link-45deg me-1"></i>API地址</label>
-                      <input type="url" class="form-control" id="aiBaseUrl"
-                        value="https://dashscope.aliyuncs.com/compatible-mode/v1" placeholder="API Base URL"
-                        oninput="updateApiUrlPreview()">
-                      <div class="ai-endpoint-preview" id="apiUrlPreview"></div>
-                    </div>
-
-                    <div class="ai-config-item ai-config-item-wide">
-                      <label for="aiApiKey" class="form-label"><i class="bi bi-key me-1"></i>API密钥 <span class="text-danger">*</span></label>
-                      <input type="password" class="form-control" id="aiApiKey" placeholder="请输入API密钥" required>
-                      <small class="form-text text-muted">通义千问请使用DashScope API Key，GPT请使用OpenAI API Key</small>
+                      <div class="ai-model-fetch-status is-muted" id="aiModelFetchStatus">填写 API 地址和密钥后自动拉取模型列表</div>
                     </div>
                   </div>
                 </div>

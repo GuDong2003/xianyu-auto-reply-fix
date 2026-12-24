@@ -12695,6 +12695,27 @@ def delete_ai_config_preset(
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
 
 
+@app.post("/ai-reply-models")
+def list_ai_reply_models(payload: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """根据当前填写的 API 地址与密钥代理拉取上游可用模型列表（只读，不落库）"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail='请求参数格式无效')
+
+    settings = {
+        'base_url': str(payload.get('base_url') or '').strip(),
+        'api_key': str(payload.get('api_key') or '').strip(),
+        'api_type': str(payload.get('api_type') or '').strip(),
+    }
+    try:
+        return ai_reply_engine.list_models(settings)
+    except AIReplyGenerationError as e:
+        raise HTTPException(status_code=400, detail=e.user_message)
+    except Exception as e:
+        safe_err = ai_reply_engine._sanitize_error_text(e, settings)
+        logger.error(f"拉取AI模型列表异常: {safe_err}")
+        raise HTTPException(status_code=500, detail=f"拉取模型列表失败: {safe_err}")
+
+
 @app.post("/ai-reply-test/{cookie_id}")
 def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
     """测试AI回复功能（支持携带弹窗未保存表单参数进行内存态试跑，不落库）"""

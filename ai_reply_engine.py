@@ -23,6 +23,7 @@ from utils.ai_pause import AIPauseStore
 
 DEFAULT_MAX_TOKENS = 4096
 DEFAULT_REQUEST_TIMEOUT = 60
+DEFAULT_MODEL_LIST_TIMEOUT = 15
 
 _SENSITIVE_QUERY_KEYS = {'key', 'api_key', 'api-key', 'apikey', 'token', 'access_token'}
 _SENSITIVE_QUERY_RE = re.compile(
@@ -32,6 +33,12 @@ _SENSITIVE_QUERY_RE = re.compile(
 _BEARER_TOKEN_RE = re.compile(r'(Bearer\s+)[^\s"\'<>]+', re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r'<[^>]+>')
 _VERSION_PATH_RE = re.compile(r'/v\d+$', re.IGNORECASE)
+_GEMINI_VERSION_PATH_RE = re.compile(r'/v\d+(?:alpha|beta\d*)?$', re.IGNORECASE)
+_KNOWN_CHAT_ENDPOINT_SUFFIX_RE = re.compile(
+    r'/(?:chat/completions|responses|messages|completions)$',
+    re.IGNORECASE,
+)
+_GEMINI_MODEL_ACTION_SUFFIX_RE = re.compile(r'/models/[^/]+$', re.IGNORECASE)
 _NO_TEMPERATURE_MODEL_RE = re.compile(
     r'^(?:o[134](?:[-.\s_]|$)|gpt-5(?:[-.\s_]|$))',
     re.IGNORECASE,
@@ -256,6 +263,309 @@ class AIReplyEngine:
             params.append(('api-version', '2024-02-01'))
 
         return urlunsplit((parsed.scheme, parsed.netloc, path, urlencode(params), ''))
+
+    def _resolve_models_api_type(self, settings: dict) -> str:
+        """解析拉取模型列表时使用的 API 类型（避免受历史 model_name 误导）。"""
+        api_type = str(settings.get('api_type') or '').strip().lower()
+        if api_type == 'dashscope':
+            return 'dashscope_app' if self._is_dashscope_app_api(settings) else 'openai'
+        if api_type:
+            return api_type
+
+        if self._is_dashscope_app_api(settings):
+            return 'dashscope_app'
+
+        raw_url = str(settings.get('base_url') or '').strip()
+        host = (urlsplit(raw_url).hostname or '').lower()
+        if 'generativelanguage.googleapis.com' in host:
+            return 'gemini'
+        if host == 'api.anthropic.com' or host.endswith('.anthropic.com'):
+            return 'anthropic'
+        if host.endswith('.openai.azure.com'):
+            return 'azure_openai'
+        return 'openai'
+
+    def _build_models_url(
+        self,
+        base_url: str,
+        *,
+        default_version_prefix: str = '/v1',
+        allow_beta_version: bool = False,
+    ) -> str:
+        """归一化上游 /models 列表端点地址。"""
+        raw = str(base_url or '').strip()
+        if not raw:
+            raise AIReplyGenerationError("API地址不能为空，请先填写有效的 API 地址")
+
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            raise AIReplyGenerationError("API地址无效，请填写以 http:// 或 https:// 开头的完整地址")
+
+        path = parsed.path.rstrip('/')
+        path = _KNOWN_CHAT_ENDPOINT_SUFFIX_RE.sub('', path).rstrip('/')
+        if allow_beta_version:
+            path = _GEMINI_MODEL_ACTION_SUFFIX_RE.sub('', path).rstrip('/')
+
+        lower_path = path.lower()
+        if lower_path.endswith('/models'):
+            new_path = path
+        elif (allow_beta_version and _GEMINI_VERSION_PATH_RE.search(path)) or _VERSION_PATH_RE.search(path):
+            new_path = f"{path}/models"
+        else:
+            new_path = f"{path}{default_version_prefix}/models"
+
+        return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ''))
+
+    def _build_ollama_tags_url(self, base_url: str) -> str:
+        """构建 Ollama 原生 /api/tags 地址（作为 /v1/models 的回退）。"""
+        raw = str(base_url or '').strip()
+        if not raw:
+            raise AIReplyGenerationError("API地址不能为空，请先填写有效的 API 地址")
+
+        parsed = urlsplit(raw)
+        if parsed.scheme.lower() not in ('http', 'https') or not parsed.netloc:
+            raise AIReplyGenerationError("API地址无效，请填写以 http:// 或 https:// 开头的完整地址")
+
+        path = parsed.path.rstrip('/')
+        path = _KNOWN_CHAT_ENDPOINT_SUFFIX_RE.sub('', path).rstrip('/')
+        path = re.sub(r'/models$', '', path, flags=re.IGNORECASE).rstrip('/')
+        path = re.sub(r'/api/tags$', '', path, flags=re.IGNORECASE).rstrip('/')
+        path = re.sub(r'/(?:v\d+|api)$', '', path, flags=re.IGNORECASE).rstrip('/')
+        new_path = f"{path}/api/tags"
+        return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ''))
+
+    def _get_json(
+        self,
+        provider_name: str,
+        url: str,
+        headers: dict,
+        settings: dict,
+        timeout: int = DEFAULT_MODEL_LIST_TIMEOUT,
+    ) -> Any:
+        """统一执行 JSON GET 请求并转换常见网络/HTTP 异常为脱敏后的可读摘要。"""
+        safe_url = self._sanitize_url(url)
+        logger.info(f"{provider_name}拉取模型列表: {safe_url}")
+
+        try:
+            response = requests.get(url, headers=headers, timeout=timeout)
+        except requests.exceptions.Timeout as e:
+            logger.error(f"{provider_name}拉取模型超时 ({timeout}s): {safe_url}")
+            raise AIReplyGenerationError(
+                f"拉取{provider_name}模型列表超时（超过 {timeout} 秒），请检查网络连接"
+            ) from e
+        except requests.exceptions.ConnectionError as e:
+            logger.error(f"{provider_name}连接失败 ({safe_url}): {self._sanitize_error_text(e, settings)}")
+            raise AIReplyGenerationError(
+                f"无法连接到{provider_name}，请检查 API 地址与网络连接"
+            ) from e
+        except requests.exceptions.RequestException as e:
+            safe_err = self._sanitize_error_text(e, settings)
+            logger.error(f"{provider_name}拉取模型异常 ({safe_url}): {safe_err}")
+            raise AIReplyGenerationError(f"拉取{provider_name}模型列表异常: {safe_err}") from e
+
+        if response.status_code != 200:
+            raw_detail = self._extract_http_error_detail(response)
+            safe_detail = self._sanitize_error_text(raw_detail, settings)
+            logger.error(
+                f"{provider_name}拉取模型失败: HTTP {response.status_code} ({safe_url}) - {safe_detail}"
+            )
+            code = response.status_code
+            suffix = f"：{safe_detail}" if safe_detail else ""
+            if code in (401, 403):
+                user_msg = f"鉴权失败（HTTP {code}），请检查 API 密钥权限或账户余额{suffix}"
+            elif code == 404:
+                user_msg = f"模型列表接口不存在（HTTP 404），该服务可能不支持自动拉取，请检查 API 地址或手动输入模型名称{suffix}"
+            elif code == 429:
+                user_msg = f"请求触发限流或额度不足（HTTP 429）{suffix}"
+            elif 500 <= code < 600:
+                user_msg = f"AI 服务端异常（HTTP {code}），请稍后重试{suffix}"
+            else:
+                user_msg = f"{provider_name}拉取模型失败（HTTP {code}）{suffix}"
+            raise AIReplyGenerationError(user_msg, status_code=code)
+
+        try:
+            result = response.json()
+        except ValueError as e:
+            safe_body = self._sanitize_error_text(getattr(response, 'text', ''), settings, max_len=120)
+            logger.error(f"{provider_name}返回非 JSON 模型列表 ({safe_url}): {safe_body}")
+            raise AIReplyGenerationError(
+                f"{provider_name}返回了非 JSON 响应，请检查 API 地址是否正确"
+            ) from e
+
+        if not isinstance(result, (dict, list)):
+            raise AIReplyGenerationError(f"{provider_name}模型列表响应格式异常，请检查接口配置")
+
+        return result
+
+    @staticmethod
+    def _extract_model_ids(
+        payload: Any,
+        *,
+        strip_models_prefix: bool = False,
+        prefer_generate_content: bool = False,
+    ) -> List[str]:
+        """从不同供应商的模型列表响应中提取、去重并排序模型 ID。"""
+        raw_items: List[Any] = []
+        if isinstance(payload, list):
+            raw_items = payload
+        elif isinstance(payload, dict):
+            if isinstance(payload.get('data'), list):
+                raw_items = payload['data']
+            elif isinstance(payload.get('models'), list):
+                raw_items = payload['models']
+
+        def _collect(filter_generate_content: bool) -> List[str]:
+            seen = set()
+            collected: List[str] = []
+            for item in raw_items:
+                model_id = ''
+                if isinstance(item, str):
+                    model_id = item.strip()
+                elif isinstance(item, dict):
+                    if filter_generate_content:
+                        methods = item.get('supportedGenerationMethods')
+                        if isinstance(methods, list) and methods and 'generateContent' not in methods:
+                            continue
+                    candidate = item.get('id') or item.get('name') or item.get('model') or ''
+                    model_id = str(candidate).strip()
+                if not model_id:
+                    continue
+                if strip_models_prefix and model_id.startswith('models/'):
+                    model_id = model_id[len('models/'):].strip()
+                if model_id and model_id not in seen:
+                    seen.add(model_id)
+                    collected.append(model_id)
+            collected.sort(key=lambda s: s.lower())
+            return collected
+
+        if prefer_generate_content:
+            filtered = _collect(True)
+            if filtered:
+                return filtered
+        return _collect(False)
+
+    def list_models(
+        self,
+        settings: dict,
+        timeout: int = DEFAULT_MODEL_LIST_TIMEOUT,
+    ) -> Dict[str, Any]:
+        """根据给定的 API 配置拉取上游可用模型列表（只读）。"""
+        safe_settings = dict(settings or {})
+        base_url = str(safe_settings.get('base_url') or '').strip()
+        api_key = str(safe_settings.get('api_key') or '').strip()
+        resolved_type = self._resolve_models_api_type(safe_settings)
+
+        if resolved_type == 'dashscope_app':
+            return {
+                'supported': False,
+                'api_type': 'dashscope',
+                'models': [],
+                'message': 'DashScope 应用模式（/apps/）不支持自动拉取模型列表，请直接手动输入模型名称',
+            }
+
+        if resolved_type == 'azure_openai':
+            return {
+                'supported': False,
+                'api_type': 'azure_openai',
+                'models': [],
+                'message': 'Azure OpenAI 使用自定义部署名，不支持通过通用接口拉取模型列表，请直接手动输入',
+            }
+
+        if resolved_type == 'gemini':
+            base_models_url = self._build_models_url(
+                base_url,
+                default_version_prefix='/v1beta',
+                allow_beta_version=True,
+            )
+            parsed = urlsplit(base_models_url)
+            params = [(k, v) for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() != 'key']
+            existing_key = next(
+                (v.strip() for k, v in parse_qsl(parsed.query, keep_blank_values=True) if k.lower() == 'key' and v.strip()),
+                '',
+            )
+            effective_key = api_key or existing_key
+            if not effective_key:
+                raise AIReplyGenerationError("请先填写 API 密钥")
+            params.append(('key', effective_key))
+            url = urlunsplit((parsed.scheme, parsed.netloc, parsed.path, urlencode(params), ''))
+            result = self._get_json("Gemini API", url, {}, safe_settings, timeout=timeout)
+            models = self._extract_model_ids(
+                result,
+                strip_models_prefix=True,
+                prefer_generate_content=True,
+            )
+            return {
+                'supported': True,
+                'api_type': 'gemini',
+                'models': models,
+                'message': f"已拉取 {len(models)} 个模型" if models else "接口调用成功，但未返回可用模型",
+            }
+
+        if resolved_type == 'anthropic':
+            if not api_key:
+                raise AIReplyGenerationError("请先填写 API 密钥")
+            url = self._build_models_url(base_url, default_version_prefix='/v1')
+            headers = {
+                'x-api-key': api_key,
+                'anthropic-version': '2023-06-01',
+            }
+            result = self._get_json("Anthropic API", url, headers, safe_settings, timeout=timeout)
+            models = self._extract_model_ids(result)
+            return {
+                'supported': True,
+                'api_type': 'anthropic',
+                'models': models,
+                'message': f"已拉取 {len(models)} 个模型" if models else "接口调用成功，但未返回可用模型",
+            }
+
+        if resolved_type == 'ollama':
+            headers = {'Authorization': f'Bearer {api_key}'} if api_key else {}
+            primary_error: Optional[AIReplyGenerationError] = None
+            models: List[str] = []
+            try:
+                url = self._build_models_url(base_url, default_version_prefix='/v1')
+                result = self._get_json("Ollama API", url, headers, safe_settings, timeout=timeout)
+                models = self._extract_model_ids(result)
+            except AIReplyGenerationError as exc:
+                primary_error = exc
+
+            if not models:
+                should_try_tags = (
+                    primary_error is None
+                    or (primary_error.status_code is not None and primary_error.status_code not in (401, 403))
+                )
+                if not should_try_tags:
+                    raise primary_error
+                try:
+                    tags_url = self._build_ollama_tags_url(base_url)
+                    tags_result = self._get_json("Ollama API", tags_url, headers, safe_settings, timeout=timeout)
+                    models = self._extract_model_ids(tags_result)
+                except AIReplyGenerationError:
+                    if primary_error is not None:
+                        raise primary_error
+                    raise
+
+            return {
+                'supported': True,
+                'api_type': 'ollama',
+                'models': models,
+                'message': f"已拉取 {len(models)} 个模型" if models else "接口调用成功，但未返回可用模型",
+            }
+
+        # OpenAI / OpenAI Responses / DashScope 兼容模式 / 自定义中转站
+        if not api_key:
+            raise AIReplyGenerationError("请先填写 API 密钥")
+        url = self._build_models_url(base_url, default_version_prefix='/v1')
+        headers = {'Authorization': f'Bearer {api_key}'}
+        provider_label = "OpenAI Responses API" if resolved_type == 'openai_responses' else "OpenAI 兼容 API"
+        result = self._get_json(provider_label, url, headers, safe_settings, timeout=timeout)
+        models = self._extract_model_ids(result)
+        return {
+            'supported': True,
+            'api_type': resolved_type,
+            'models': models,
+            'message': f"已拉取 {len(models)} 个模型" if models else "接口调用成功，但未返回可用模型",
+        }
 
     def _extract_http_error_detail(self, response: requests.Response) -> str:
         """从上游非 200 响应中提取简明错误摘要。"""

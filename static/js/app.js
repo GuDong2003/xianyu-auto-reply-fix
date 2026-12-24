@@ -7125,10 +7125,357 @@ async function clearDefaultReplyRecords(accountId) {
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
 let _aiConfigInitialSnapshot = '';
+let _aiModelsFetchTimer = null;
+let _aiModelsFetchToken = 0;
+let _aiModelsFetchController = null;
+let _aiFetchedModels = [];
+let _aiLastModelsFetchKey = '';
+let _aiModelsFetchingKey = '';
+let _aiModelsModalCleanupBound = false;
 
 function _parseSafeInt(value, fallback) {
     const parsed = parseInt(value, 10);
     return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function getCurrentAIModelValue() {
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    if (!modelSelect) return '';
+    if (modelSelect.value === 'custom') {
+        return (customModelInput ? customModelInput.value : '').trim();
+    }
+    return (modelSelect.value || '').trim();
+}
+
+function setAIModelValue(modelName) {
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    if (!modelSelect || !customModelInput) return;
+
+    const target = String(modelName || '').trim();
+    const availableValues = Array.from(modelSelect.options)
+        .map(o => o.value)
+        .filter(v => v && v !== 'custom');
+
+    if (target && availableValues.includes(target)) {
+        modelSelect.value = target;
+        customModelInput.style.display = 'none';
+        customModelInput.value = '';
+    } else if (target) {
+        modelSelect.value = 'custom';
+        customModelInput.style.display = 'block';
+        customModelInput.value = target;
+    } else {
+        toggleCustomModelInput();
+    }
+}
+
+function setAIModelFetchStatus(text, tone = 'muted') {
+    const statusEl = document.getElementById('aiModelFetchStatus');
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    statusEl.className = `ai-model-fetch-status is-${tone}`;
+}
+
+function setAIModelFetchButtonLoading(loading) {
+    const btn = document.getElementById('aiFetchModelsBtn');
+    if (!btn) return;
+    btn.disabled = !!loading;
+    btn.innerHTML = loading
+        ? '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>拉取中...'
+        : '<i class="bi bi-arrow-clockwise me-1"></i>刷新模型';
+}
+
+function cancelPendingAIModelsFetch() {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+    _aiModelsFetchToken += 1;
+    _aiModelsFetchingKey = '';
+    if (_aiModelsFetchController) {
+        try { _aiModelsFetchController.abort(); } catch (e) {}
+        _aiModelsFetchController = null;
+    }
+    setAIModelFetchButtonLoading(false);
+}
+
+function resetFetchedAIModels() {
+    cancelPendingAIModelsFetch();
+    _aiFetchedModels = [];
+    _aiLastModelsFetchKey = '';
+    const existingGroup = document.getElementById('aiFetchedModelsGroup');
+    if (existingGroup) existingGroup.remove();
+    const filterInput = document.getElementById('aiModelFilter');
+    if (filterInput) {
+        filterInput.value = '';
+        filterInput.style.display = 'none';
+    }
+    setAIModelFetchStatus('填写 API 地址和密钥后自动拉取模型列表', 'muted');
+}
+
+function renderFetchedAIModels(preferredModel = null) {
+    const modelSelect = document.getElementById('aiModelName');
+    if (!modelSelect) return { matchedCount: 0, totalCount: _aiFetchedModels.length };
+
+    const currentModel = preferredModel !== null ? String(preferredModel || '').trim() : getCurrentAIModelValue();
+    const existingGroup = document.getElementById('aiFetchedModelsGroup');
+    if (existingGroup) existingGroup.remove();
+
+    const filterInput = document.getElementById('aiModelFilter');
+    let keyword = '';
+    if (filterInput) {
+        if (_aiFetchedModels.length > 8) {
+            filterInput.style.display = 'block';
+            keyword = (filterInput.value || '').trim().toLowerCase();
+        } else {
+            filterInput.value = '';
+            filterInput.style.display = 'none';
+        }
+    }
+
+    let matched = _aiFetchedModels;
+    if (_aiFetchedModels.length > 0) {
+        matched = keyword
+            ? _aiFetchedModels.filter(m => m.toLowerCase().includes(keyword))
+            : _aiFetchedModels;
+
+        const group = document.createElement('optgroup');
+        group.id = 'aiFetchedModelsGroup';
+        group.label = keyword
+            ? `已拉取模型 (匹配 ${matched.length} / 共 ${_aiFetchedModels.length})`
+            : `已拉取模型 (${_aiFetchedModels.length})`;
+
+        if (currentModel && _aiFetchedModels.includes(currentModel) && !matched.includes(currentModel)) {
+            const currentOpt = document.createElement('option');
+            currentOpt.value = currentModel;
+            currentOpt.textContent = `${currentModel}（当前已选）`;
+            group.appendChild(currentOpt);
+        }
+
+        if (matched.length === 0) {
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.disabled = true;
+            emptyOpt.textContent = '未找到匹配的模型';
+            group.appendChild(emptyOpt);
+        } else {
+            matched.forEach(modelId => {
+                const opt = document.createElement('option');
+                opt.value = modelId;
+                opt.textContent = modelId;
+                group.appendChild(opt);
+            });
+        }
+
+        modelSelect.insertBefore(group, modelSelect.firstChild);
+    }
+
+    setAIModelValue(currentModel);
+    return { matchedCount: matched.length, totalCount: _aiFetchedModels.length, keyword };
+}
+
+function filterAIModelOptions() {
+    const { matchedCount, totalCount, keyword } = renderFetchedAIModels();
+    if (totalCount <= 0) return;
+    if (keyword) {
+        setAIModelFetchStatus(`已筛选出 ${matchedCount} / ${totalCount} 个模型`, matchedCount > 0 ? 'success' : 'warning');
+    } else {
+        setAIModelFetchStatus(`已拉取 ${totalCount} 个模型，请在下方手动选择`, 'success');
+    }
+}
+
+function _isValidHttpUrl(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    } catch (e) {
+        return false;
+    }
+}
+
+function _hasQueryApiKey(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        return Boolean((parsed.searchParams.get('key') || '').trim());
+    } catch (e) {
+        return false;
+    }
+}
+
+function scheduleAIModelsFetch({ immediate = false, silent = true } = {}) {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+
+    const enabledEl = document.getElementById('aiReplyEnabled');
+    if (enabledEl && !enabledEl.checked) {
+        return;
+    }
+
+    const baseUrlEl = document.getElementById('aiBaseUrl');
+    const apiKeyEl = document.getElementById('aiApiKey');
+    const apiTypeEl = document.getElementById('aiApiType');
+    if (!baseUrlEl || !apiKeyEl || !apiTypeEl) return;
+
+    const baseUrl = (baseUrlEl.value || '').trim();
+    const apiKey = (apiKeyEl.value || '').trim();
+    const apiType = (apiTypeEl.value || '').trim();
+
+    const urlValid = _isValidHttpUrl(baseUrl);
+    const hasCredential = Boolean(apiKey) || apiType === 'ollama' || _hasQueryApiKey(baseUrl);
+
+    if (!urlValid || !hasCredential) {
+        cancelPendingAIModelsFetch();
+        _aiLastModelsFetchKey = '';
+        if (apiType === 'ollama') {
+            setAIModelFetchStatus('填写有效的 Ollama 地址后自动拉取模型列表', 'muted');
+        } else {
+            setAIModelFetchStatus('填写 API 地址和密钥后自动拉取模型列表', 'muted');
+        }
+        return;
+    }
+
+    const requestKey = JSON.stringify([apiType, baseUrl, apiKey]);
+    if (requestKey === _aiLastModelsFetchKey || requestKey === _aiModelsFetchingKey) {
+        return;
+    }
+
+    if (immediate) {
+        fetchAIModels({ manual: false, silent });
+    } else {
+        _aiModelsFetchTimer = setTimeout(() => {
+            _aiModelsFetchTimer = null;
+            fetchAIModels({ manual: false, silent });
+        }, 700);
+    }
+}
+
+async function fetchAIModels({ manual = false, silent = false } = {}) {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+
+    const baseUrlEl = document.getElementById('aiBaseUrl');
+    const apiKeyEl = document.getElementById('aiApiKey');
+    const apiTypeEl = document.getElementById('aiApiType');
+    if (!baseUrlEl || !apiKeyEl || !apiTypeEl) return;
+
+    const baseUrl = (baseUrlEl.value || '').trim();
+    const apiKey = (apiKeyEl.value || '').trim();
+    const apiType = (apiTypeEl.value || '').trim();
+
+    if (!_isValidHttpUrl(baseUrl)) {
+        if (manual) {
+            setAIModelFetchStatus('请先填写以 http:// 或 https:// 开头的有效 API 地址', 'warning');
+            showToast('请先填写有效的 API 地址', 'warning');
+        }
+        return;
+    }
+
+    if (!apiKey && apiType !== 'ollama' && !_hasQueryApiKey(baseUrl)) {
+        if (manual) {
+            setAIModelFetchStatus('请先填写 API 密钥后再拉取模型列表', 'warning');
+            showToast('请先填写 API 密钥', 'warning');
+        }
+        return;
+    }
+
+    const requestKey = JSON.stringify([apiType, baseUrl, apiKey]);
+    if (!manual && (requestKey === _aiLastModelsFetchKey || requestKey === _aiModelsFetchingKey)) {
+        return;
+    }
+
+    if (_aiModelsFetchController) {
+        try { _aiModelsFetchController.abort(); } catch (e) {}
+    }
+    const controller = new AbortController();
+    _aiModelsFetchController = controller;
+    _aiModelsFetchingKey = requestKey;
+    const token = ++_aiModelsFetchToken;
+
+    setAIModelFetchButtonLoading(true);
+    setAIModelFetchStatus('正在拉取可用模型列表...', 'loading');
+
+    try {
+        const response = await fetch(`${apiBase}/ai-reply-models`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: JSON.stringify({
+                base_url: baseUrl,
+                api_key: apiKey,
+                api_type: apiType
+            }),
+            signal: controller.signal
+        });
+
+        let data = {};
+        try {
+            data = await response.json();
+        } catch (e) {
+            data = {};
+        }
+
+        if (token !== _aiModelsFetchToken) return;
+
+        if (!response.ok) {
+            const errMsg = data.detail || data.message || `拉取模型列表失败（HTTP ${response.status}）`;
+            _aiLastModelsFetchKey = '';
+            _aiFetchedModels = [];
+            renderFetchedAIModels();
+            setAIModelFetchStatus(errMsg, 'error');
+            if (manual && !silent) {
+                showToast(errMsg, 'warning');
+            }
+            return;
+        }
+
+        _aiLastModelsFetchKey = requestKey;
+        const filterInput = document.getElementById('aiModelFilter');
+        if (filterInput) filterInput.value = '';
+
+        if (data.supported === false) {
+            _aiFetchedModels = [];
+            renderFetchedAIModels();
+            setAIModelFetchStatus(data.message || '当前 API 类型不支持自动拉取模型列表，请手动输入', 'warning');
+            return;
+        }
+
+        _aiFetchedModels = Array.isArray(data.models) ? data.models : [];
+        renderFetchedAIModels();
+
+        if (_aiFetchedModels.length > 0) {
+            setAIModelFetchStatus(`已拉取 ${_aiFetchedModels.length} 个模型，请在下方手动选择`, 'success');
+            if (manual && !silent) {
+                showToast(`已拉取 ${_aiFetchedModels.length} 个模型`, 'success');
+            }
+        } else {
+            setAIModelFetchStatus(data.message || '接口调用成功，但未返回可用模型，可继续手动输入', 'warning');
+        }
+    } catch (error) {
+        if (error && error.name === 'AbortError') return;
+        if (token !== _aiModelsFetchToken) return;
+        _aiLastModelsFetchKey = '';
+        _aiFetchedModels = [];
+        renderFetchedAIModels();
+        const errMsg = '拉取模型列表失败，请检查网络连接或手动输入模型名称';
+        setAIModelFetchStatus(errMsg, 'error');
+        if (manual && !silent) {
+            showToast(errMsg, 'warning');
+        }
+    } finally {
+        if (token === _aiModelsFetchToken) {
+            _aiModelsFetchController = null;
+            _aiModelsFetchingKey = '';
+            setAIModelFetchButtonLoading(false);
+        }
+    }
 }
 
 // 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
@@ -7180,6 +7527,9 @@ async function configAIReply(accountId) {
     ]);
     if (loadVersion !== aiConfigLoadVersion) return;
 
+    // 重置上一个账号拉取的动态模型列表
+    resetFetchedAIModels();
+
     // 填充表单
     document.getElementById('aiConfigAccountId').value = accountId;
     document.getElementById('aiConfigAccountIdDisplay').value = accountId;
@@ -7187,21 +7537,7 @@ async function configAIReply(accountId) {
     document.getElementById('aiManualPauseEnabled').checked = !!manualPause.enabled;
     document.getElementById('aiManualPauseMinutes').value = manualPause.minutes || 10;
     // 处理模型名称
-    const modelSelect = document.getElementById('aiModelName');
-    const customModelInput = document.getElementById('customModelName');
-    const modelName = settings.model_name;
-    // 检查是否是预设模型
-    const presetModels = ['deepseek-v3.2', 'kimi-k2.5', 'qwen3-max-2026-01-23', 'qwen3.5-plus', 'gpt-4o-mini', 'gpt-4o'];
-    if (presetModels.includes(modelName)) {
-        modelSelect.value = modelName;
-        customModelInput.style.display = 'none';
-        customModelInput.value = '';
-    } else {
-        // 自定义模型
-        modelSelect.value = 'custom';
-        customModelInput.style.display = 'block';
-        customModelInput.value = modelName;
-    }
+    setAIModelValue(settings.model_name);
     document.getElementById('aiBaseUrl').value = settings.base_url;
     const normalizedApiType = settings.api_type === 'dashscope' ? '' : (settings.api_type || '');
     document.getElementById('aiApiType').value = normalizedApiType;
@@ -7226,15 +7562,27 @@ async function configAIReply(accountId) {
     const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
     _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
 
-    // 切换设置显示状态
-    toggleAIReplySettings();
+    // 切换设置显示状态（初始打开等弹窗显示后再统一拉取一次，避免重复请求）
+    toggleAIReplySettings({ triggerModelFetch: false });
     updateApiUrlPreview();
     await loadAIPresets();
     if (loadVersion !== aiConfigLoadVersion) return;
 
+    // 绑定关闭弹窗时取消未完成模型拉取的清理监听（仅绑定一次）
+    const modalEl = document.getElementById('aiReplyConfigModal');
+    if (modalEl && !_aiModelsModalCleanupBound) {
+        modalEl.addEventListener('hidden.bs.modal', cancelPendingAIModelsFetch);
+        _aiModelsModalCleanupBound = true;
+    }
+
     // 显示模态框
-    const modal = new bootstrap.Modal(document.getElementById('aiReplyConfigModal'));
+    const modal = new bootstrap.Modal(modalEl);
     modal.show();
+
+    // 若已启用且地址与密钥已就绪，打开时自动拉取模型列表（不覆盖已选模型）
+    if (settings.ai_enabled) {
+        scheduleAIModelsFetch({ immediate: true, silent: true });
+    }
 
     } catch (error) {
     console.error('获取AI回复设置失败:', error);
@@ -7304,7 +7652,7 @@ function updateApiUrlPreview() {
 }
 
 // 切换AI回复设置显示
-function toggleAIReplySettings() {
+function toggleAIReplySettings({ triggerModelFetch = true } = {}) {
     const enabled = document.getElementById('aiReplyEnabled').checked;
     const settingsDiv = document.getElementById('aiReplySettings');
     const bargainSettings = document.getElementById('bargainSettings');
@@ -7316,11 +7664,15 @@ function toggleAIReplySettings() {
     bargainSettings.style.display = 'block';
     promptSettings.style.display = 'block';
     testArea.style.display = 'block';
+    if (triggerModelFetch) {
+        scheduleAIModelsFetch({ immediate: true, silent: true });
+    }
     } else {
     settingsDiv.style.display = 'none';
     bargainSettings.style.display = 'none';
     promptSettings.style.display = 'none';
     testArea.style.display = 'none';
+    cancelPendingAIModelsFetch();
     }
 }
 
@@ -7572,25 +7924,16 @@ function loadAIPreset() {
     const preset = _aiPresets.find(p => String(p.id) === presetId);
     if (!preset) return;
 
-    // 填充模型
-    const modelSelect = document.getElementById('aiModelName');
-    const customModelInput = document.getElementById('customModelName');
-    const builtinModels = Array.from(modelSelect.options).map(o => o.value).filter(v => v && v !== 'custom');
-    if (builtinModels.includes(preset.model_name)) {
-        modelSelect.value = preset.model_name;
-        customModelInput.style.display = 'none';
-        customModelInput.value = '';
-    } else {
-        modelSelect.value = 'custom';
-        customModelInput.style.display = 'block';
-        customModelInput.value = preset.model_name;
-    }
+    // 填充预设并重新拉取对应模型列表
+    resetFetchedAIModels();
+    setAIModelValue(preset.model_name);
 
     document.getElementById('aiBaseUrl').value = preset.base_url;
     document.getElementById('aiApiKey').value = preset.api_key;
     const normalizedPresetApiType = preset.api_type === 'dashscope' ? '' : (preset.api_type || '');
     document.getElementById('aiApiType').value = normalizedPresetApiType;
     updateApiUrlPreview();
+    scheduleAIModelsFetch({ immediate: true, silent: true });
 
     showToast(`已切换到预设「${preset.preset_name}」`, 'success');
 }

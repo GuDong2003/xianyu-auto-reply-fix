@@ -411,6 +411,133 @@ class AIReplyEngineUnitTests(unittest.TestCase):
         ).fetchall()
         self.assertEqual([r[0] for r in rows], ['user'])
 
+    def test_list_models_openai_responses_and_url_normalization(self):
+        cases = [
+            ('https://api.gudong226.com/v1', 'openai_responses', 'https://api.gudong226.com/v1/models'),
+            ('https://api.gudong226.com/v1/responses', 'openai_responses', 'https://api.gudong226.com/v1/models'),
+            ('https://api.openai.com', 'openai', 'https://api.openai.com/v1/models'),
+            ('https://api.openai.com/v1/chat/completions', '', 'https://api.openai.com/v1/models'),
+            ('https://open.bigmodel.cn/api/paas/v4', '', 'https://open.bigmodel.cn/api/paas/v4/models'),
+            ('https://dashscope.aliyuncs.com/compatible-mode/v1', 'dashscope', 'https://dashscope.aliyuncs.com/compatible-mode/v1/models'),
+        ]
+        ok_resp = _mock_response(200, {
+            'data': [
+                {'id': 'gpt-5.6-luna'},
+                {'id': 'claude-sonnet-4'},
+                {'id': 'gpt-5.6-luna'},
+                {'id': ' DeepSeek-V3.2 '},
+            ],
+        })
+        for base_url, api_type, expected_url in cases:
+            with self.subTest(base_url=base_url, api_type=api_type):
+                with mock.patch('ai_reply_engine.requests.get', return_value=ok_resp) as get_mock:
+                    result = self.engine.list_models({
+                        'base_url': base_url,
+                        'api_key': 'sk-relay-secret',
+                        'api_type': api_type,
+                        'model_name': 'gemini-2.5-flash',
+                    })
+                self.assertTrue(result['supported'])
+                self.assertEqual(result['models'], ['claude-sonnet-4', 'DeepSeek-V3.2', 'gpt-5.6-luna'])
+                self.assertEqual(get_mock.call_args.args[0], expected_url)
+                self.assertEqual(get_mock.call_args.kwargs['headers']['Authorization'], 'Bearer sk-relay-secret')
+                self.assertEqual(get_mock.call_args.kwargs['timeout'], self.engine_module.DEFAULT_MODEL_LIST_TIMEOUT)
+
+    def test_list_models_anthropic_and_gemini_and_sanitization(self):
+        anthropic_resp = _mock_response(200, {
+            'data': [{'id': 'claude-sonnet-4-5'}, {'id': 'claude-3-7-sonnet'}],
+        })
+        with mock.patch('ai_reply_engine.requests.get', return_value=anthropic_resp) as get_mock:
+            res = self.engine.list_models({
+                'base_url': 'https://api.anthropic.com/v1/messages',
+                'api_key': 'sk-ant-secret',
+                'api_type': '',
+            })
+        self.assertTrue(res['supported'])
+        self.assertEqual(res['api_type'], 'anthropic')
+        self.assertEqual(res['models'], ['claude-3-7-sonnet', 'claude-sonnet-4-5'])
+        self.assertEqual(get_mock.call_args.args[0], 'https://api.anthropic.com/v1/models')
+        self.assertEqual(get_mock.call_args.kwargs['headers']['x-api-key'], 'sk-ant-secret')
+
+        gemini_resp = _mock_response(200, {
+            'models': [
+                {'name': 'models/gemini-2.5-pro', 'supportedGenerationMethods': ['generateContent']},
+                {'name': 'models/text-embedding-004', 'supportedGenerationMethods': ['embedContent']},
+                {'name': 'models/gemini-2.5-flash', 'supportedGenerationMethods': ['generateContent']},
+            ],
+        })
+        with mock.patch('ai_reply_engine.requests.get', return_value=gemini_resp) as get_mock:
+            res_gem = self.engine.list_models({
+                'base_url': 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent',
+                'api_key': 'gem-secret-999',
+                'api_type': '',
+            })
+        self.assertTrue(res_gem['supported'])
+        self.assertEqual(res_gem['api_type'], 'gemini')
+        self.assertEqual(res_gem['models'], ['gemini-2.5-flash', 'gemini-2.5-pro'])
+        self.assertEqual(
+            get_mock.call_args.args[0],
+            'https://generativelanguage.googleapis.com/v1beta/models?key=gem-secret-999',
+        )
+
+        # Gemini 报错时必须脱敏 key
+        err_resp = _mock_response(403, {'error': {'message': 'Denied for ?key=gem-secret-999'}})
+        with mock.patch('ai_reply_engine.requests.get', return_value=err_resp):
+            with self.assertRaises(self.engine_module.AIReplyGenerationError) as ctx:
+                self.engine.list_models({
+                    'base_url': 'https://generativelanguage.googleapis.com',
+                    'api_key': 'gem-secret-999',
+                    'api_type': 'gemini',
+                })
+        self.assertIn('HTTP 403', ctx.exception.user_message)
+        self.assertNotIn('gem-secret-999', ctx.exception.user_message)
+
+    def test_list_models_ollama_fallback_and_unsupported_providers(self):
+        # Ollama /v1/models 返回 404 时自动回退到 /api/tags（无需 api_key）
+        not_found = _mock_response(404, {'error': 'not found'})
+        tags_ok = _mock_response(200, {'models': [{'name': 'qwen2.5:14b'}, {'name': 'llama3.2:latest'}]})
+        with mock.patch('ai_reply_engine.requests.get', side_effect=[not_found, tags_ok]) as get_mock:
+            res = self.engine.list_models({
+                'base_url': 'http://127.0.0.1:11434/v1',
+                'api_key': '',
+                'api_type': 'ollama',
+            })
+        self.assertTrue(res['supported'])
+        self.assertEqual(res['models'], ['llama3.2:latest', 'qwen2.5:14b'])
+        self.assertEqual(get_mock.call_count, 2)
+        self.assertEqual(get_mock.call_args_list[0].args[0], 'http://127.0.0.1:11434/v1/models')
+        self.assertEqual(get_mock.call_args_list[1].args[0], 'http://127.0.0.1:11434/api/tags')
+
+        # Ollama 连接失败时快速失败，不再重复等待 /api/tags
+        with mock.patch(
+            'ai_reply_engine.requests.get',
+            side_effect=self.engine_module.requests.exceptions.ConnectionError('refused'),
+        ) as get_mock:
+            with self.assertRaises(self.engine_module.AIReplyGenerationError):
+                self.engine.list_models({
+                    'base_url': 'http://127.0.0.1:11434',
+                    'api_key': '',
+                    'api_type': 'ollama',
+                })
+        self.assertEqual(get_mock.call_count, 1)
+
+        # Azure OpenAI 与 DashScope /apps/ 模式返回 supported=False 友好提示
+        azure_res = self.engine.list_models({
+            'base_url': 'https://demo.openai.azure.com/openai/deployments/gpt4',
+            'api_key': 'az-key',
+            'api_type': 'azure_openai',
+        })
+        self.assertFalse(azure_res['supported'])
+        self.assertEqual(azure_res['models'], [])
+
+        dashscope_app_res = self.engine.list_models({
+            'base_url': 'https://dashscope.aliyuncs.com/api/v1/apps/app-123/completion',
+            'api_key': 'ds-key',
+            'api_type': '',
+        })
+        self.assertFalse(dashscope_app_res['supported'])
+        self.assertEqual(dashscope_app_res['models'], [])
+
 
 class AIReplyTestEndpointTests(unittest.TestCase):
     @classmethod
@@ -599,6 +726,60 @@ class AIReplyTestEndpointTests(unittest.TestCase):
             'settings': 'invalid',
         })
         self.assertEqual(resp_bad.status_code, 400)
+
+    def test_models_endpoint_success_auth_and_sanitized_errors(self):
+        # 1) 未登录拒绝访问
+        resp_unauth = self.client.post('/ai-reply-models', json={
+            'base_url': 'https://api.gudong226.com/v1',
+            'api_key': 'sk-test-models-secret',
+            'api_type': 'openai_responses',
+        })
+        self.assertEqual(resp_unauth.status_code, 401)
+
+        # 2) 正常代理拉取模型列表
+        ok_resp = _mock_response(200, {
+            'data': [{'id': 'gpt-5.6-luna'}, {'id': 'gpt-4.1'}],
+        })
+        with mock.patch('ai_reply_engine.requests.get', return_value=ok_resp) as get_mock:
+            resp_ok = self.client.post('/ai-reply-models', headers=self.headers(), json={
+                'base_url': 'https://api.gudong226.com/v1',
+                'api_key': 'sk-test-models-secret',
+                'api_type': 'openai_responses',
+            })
+        self.assertEqual(resp_ok.status_code, 200)
+        body = resp_ok.json()
+        self.assertTrue(body['supported'])
+        self.assertEqual(body['models'], ['gpt-4.1', 'gpt-5.6-luna'])
+        self.assertEqual(get_mock.call_args.args[0], 'https://api.gudong226.com/v1/models')
+
+        # 3) 不支持拉取的供应商返回 200 + supported=False
+        resp_azure = self.client.post('/ai-reply-models', headers=self.headers(), json={
+            'base_url': 'https://demo.openai.azure.com/openai/deployments/gpt4',
+            'api_key': 'sk-az',
+            'api_type': 'azure_openai',
+        })
+        self.assertEqual(resp_azure.status_code, 200)
+        self.assertFalse(resp_azure.json()['supported'])
+
+        # 4) 上游鉴权失败透传 400 并脱敏密钥
+        err_resp = _mock_response(401, {'error': {'message': 'Invalid key sk-test-models-secret'}})
+        with mock.patch('ai_reply_engine.requests.get', return_value=err_resp):
+            resp_err = self.client.post('/ai-reply-models', headers=self.headers(), json={
+                'base_url': 'https://api.gudong226.com/v1',
+                'api_key': 'sk-test-models-secret',
+                'api_type': 'openai',
+            })
+        self.assertEqual(resp_err.status_code, 400)
+        self.assertIn('HTTP 401', resp_err.json()['detail'])
+        self.assertNotIn('sk-test-models-secret', resp_err.json()['detail'])
+
+        # 5) 无效 URL 返回 400
+        resp_invalid = self.client.post('/ai-reply-models', headers=self.headers(), json={
+            'base_url': 'not-a-url',
+            'api_key': 'sk-test',
+            'api_type': 'openai',
+        })
+        self.assertEqual(resp_invalid.status_code, 400)
 
 
 if __name__ == '__main__':

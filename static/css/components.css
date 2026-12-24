@@ -703,12 +703,18 @@
   }
 
   /* 移动端商品表格优化 */
-  #itemsTableBody .btn-group {
+  #itemsTableBody .btn-group,
+  #itemReplaysTableBody .btn-group {
     flex-direction: row;
+    gap: 4px;
   }
 
-  #itemsTableBody .btn-group .btn {
-    padding: 0.2rem 0.4rem;
+  #itemsTableBody .btn-group .btn,
+  #itemReplaysTableBody .btn-group .btn {
+    width: 28px;
+    height: 28px;
+    padding: 0;
+    margin: 0 !important;
     font-size: 0.75rem;
   }
 }

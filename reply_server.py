@@ -1639,15 +1639,62 @@ async def health_check():
         }
 
 
+def _get_login_page_public_config() -> Dict[str, bool]:
+    """获取登录页首屏公开开关配置，供服务端直出避免刷新闪现。"""
+    from db_manager import db_manager
+
+    try:
+        reg_str = db_manager.get_system_setting('registration_enabled')
+        registration_enabled = is_registration_enabled(reg_str)
+    except Exception as e:
+        logger.error(f"获取注册状态失败: {e}")
+        registration_enabled = not is_registration_forced_disabled()
+
+    try:
+        info_str = db_manager.get_system_setting('show_default_login_info')
+        show_default_login_info = is_show_login_info_enabled(info_str)
+    except Exception as e:
+        logger.error(f"获取登录信息显示状态失败: {e}")
+        show_default_login_info = not is_show_login_info_forced_disabled()
+
+    try:
+        captcha_str = db_manager.get_system_setting('login_captcha_enabled')
+        login_captcha_enabled = captcha_str == 'true' if captcha_str is not None else True
+    except Exception as e:
+        logger.error(f"获取登录验证码设置失败: {e}")
+        login_captcha_enabled = True
+
+    return {
+        'loginCaptchaEnabled': bool(login_captcha_enabled),
+        'showDefaultLoginInfo': bool(show_default_login_info),
+        'registrationEnabled': bool(registration_enabled),
+    }
+
+
+def _render_login_page_response() -> HTMLResponse:
+    login_path = os.path.join(static_dir, 'login.html')
+    if not os.path.exists(login_path):
+        return HTMLResponse('<h3>Login page not found</h3>')
+
+    with open(login_path, 'r', encoding='utf-8') as f:
+        html = f.read()
+
+    config_payload = json.dumps(_get_login_page_public_config(), ensure_ascii=False)
+    config_script = f'<script>window.__LOGIN_CONFIG__ = {config_payload};</script>'
+    placeholder = '<!-- __LOGIN_CONFIG_SCRIPT__ -->'
+    if placeholder in html:
+        html = html.replace(placeholder, config_script, 1)
+
+    return HTMLResponse(
+        html,
+        headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+    )
+
+
 # 重定向根路径到登录页面
 @app.get('/', response_class=HTMLResponse)
 async def root():
-    login_path = os.path.join(static_dir, 'login.html')
-    if os.path.exists(login_path):
-        with open(login_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
-    else:
-        return HTMLResponse('<h3>Login page not found</h3>')
+    return _render_login_page_response()
 
 
 # ========================= 验证码API =========================
@@ -1726,12 +1773,7 @@ async def check_captcha_required(request: Request):
 # 登录页面路由
 @app.get('/login.html', response_class=HTMLResponse)
 async def login_page():
-    login_path = os.path.join(static_dir, 'login.html')
-    if os.path.exists(login_path):
-        with open(login_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
-    else:
-        return HTMLResponse('<h3>Login page not found</h3>')
+    return _render_login_page_response()
 
 
 # 注册页面路由

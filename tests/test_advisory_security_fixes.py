@@ -713,6 +713,36 @@ console.log('NODE_XSS_CHECK_OK');
             self.assertIsNone(yifan_acc_res)
             session_cls.assert_not_called()
 
+    def test_login_page_injects_initial_config_and_hides_disabled_sections_by_default(self):
+        self.db.set_system_setting('login_captcha_enabled', 'false')
+        self.db.set_system_setting('show_default_login_info', 'false')
+        self.db.set_system_setting('registration_enabled', 'false')
+
+        for path in ('/', '/login.html'):
+            resp = self.client.get(path)
+            self.assertEqual(resp.status_code, 200)
+            self.assertIn('no-store', resp.headers.get('cache-control', ''))
+            self.assertIn(
+                'window.__LOGIN_CONFIG__ = {"loginCaptchaEnabled": false, "showDefaultLoginInfo": false, "registrationEnabled": false};',
+                resp.text,
+            )
+            self.assertNotIn('<!-- __LOGIN_CONFIG_SCRIPT__ -->', resp.text)
+            self.assertIn('#defaultLoginInfo {\n      display: none;', resp.text)
+
+        self.db.set_system_setting('login_captcha_enabled', 'true')
+        self.db.set_system_setting('show_default_login_info', 'true')
+        self.db.set_system_setting('registration_enabled', 'true')
+        with mock.patch.dict(os.environ, {
+            'USER_REGISTRATION_ENABLED': 'true',
+            'SHOW_DEFAULT_LOGIN_INFO': 'true',
+        }, clear=False):
+            resp_enabled = self.client.get('/login.html')
+            self.assertEqual(resp_enabled.status_code, 200)
+            self.assertIn(
+                'window.__LOGIN_CONFIG__ = {"loginCaptchaEnabled": true, "showDefaultLoginInfo": true, "registrationEnabled": true};',
+                resp_enabled.text,
+            )
+
 
 if __name__ == '__main__':
     unittest.main()

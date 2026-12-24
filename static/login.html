@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>登录 - 闲鱼管理系统</title>
   <link rel="icon" type="image/png" href="/static/favicon.png">
+  <!-- __LOGIN_CONFIG_SCRIPT__ -->
   <script>
     (function() {
       var cachedColor = localStorage.getItem('themeColor');
@@ -20,6 +21,18 @@
       } else {
         document.documentElement.removeAttribute('data-theme');
         document.documentElement.setAttribute('data-bs-theme', 'light');
+      }
+      var loginConfig = window.__LOGIN_CONFIG__;
+      if (loginConfig && typeof loginConfig === 'object') {
+        if (loginConfig.loginCaptchaEnabled === true) {
+          document.documentElement.classList.add('show-login-captcha');
+        }
+        if (loginConfig.showDefaultLoginInfo === true) {
+          document.documentElement.classList.add('show-default-login-info');
+        }
+        if (loginConfig.registrationEnabled === true) {
+          document.documentElement.classList.add('show-register-section');
+        }
       }
     })();
   </script>
@@ -267,6 +280,26 @@
     [data-theme="dark"] a {
       color: color-mix(in srgb, var(--primary-color) 55%, #ffffff);
     }
+
+    #securityCaptchaSection,
+    #emailSecurityCaptchaSection,
+    #registerSection,
+    #defaultLoginInfo {
+      display: none;
+    }
+
+    html.show-login-captcha #securityCaptchaSection,
+    html.show-login-captcha #emailSecurityCaptchaSection {
+      display: block;
+    }
+
+    html.show-register-section #registerSection {
+      display: block;
+    }
+
+    html.show-default-login-info #defaultLoginInfo {
+      display: block;
+    }
   </style>
 </head>
 <body>
@@ -317,7 +350,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative; height: 38px;">
-                  <img id="securityCaptchaImage" src="" alt="安全验证码"
+                  <img id="securityCaptchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="安全验证码"
                        style="width: 100%; height: 100%; border: 1px solid #ddd; border-radius: 5px; cursor: pointer; object-fit: contain; background: #f8f9fa;"
                        onclick="refreshSecurityCaptcha()" title="点击刷新验证码">
                   <div id="securityCaptchaLoading" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -353,7 +386,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative; height: 38px;">
-                  <img id="emailSecurityCaptchaImage" src="" alt="安全验证码"
+                  <img id="emailSecurityCaptchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="安全验证码"
                        style="width: 100%; height: 100%; border: 1px solid #ddd; border-radius: 5px; cursor: pointer; object-fit: contain; background: #f8f9fa;"
                        onclick="refreshEmailSecurityCaptcha()" title="点击刷新验证码">
                   <div id="emailSecurityCaptchaLoading" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -384,7 +417,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative;">
-                  <img id="captchaImage" src="" alt="图形验证码"
+                  <img id="captchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="图形验证码"
                        style="width: 100%; height: 38px; border: 1px solid #ddd; border-radius: 5px; cursor: pointer;"
                        onclick="refreshCaptcha()">
                   <div id="captchaLoading" class="text-center" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -467,39 +500,40 @@
     const loginText = document.getElementById('loginText');
 
     // 安全验证码相关变量
+    const preloadedLoginConfig = (window.__LOGIN_CONFIG__ && typeof window.__LOGIN_CONFIG__ === 'object')
+      ? window.__LOGIN_CONFIG__
+      : null;
     let securityCaptchaId = null;
     let emailSecurityCaptchaId = null;
-    let securityCaptchaRequired = true;  // 默认需要验证码，会通过API检查
-    let loginCaptchaEnabled = true;  // 登录验证码是否启用
+    let securityCaptchaRequired = preloadedLoginConfig ? Boolean(preloadedLoginConfig.loginCaptchaEnabled) : false;
+    let loginCaptchaEnabled = preloadedLoginConfig ? Boolean(preloadedLoginConfig.loginCaptchaEnabled) : false;
+
+    function applyLoginCaptchaVisibility(enabled) {
+      document.documentElement.classList.toggle('show-login-captcha', Boolean(enabled));
+    }
+
+    function applyRegistrationVisibility(enabled) {
+      document.documentElement.classList.toggle('show-register-section', Boolean(enabled));
+    }
+
+    function applyDefaultLoginInfoVisibility(enabled) {
+      document.documentElement.classList.toggle('show-default-login-info', Boolean(enabled));
+    }
 
     // 检查登录验证码是否启用
     async function checkLoginCaptchaEnabled() {
       try {
         const response = await fetch('/api/login-captcha-enabled');
         const result = await response.json();
-        loginCaptchaEnabled = result.enabled;
-        securityCaptchaRequired = result.enabled;
-
-        // 根据设置显示或隐藏验证码区域
-        const securityCaptchaSection = document.getElementById('securityCaptchaSection');
-        const emailSecurityCaptchaSection = document.getElementById('emailSecurityCaptchaSection');
-
-        if (!loginCaptchaEnabled) {
-          if (securityCaptchaSection) securityCaptchaSection.style.display = 'none';
-          if (emailSecurityCaptchaSection) emailSecurityCaptchaSection.style.display = 'none';
-        } else {
-          // 根据当前登录方式显示验证码
-          const loginType = document.querySelector('input[name="loginType"]:checked')?.value;
-          if (loginType === 'username' && securityCaptchaSection) {
-            securityCaptchaSection.style.display = 'block';
-          } else if (loginType === 'email-password' && emailSecurityCaptchaSection) {
-            emailSecurityCaptchaSection.style.display = 'block';
-          }
-        }
-
+        loginCaptchaEnabled = Boolean(result.enabled);
+        securityCaptchaRequired = loginCaptchaEnabled;
+        applyLoginCaptchaVisibility(loginCaptchaEnabled);
         return loginCaptchaEnabled;
       } catch (error) {
         console.error('检查登录验证码状态失败:', error);
+        loginCaptchaEnabled = true;
+        securityCaptchaRequired = true;
+        applyLoginCaptchaVisibility(true);
         return true; // 出错时默认需要验证码
       }
     }
@@ -546,15 +580,14 @@
     // 显示安全验证码
     function showSecurityCaptcha() {
       const loginType = document.querySelector('input[name="loginType"]:checked').value;
-      
+      applyLoginCaptchaVisibility(true);
+
       if (loginType === 'username') {
-        document.getElementById('securityCaptchaSection').style.display = 'block';
         loadSecurityCaptcha();
       } else if (loginType === 'email-password') {
-        document.getElementById('emailSecurityCaptchaSection').style.display = 'block';
         loadEmailSecurityCaptcha();
       }
-      
+
       securityCaptchaRequired = true;
     }
     
@@ -826,25 +859,16 @@
       });
 
       // 显示对应表单并加载验证码（仅在验证码启用时）
+      applyLoginCaptchaVisibility(loginCaptchaEnabled);
       if (loginType === 'username') {
         document.getElementById('usernameLoginForm').style.display = 'block';
-        // 根据验证码设置显示/隐藏验证码区域
-        const securityCaptchaSection = document.getElementById('securityCaptchaSection');
         if (loginCaptchaEnabled) {
-          securityCaptchaSection.style.display = 'block';
           loadSecurityCaptcha();
-        } else {
-          securityCaptchaSection.style.display = 'none';
         }
       } else if (loginType === 'email-password') {
         document.getElementById('emailPasswordLoginForm').style.display = 'block';
-        // 根据验证码设置显示/隐藏验证码区域
-        const emailSecurityCaptchaSection = document.getElementById('emailSecurityCaptchaSection');
         if (loginCaptchaEnabled) {
-          emailSecurityCaptchaSection.style.display = 'block';
           loadEmailSecurityCaptcha();
-        } else {
-          emailSecurityCaptchaSection.style.display = 'none';
         }
       } else if (loginType === 'email-code') {
         document.getElementById('emailCodeLoginForm').style.display = 'block';
@@ -1042,14 +1066,10 @@
         const response = await fetch('/registration-status');
         if (response.ok) {
           const data = await response.json();
-          const registerSection = document.getElementById('registerSection');
-          if (registerSection) {
-            registerSection.style.display = data.enabled ? 'block' : 'none';
-          }
+          applyRegistrationVisibility(data.enabled);
         }
       } catch (error) {
         console.error('检查注册状态失败:', error);
-        // 出错时默认显示注册链接
       }
     }
 
@@ -1058,17 +1078,10 @@
       try {
         const response = await fetch('/login-info-status');
         const result = await response.json();
-
-        const defaultLoginInfo = document.getElementById('defaultLoginInfo');
-        if (result.enabled) {
-          defaultLoginInfo.style.display = 'block';
-        } else {
-          defaultLoginInfo.style.display = 'none';
-        }
+        applyDefaultLoginInfoVisibility(result.enabled);
       } catch (error) {
         console.error('检查登录信息显示状态失败:', error);
-        // 出错时默认显示
-        document.getElementById('defaultLoginInfo').style.display = 'block';
+        applyDefaultLoginInfoVisibility(false);
       }
     }
 
@@ -1108,14 +1121,16 @@
         });
       }
 
-      // 检查注册状态
-      checkRegistrationStatus();
-
-      // 检查默认登录信息显示状态
-      checkLoginInfoStatus();
-
-      // 检查登录验证码是否启用
-      await checkLoginCaptchaEnabled();
+      if (preloadedLoginConfig) {
+        applyRegistrationVisibility(preloadedLoginConfig.registrationEnabled);
+        applyDefaultLoginInfoVisibility(preloadedLoginConfig.showDefaultLoginInfo);
+        applyLoginCaptchaVisibility(preloadedLoginConfig.loginCaptchaEnabled);
+      } else {
+        // 直接访问静态文件路径时回退到异步查询
+        checkRegistrationStatus();
+        checkLoginInfoStatus();
+        await checkLoginCaptchaEnabled();
+      }
 
       // 如果验证码启用，加载登录验证码（用户名登录是默认选中的）
       if (loginCaptchaEnabled) {

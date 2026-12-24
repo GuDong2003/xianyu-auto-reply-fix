@@ -25,10 +25,24 @@
 
 .keyword-header .account-badge {
   background: rgba(255, 255, 255, 0.2);
-  padding: 0.5rem 1rem;
+  padding: 0.4rem 0.9rem;
   border-radius: 20px;
   font-size: 0.875rem;
   font-weight: 500;
+}
+
+.keyword-header .btn-outline-success,
+.keyword-header .btn-outline-primary {
+  background: rgba(255, 255, 255, 0.15);
+  border: 1px solid rgba(255, 255, 255, 0.36);
+  color: #ffffff;
+}
+
+.keyword-header .btn-outline-success:hover,
+.keyword-header .btn-outline-primary:hover {
+  background: rgba(255, 255, 255, 0.28);
+  border-color: rgba(255, 255, 255, 0.58);
+  color: #ffffff;
 }
 
 .keyword-input-area {
@@ -777,6 +791,12 @@
 
 [data-theme="dark"] .edit-btn:hover {
   background: var(--border-color);
+}
+
+[data-theme="dark"] .edit-btn-disabled,
+[data-theme="dark"] .edit-btn-disabled:hover {
+  background: rgba(51, 65, 85, 0.45) !important;
+  color: var(--text-secondary) !important;
 }
 
 [data-theme="dark"] .delete-btn {

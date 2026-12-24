@@ -672,7 +672,7 @@
   min-height: 38px;
   padding-top: 0.42rem;
   padding-bottom: 0.42rem;
-  background: rgba(255, 255, 255, 0.96);
+  background-color: rgba(255, 255, 255, 0.96);
 }
 
 .risk-filter-action {
@@ -934,8 +934,9 @@
   border-top-color: rgba(148, 163, 184, 0.12);
 }
 
-[data-theme="dark"] .risk-filter-field .form-select {
-  background: rgba(15, 23, 42, 0.68);
+[data-theme="dark"] .risk-filter-field .form-select,
+[data-theme="dark"] .risk-filter-field .form-control {
+  background-color: rgba(15, 23, 42, 0.68);
 }
 
 [data-theme="dark"] .risk-log-filter-badges .filter-badge-neutral {

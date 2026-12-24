@@ -177,6 +177,14 @@
     margin-left: 0;
   }
 
+  .content-header {
+    padding: 1rem 1rem 1rem 3.75rem;
+  }
+
+  .content-body {
+    padding: 1rem;
+  }
+
   .mobile-toggle {
     display: block !important;
   }
@@ -199,6 +207,12 @@
 /* 侧边栏折叠样式 */
 .sidebar.collapsed {
   width: 70px;
+}
+
+.sidebar.collapsed .sidebar-header {
+  flex-direction: column;
+  gap: 0.65rem;
+  padding: 1rem 0.5rem;
 }
 
 .sidebar.collapsed .sidebar-brand span,
@@ -248,6 +262,12 @@
 /* 折叠状态下的主内容区域 */
 body.sidebar-collapsed .main-content {
   margin-left: 70px;
+}
+
+@media (max-width: 768px) {
+  body.sidebar-collapsed .main-content {
+    margin-left: 0;
+  }
 }
 
 /* 侧边栏底部折叠按钮 */
@@ -349,7 +369,7 @@ body.sidebar-collapsed .main-content {
 }
 
 .chat-account-item:hover {
-  background: var(--bg-secondary);
+  background: var(--surface-hover);
 }
 
 .chat-account-item.active {
@@ -442,7 +462,7 @@ body.sidebar-collapsed .main-content {
 }
 
 .chat-session-item:hover {
-  background: var(--bg-secondary);
+  background: var(--surface-hover);
 }
 
 .chat-session-item.active {
@@ -454,7 +474,7 @@ body.sidebar-collapsed .main-content {
   width: 36px;
   height: 36px;
   border-radius: 50%;
-  background: var(--bg-secondary);
+  background: var(--surface-subtle);
   display: flex;
   align-items: center;
   justify-content: center;
@@ -694,6 +714,7 @@ body.sidebar-collapsed .main-content {
 
 .kw-row .btn {
   font-size: 11px;
+  min-height: 0;
   padding: 2px 6px;
 }
 
@@ -815,7 +836,7 @@ body.sidebar-collapsed .main-content {
 }
 
 .chat-date-divider span {
-  background: var(--bg-secondary);
+  background: var(--surface-subtle);
   padding: 2px 12px;
   border-radius: 10px;
 }
@@ -863,6 +884,34 @@ body.sidebar-collapsed .main-content {
 [data-theme="dark"] .chat-msg-source {
   background: rgba(99, 102, 241, 0.18);
   color: #c7d2fe;
+}
+
+[data-theme="dark"] .chat-account-status.online {
+  color: #4ade80;
+}
+
+[data-theme="dark"] .chat-account-status.pending {
+  color: #fbbf24;
+}
+
+[data-theme="dark"] .chat-session-source {
+  color: #5eead4;
+  background: rgba(20, 184, 166, 0.22);
+}
+
+[data-theme="dark"] .chat-session-tag.empty-history {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.22);
+}
+
+[data-theme="dark"] .chat-session-tag.unrenderable-history {
+  color: #5eead4;
+  background: rgba(20, 184, 166, 0.22);
+}
+
+[data-theme="dark"] .chat-session-tag.candidate-only {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.22);
 }
 
 @media (max-width: 992px) {

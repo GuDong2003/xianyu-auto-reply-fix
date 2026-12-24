@@ -361,8 +361,10 @@ function applyDarkMode(mode) {
 
     if (shouldBeDark) {
         html.setAttribute('data-theme', 'dark');
+        html.setAttribute('data-bs-theme', 'dark');
     } else {
         html.removeAttribute('data-theme');
+        html.setAttribute('data-bs-theme', 'light');
     }
 
     updateDarkModeIcon(mode);
@@ -23132,7 +23134,7 @@ async function showUpdateInfo(newVersion) {
     // 构建更新内容列表
     let updateList = '';
     if (updateInfo.updates && updateInfo.updates.length > 0) {
-        updateList = updateInfo.updates.map(item => `<li style="color: #333; margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
+        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
     }
     
     // 构建安装方式区域
@@ -23144,7 +23146,7 @@ async function showUpdateInfo(newVersion) {
             // 如果有步骤说明（如Docker安装）
             if (method.steps && method.steps.length > 0) {
                 content = `
-                    <div style="background: #2d3748; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
+                    <div style="background: #1e293b; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
                         ${method.steps.map(step => `<div style="margin-bottom: 6px;">${step}</div>`).join('')}
                     </div>
                 `;
@@ -23165,12 +23167,12 @@ async function showUpdateInfo(newVersion) {
             }
             
             return `
-                <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid #e0e0e0;">
+                <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-color);">
                     <div class="d-flex align-items-center justify-content-between" style="background: #5a67d8; color: #fff; padding: 8px 12px;">
                         <span style="font-size: 14px; font-weight: 600;"><i class="bi ${method.icon || 'bi-box'} me-1"></i>${method.name}</span>
                         ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${method.description}</small>` : ''}
                     </div>
-                    <div style="background: #fff; padding: 12px;">${content}</div>
+                    <div style="background: var(--card-bg); color: var(--text-color); padding: 12px;">${content}</div>
                 </div>
             `;
         }).join('');
@@ -23212,46 +23214,46 @@ async function showUpdateInfo(newVersion) {
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
                     <!-- 内容 -->
-                    <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                         <!-- 版本对比 -->
-                        <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                        <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                             <div class="text-center">
-                                <div style="color: #666; font-size: 14px; margin-bottom: 4px;">当前</div>
+                                <div style="color: var(--text-secondary); font-size: 14px; margin-bottom: 4px;">当前</div>
                                 <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${LOCAL_VERSION}</span></div>
                             </div>
                             <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
                             <div class="text-center">
-                                <div style="color: #28a745; font-size: 14px; margin-bottom: 4px;">最新</div>
+                                <div style="color: var(--success-color); font-size: 14px; margin-bottom: 4px;">最新</div>
                                 <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${updateInfo.version}</span></div>
                             </div>
-                            ${updateInfo.releaseDate ? `<span style="color: #888; font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
+                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
                         </div>
                         
                         <!-- 版本简介 -->
                         ${updateInfo.description ? `
-                        <div class="rounded-3 p-3 mb-3" style="background: linear-gradient(135deg, #e3f2fd, #bbdefb); color: #1565c0; font-size: 15px; line-height: 1.5;">
+                        <div class="alert alert-info rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
                             <i class="bi bi-info-circle me-2"></i>${updateInfo.description}
                         </div>
                         ` : ''}
                         
                         <!-- 更新内容 -->
                         <div class="mb-3">
-                            <div class="mb-2" style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-list-check me-2"></i>更新内容</div>
-                            <div class="rounded-3 p-3" style="max-height: 180px; overflow-y: auto; background: #fff; border: 1px solid #e8ecf0; box-shadow: inset 0 1px 3px rgba(0,0,0,0.04);">
-                                ${updateList ? `<ul class="list-unstyled mb-0">${updateList}</ul>` : '<span style="color: #999; font-size: 15px;">暂无</span>'}
+                            <div class="mb-2" style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-list-check me-2"></i>更新内容</div>
+                            <div class="rounded-3 p-3" style="max-height: 180px; overflow-y: auto; background: var(--card-bg); border: 1px solid var(--border-color);">
+                                ${updateList ? `<ul class="list-unstyled mb-0">${updateList}</ul>` : '<span style="color: var(--text-secondary); font-size: 15px;">暂无</span>'}
                             </div>
                         </div>
                         
                         <!-- 重要提示 -->
                         ${updateInfo.notice ? `
-                        <div class="rounded-3 p-3 mb-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 15px; line-height: 1.5;">
+                        <div class="alert alert-warning rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
                             <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${updateInfo.notice}
                         </div>
                         ` : ''}
                         
                         <!-- 安装方式 -->
                         ${installSection ? `
-                        <div class="mb-2" style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-download me-2"></i>安装/升级方式</div>
+                        <div class="mb-2" style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-download me-2"></i>安装/升级方式</div>
                         ${installSection}
                         ` : ''}
                         
@@ -23260,8 +23262,8 @@ async function showUpdateInfo(newVersion) {
                         ${altDownloadSection}
                     </div>
                     <!-- 底部 -->
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
                             <i class="bi bi-x-lg me-1"></i>稍后再说
                         </button>
                         <button type="button" class="btn" id="hotUpdateBtn" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" onclick="performHotUpdate()">
@@ -23399,14 +23401,14 @@ async function showBenefitsModal() {
         
         // 构建权益列表
         const benefitsList = benefitsData.benefits.map(benefit => `
-            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid #e8ecf0; transition: all 0.3s ease; box-shadow: 0 2px 8px rgba(0,0,0,0.04);">
+            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-color); background: var(--card-bg); transition: all 0.3s ease; box-shadow: var(--shadow-sm);">
                 <div style="background: linear-gradient(135deg, ${benefit.color || '#667eea'}20, ${benefit.color || '#667eea'}10); padding: 16px; display: flex; align-items: center; gap: 16px;">
                     <div style="width: 50px; height: 50px; border-radius: 12px; background: ${benefit.color || '#667eea'}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
                         <i class="bi ${benefit.icon || 'bi-gift'}" style="font-size: 24px; color: #fff;"></i>
                     </div>
                     <div style="flex: 1;">
-                        <div style="font-size: 16px; font-weight: 600; color: #333; margin-bottom: 4px;">${benefit.name}</div>
-                        <div style="font-size: 14px; color: #666;">${benefit.description || ''}</div>
+                        <div style="font-size: 16px; font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${benefit.name}</div>
+                        <div style="font-size: 14px; color: var(--text-secondary);">${benefit.description || ''}</div>
                     </div>
                     <i class="bi bi-arrow-right-circle" style="font-size: 20px; color: ${benefit.color || '#667eea'};"></i>
                 </div>
@@ -23425,9 +23427,9 @@ async function showBenefitsModal() {
                             <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                         </div>
                         <!-- 内容 -->
-                        <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #fef9f3 0%, #f8fafc 100%);">
+                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                             <!-- 提示区域 -->
-                            <div class="rounded-3 p-3 mb-4" style="background: linear-gradient(135deg, #fff8e1, #ffecb3); color: #e65100; font-size: 14px; line-height: 1.6; border: 1px dashed #ffcc80;">
+                            <div class="alert alert-warning rounded-3 p-3 mb-4" style="font-size: 14px; line-height: 1.6;">
                                 <i class="bi bi-lightbulb me-2"></i>
                                 <strong>温馨提示：</strong>以下是精选的优质权益资源，点击即可跳转查看详情。持续更新中~
                             </div>
@@ -23438,13 +23440,13 @@ async function showBenefitsModal() {
                             </div>
                             
                             <!-- 底部说明 -->
-                            <div class="text-center mt-3" style="color: #999; font-size: 13px;">
+                            <div class="text-center mt-3" style="color: var(--text-secondary); font-size: 13px;">
                                 <i class="bi bi-info-circle me-1"></i>
                                 以上权益由系统推荐，如有问题请联系管理员
                             </div>
                         </div>
                         <!-- 底部 -->
-                        <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
+                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
                             <button type="button" class="btn" style="background: linear-gradient(135deg, #667eea, #764ba2); color: #fff; border: none; font-size: 15px; padding: 10px 24px; border-radius: 8px;" data-bs-dismiss="modal">
                                 <i class="bi bi-x-lg me-1"></i>关闭
                             </button>
@@ -23766,8 +23768,8 @@ async function showVersionInfo(version) {
     if (versionInfo?.versionHistory && versionInfo.versionHistory.length > 0) {
         versionHistoryHtml = versionInfo.versionHistory.map((item, index) => {
             const isLatest = index === 0;
-            const bgClass = isLatest ? 'background: linear-gradient(135deg, #e8f5e9, #c8e6c9);' : 'background: #f8f9fa;';
-            const borderColor = isLatest ? 'border-left: 4px solid #28a745;' : 'border-left: 4px solid #dee2e6;';
+            const bgClass = isLatest ? 'background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg));' : 'background: var(--surface-subtle);';
+            const borderColor = isLatest ? 'border-left: 4px solid var(--success-color);' : 'border-left: 4px solid var(--border-color);';
             const badgeStyle = isLatest ? 'background: linear-gradient(135deg, #28a745, #20c997); color: #fff;' : 'background: #6c757d; color: #fff;';
             
             return `
@@ -23777,9 +23779,9 @@ async function showVersionInfo(version) {
                             <span class="badge me-2" style="${badgeStyle} font-size: 14px; padding: 6px 12px;">${item.version}</span>
                             ${isLatest ? '<span class="badge bg-success" style="font-size: 12px;">最新</span>' : ''}
                         </div>
-                        ${item.date ? `<small style="color: #888; font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${item.date}</small>` : ''}
+                        ${item.date ? `<small style="color: var(--text-secondary); font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${item.date}</small>` : ''}
                     </div>
-                    <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: #444;">
+                    <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: var(--text-color);">
                         ${item.updates.map(u => `<li>${u}</li>`).join('')}
                     </ul>
                 </div>
@@ -23788,14 +23790,14 @@ async function showVersionInfo(version) {
     } else {
         // 兜底：使用默认的版本历史
         versionHistoryHtml = `
-            <div class="mb-3 p-3 rounded-3" style="background: linear-gradient(135deg, #e8f5e9, #c8e6c9); border-left: 4px solid #28a745;">
+            <div class="mb-3 p-3 rounded-3" style="background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg)); border-left: 4px solid var(--success-color);">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                     <div>
                         <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${version}</span>
                         <span class="badge bg-success" style="font-size: 12px;">当前</span>
                     </div>
                 </div>
-                <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: #444;">
+                <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: var(--text-color);">
                     <li>当前使用的版本</li>
                 </ul>
             </div>
@@ -23812,20 +23814,20 @@ async function showVersionInfo(version) {
                         </h5>
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
-                    <div class="modal-body py-4" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%); max-height: 70vh;">
+                    <div class="modal-body py-4" style="background: var(--bg-color); color: var(--text-color); max-height: 70vh;">
                         <!-- 当前版本 -->
                         <div class="mb-4">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
-                            <div class="p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                                <h4 class="mb-0" style="color: #5a67d8; font-size: 24px;">${version}</h4>
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
+                            <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${version}</h4>
                             </div>
                         </div>
                         
                         <!-- 版本介绍 -->
                         <div class="mb-4">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-star me-2"></i>版本介绍</h6>
-                            <div class="p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                                <div style="font-size: 15px; line-height: 1.7; color: #555;">
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-star me-2"></i>版本介绍</h6>
+                            <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                                <div style="font-size: 15px; line-height: 1.7; color: var(--text-color);">
                                     <i class="bi bi-check-circle-fill text-success me-2"></i>
                                     <strong>说明</strong>：${intro}
                                 </div>
@@ -23834,22 +23836,22 @@ async function showVersionInfo(version) {
                         
                         <!-- 更新日志 -->
                         <div class="mb-3">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-clock-history me-2"></i>更新日志</h6>
-                            <div class="rounded-3 p-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06); max-height: 350px; overflow-y: auto;">
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-clock-history me-2"></i>更新日志</h6>
+                            <div class="rounded-3 p-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm); max-height: 350px; overflow-y: auto;">
                                 ${versionHistoryHtml}
                             </div>
                         </div>
                         
                         <!-- 页脚 -->
                         <div class="text-center mt-4">
-                            <small style="color: #888; font-size: 14px;">
+                            <small style="color: var(--text-secondary); font-size: 14px;">
                                 <i class="bi bi-github me-1"></i>
                                 闲鱼管理系统 | 让店铺管理更轻松
                             </small>
                         </div>
                     </div>
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #6c757d; color: #fff; font-size: 15px; padding: 8px 24px;" data-bs-dismiss="modal">关闭</button>
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn btn-secondary" style="font-size: 15px; padding: 8px 24px;" data-bs-dismiss="modal">关闭</button>
                     </div>
                 </div>
             </div>
@@ -24054,10 +24056,10 @@ async function showHotUpdateConfirmDialog(updateInfo) {
         const deletedCount = updateInfo.deleted_files_count || 0;
         const deleteSection = deletedCount > 0 ? `
                             <div class="mb-3">
-                                <div style="color: #444; font-size: 14px; font-weight: 600; margin-bottom: 8px;">
+                                <div style="color: var(--text-color); font-size: 14px; font-weight: 600; margin-bottom: 8px;">
                                     <i class="bi bi-trash me-1"></i>将删除以下旧文件：
                                 </div>
-                                <div style="max-height: 120px; overflow-y: auto; background: #fff3f3; border-radius: 8px; padding: 12px; border: 1px solid #f5c2c7;">
+                                <div class="alert alert-danger mb-0" style="max-height: 120px; overflow-y: auto; border-radius: 8px; padding: 12px;">
                                     <ul class="list-unstyled mb-0" style="font-size: 13px;">
                                         ${deletedFilesInfo}
                                     </ul>
@@ -24075,56 +24077,56 @@ async function showHotUpdateConfirmDialog(updateInfo) {
                             </h5>
                             <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                         </div>
-                        <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #f0fff4 0%, #f8fafc 100%);">
-                            <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
+                            <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div>
-                                    <div style="color: #666; font-size: 14px;">当前版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: #6c757d;">${updateInfo.current_version}</div>
+                                    <div style="color: var(--text-secondary); font-size: 14px;">当前版本</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${updateInfo.current_version}</div>
                                 </div>
-                                <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
+                                <i class="bi bi-arrow-right" style="color: var(--success-color); font-size: 1.5rem;"></i>
                                 <div>
-                                    <div style="color: #28a745; font-size: 14px;">目标版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: #28a745;">${updateInfo.new_version}</div>
+                                    <div style="color: var(--success-color); font-size: 14px;">目标版本</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${updateInfo.new_version}</div>
                                 </div>
                             </div>
                             
-                            <div class="mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                            <div class="mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div class="d-flex justify-content-between align-items-center mb-2">
-                                    <span style="color: #666;"><i class="bi bi-files me-1"></i>更新文件数</span>
-                                    <span style="font-weight: 600; color: #333;">${updateInfo.files_count} 个</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-files me-1"></i>更新文件数</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${updateInfo.files_count} 个</span>
                                 </div>
                                 <div class="d-flex justify-content-between align-items-center mb-2">
-                                    <span style="color: #666;"><i class="bi bi-trash me-1"></i>删除旧文件数</span>
-                                    <span style="font-weight: 600; color: #333;">${deletedCount} 个</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-trash me-1"></i>删除旧文件数</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${deletedCount} 个</span>
                                 </div>
                                 <div class="d-flex justify-content-between align-items-center">
-                                    <span style="color: #666;"><i class="bi bi-hdd me-1"></i>下载大小</span>
-                                    <span style="font-weight: 600; color: #333;">${totalSizeKB} KB</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-hdd me-1"></i>下载大小</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${totalSizeKB} KB</span>
                                 </div>
                             </div>
                             
                             <div class="mb-3">
-                                <div style="color: #444; font-size: 14px; font-weight: 600; margin-bottom: 8px;">
+                                <div style="color: var(--text-color); font-size: 14px; font-weight: 600; margin-bottom: 8px;">
                                     <i class="bi bi-list-check me-1"></i>将更新以下文件：
                                 </div>
-                                <div style="max-height: 150px; overflow-y: auto; background: #f8f9fa; border-radius: 8px; padding: 12px;">
-                                    <ul class="list-unstyled mb-0" style="font-size: 13px;">
+                                <div style="max-height: 150px; overflow-y: auto; background: var(--surface-subtle); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;">
+                                    <ul class="list-unstyled mb-0" style="font-size: 13px; color: var(--text-color);">
                                         ${filesInfo}
                                     </ul>
                                 </div>
                             </div>
                             ${deleteSection}
                             
-                            <div class="rounded-3 p-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 14px;">
+                            <div class="alert alert-warning rounded-3 p-3 mb-0" style="font-size: 14px;">
                                 <i class="bi bi-exclamation-triangle me-2"></i>
                                 <strong>提示：</strong>更新和删除前都会自动备份原文件，如遇问题可恢复。
                             </div>
                         </div>
-                        <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                            <button type="button" class="btn btn-link text-decoration-none me-auto px-0" style="color: #6c757d;" id="hotUpdateIgnoreBtn">
+                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                            <button type="button" class="btn btn-link text-decoration-none me-auto px-0" style="color: var(--text-secondary);" id="hotUpdateIgnoreBtn">
                                 忽略此版本
                             </button>
-                            <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal" id="hotUpdateCancelBtn">
+                            <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal" id="hotUpdateCancelBtn">
                                 本次跳过
                             </button>
                             <button type="button" class="btn" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" id="hotUpdateConfirmBtn">
@@ -24188,12 +24190,12 @@ function showHotUpdateProgress() {
         <div class="modal fade" id="hotUpdateProgressModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
             <div class="modal-dialog modal-dialog-centered modal-sm">
                 <div class="modal-content" style="border: none; border-radius: 14px; overflow: hidden; box-shadow: 0 8px 32px rgba(0,0,0,0.15);">
-                    <div class="modal-body py-4 px-4 text-center" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4 text-center" style="background: var(--card-bg); color: var(--text-color);">
                         <div class="spinner-border text-primary mb-3" role="status" style="width: 3rem; height: 3rem;">
                             <span class="visually-hidden">Loading...</span>
                         </div>
-                        <h5 style="color: #333; font-weight: 600;">正在更新...</h5>
-                        <p id="hotUpdateProgressText" style="color: #666; font-size: 14px; margin-bottom: 0;">正在下载更新文件</p>
+                        <h5 style="color: var(--text-color); font-weight: 600;">正在更新...</h5>
+                        <p id="hotUpdateProgressText" style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">正在下载更新文件</p>
                     </div>
                 </div>
             </div>
@@ -24240,27 +24242,27 @@ function showHotUpdateRestartDialog(updateData) {
                         </h5>
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
-                    <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #fffbf0 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                         <div class="text-center mb-4">
-                            <i class="bi bi-check-circle-fill" style="font-size: 64px; color: #28a745;"></i>
+                            <i class="bi bi-check-circle-fill" style="font-size: 64px; color: var(--success-color);"></i>
                         </div>
                         
-                        <div class="mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                            <p style="color: #333; font-size: 16px; margin-bottom: 8px;">
+                        <div class="mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                            <p style="color: var(--text-color); font-size: 16px; margin-bottom: 8px;">
                                 <strong>更新成功！</strong>
                             </p>
-                            <p style="color: #666; font-size: 14px; margin-bottom: 0;">
+                            <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">
                                 共更新 <strong>${updateData.updated_files.length}</strong> 个文件到版本 <strong>${updateData.new_version}</strong>
                             </p>
                         </div>
                         
-                        <div class="rounded-3 p-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 14px;">
+                        <div class="alert alert-warning rounded-3 p-3 mb-0" style="font-size: 14px;">
                             <i class="bi bi-exclamation-triangle me-2"></i>
                             <strong>注意：</strong>部分更新的文件需要重启应用才能生效。
                         </div>
                     </div>
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
                             稍后重启
                         </button>
                         <button type="button" class="btn" style="background: linear-gradient(135deg, #ffc107, #ff9800); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" onclick="restartApplication()">

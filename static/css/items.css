@@ -110,6 +110,7 @@
 .item-publish-preview-order-buttons .btn {
   width: 28px;
   height: 28px;
+  min-height: 0;
   padding: 0;
   line-height: 1;
 }
@@ -371,4 +372,121 @@
   .item-publish-sku-value-row {
     grid-template-columns: 1fr;
   }
+}
+
+/* ================================
+   暗色模式适配 - 商品发布
+   ================================ */
+[data-theme="dark"] .item-publish-layout .card {
+  border-color: var(--border-color);
+  box-shadow: var(--shadow-md);
+}
+
+[data-theme="dark"] .item-publish-preview-card {
+  border-color: var(--border-color);
+  background: var(--bg-secondary);
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.32);
+}
+
+[data-theme="dark"] .item-publish-preview-card img {
+  background: linear-gradient(135deg, #1e293b, #0f172a);
+}
+
+[data-theme="dark"] .item-publish-preview-name {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .item-publish-preview-size,
+[data-theme="dark"] .item-publish-preview-order {
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .item-publish-preview-empty {
+  border-color: rgba(148, 163, 184, 0.32);
+  color: var(--text-secondary);
+  background: linear-gradient(135deg, rgba(30, 41, 59, 0.82), rgba(15, 23, 42, 0.88));
+}
+
+[data-theme="dark"] .item-publish-guide-item {
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .item-publish-guide-index {
+  background: rgba(99, 102, 241, 0.24);
+  color: #c7d2fe;
+}
+
+[data-theme="dark"] .item-publish-result-row {
+  background: rgba(15, 23, 42, 0.65);
+  border: 1px solid var(--border-color);
+}
+
+[data-theme="dark"] .item-publish-result-label {
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .item-publish-result-value {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .item-publish-side-item,
+[data-theme="dark"] .item-publish-log-item {
+  background: rgba(30, 41, 59, 0.92);
+  border-color: rgba(148, 163, 184, 0.22);
+  color: var(--text-color);
+  box-shadow: 0 8px 18px rgba(0, 0, 0, 0.28);
+}
+
+[data-theme="dark"] .item-publish-side-item.is-active {
+  border-color: rgba(129, 140, 248, 0.55);
+  background: rgba(79, 70, 229, 0.22);
+}
+
+[data-theme="dark"] .item-publish-side-thumb {
+  background: #0f172a;
+}
+
+[data-theme="dark"] .item-publish-side-thumb.is-empty {
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .item-publish-side-title {
+  color: var(--text-color);
+}
+
+[data-theme="dark"] .item-publish-side-meta {
+  color: var(--text-secondary);
+}
+
+[data-theme="dark"] .item-publish-log-detail {
+  background: rgba(15, 23, 42, 0.68);
+  color: #cbd5e1;
+}
+
+[data-theme="dark"] .item-publish-sku-panel {
+  border-color: var(--border-color);
+  background: rgba(15, 23, 42, 0.58);
+}
+
+[data-theme="dark"] .item-publish-sku-property {
+  border-color: var(--border-color);
+  background: var(--card-bg);
+}
+
+[data-theme="dark"] .item-publish-sku-value-image img {
+  background: #0f172a;
+}
+
+[data-theme="dark"] .item-publish-sku-table-wrap {
+  border-color: var(--border-color);
+  background: var(--card-bg);
+}
+
+[data-theme="dark"] .item-publish-sku-table th {
+  background: var(--table-header-bg);
+  color: var(--table-header-color);
+}
+
+[data-theme="dark"] .item-publish-sku-count {
+  color: var(--text-secondary);
 }

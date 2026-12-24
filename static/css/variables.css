@@ -16,31 +16,42 @@
     --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.1), 0 2px 4px -1px rgba(0, 0, 0, 0.06);
     --shadow-lg: 0 10px 15px -3px rgba(0, 0, 0, 0.1), 0 4px 6px -2px rgba(0, 0, 0, 0.05);
 
-    /* 暗色模式变量 */
+    /* 亮色模式语义变量 */
     --bg-color: #f8fafc;
     --bg-secondary: #ffffff;
+    --surface-subtle: #f1f5f9;
+    --surface-hover: #f1f5f9;
     --text-color: #1f2937;
     --text-secondary: #6b7280;
     --card-bg: #ffffff;
     --input-bg: #ffffff;
     --input-border: #d1d5db;
+    --table-header-bg: #1f2937;
+    --table-header-color: #ffffff;
     --table-stripe: rgba(0, 0, 0, 0.02);
+    --table-hover-bg: rgba(79, 70, 229, 0.045);
     --modal-bg: #ffffff;
   }
 
   /* 暗色模式 */
   [data-theme="dark"] {
+    color-scheme: dark;
     --bg-color: #0f172a;
     --bg-secondary: #1e293b;
+    --surface-subtle: #263348;
+    --surface-hover: rgba(148, 163, 184, 0.14);
     --text-color: #f1f5f9;
     --text-secondary: #94a3b8;
     --card-bg: #1e293b;
-    --input-bg: #334155;
+    --input-bg: #293548;
     --input-border: #475569;
     --border-color: #334155;
     --light-color: #1e293b;
     --dark-color: #f1f5f9;
-    --table-stripe: rgba(255, 255, 255, 0.02);
+    --table-header-bg: #141d2e;
+    --table-header-color: #e2e8f0;
+    --table-stripe: rgba(255, 255, 255, 0.025);
+    --table-hover-bg: rgba(99, 102, 241, 0.12);
     --modal-bg: #1e293b;
     --shadow-sm: 0 1px 2px 0 rgba(0, 0, 0, 0.3);
     --shadow-md: 0 4px 6px -1px rgba(0, 0, 0, 0.4), 0 2px 4px -1px rgba(0, 0, 0, 0.3);
@@ -77,12 +88,23 @@
     color: var(--text-color);
   }
 
+  [data-theme="dark"] .form-select {
+    background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23cbd5e1' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
+  }
+
   [data-theme="dark"] .form-control::placeholder {
     color: var(--text-secondary);
   }
 
   [data-theme="dark"] .table {
     color: var(--text-color);
+    --bs-table-bg: var(--card-bg);
+    --bs-table-color: var(--text-color);
+    --bs-table-border-color: var(--border-color);
+    --bs-table-striped-bg: var(--table-stripe);
+    --bs-table-striped-color: var(--text-color);
+    --bs-table-hover-bg: var(--table-hover-bg);
+    --bs-table-hover-color: var(--text-color);
   }
 
   [data-theme="dark"] .table > :not(caption) > * > * {
@@ -91,8 +113,21 @@
     color: var(--text-color);
   }
 
+  [data-theme="dark"] .table > thead > tr > th,
+  [data-theme="dark"] .table thead th,
+  [data-theme="dark"] .table-light th {
+    background-color: var(--table-header-bg) !important;
+    color: var(--table-header-color) !important;
+    border-bottom: 1px solid var(--border-color);
+  }
+
   [data-theme="dark"] .table-striped > tbody > tr:nth-of-type(odd) > * {
     background-color: var(--table-stripe);
+  }
+
+  [data-theme="dark"] .table-hover > tbody > tr:hover > * {
+    background-color: var(--table-hover-bg);
+    color: var(--text-color);
   }
 
   [data-theme="dark"] .modal-content {
@@ -251,8 +286,17 @@
   /* 暗色模式下的卡片标题和文字 */
   [data-theme="dark"] .card-title,
   [data-theme="dark"] .card-text,
-  [data-theme="dark"] .card-header,
   [data-theme="dark"] .card-body {
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .card-header {
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] .card-footer {
+    background-color: var(--bg-secondary);
+    border-top-color: var(--border-color);
     color: var(--text-color);
   }
 
@@ -305,6 +349,79 @@
     color: #6ee7b7;
   }
 
+  [data-theme="dark"] .alert-light {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  /* 暗色模式下的分页与次级按钮对比度 */
+  [data-theme="dark"] .pagination .page-link {
+    background-color: var(--card-bg);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .pagination .page-link:hover {
+    background-color: var(--surface-subtle);
+    border-color: var(--input-border);
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] .pagination .page-item.active .page-link {
+    background-color: var(--primary-color);
+    border-color: var(--primary-color);
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] .pagination .page-item.disabled .page-link {
+    background-color: rgba(15, 23, 42, 0.45);
+    border-color: var(--border-color);
+    color: var(--text-secondary);
+  }
+
+  [data-theme="dark"] .btn-outline-secondary {
+    color: #cbd5e1;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-secondary:hover {
+    color: #ffffff;
+    background-color: #475569;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-dark {
+    color: #e2e8f0;
+    border-color: #64748b;
+  }
+
+  [data-theme="dark"] .btn-outline-dark:hover {
+    color: #ffffff;
+    background-color: #334155;
+    border-color: #94a3b8;
+  }
+
+  [data-theme="dark"] .btn-light {
+    background-color: var(--surface-subtle);
+    border-color: var(--border-color);
+    color: var(--text-color);
+  }
+
+  [data-theme="dark"] .btn-light:hover {
+    background-color: #334155;
+    border-color: #475569;
+    color: #ffffff;
+  }
+
+  [data-theme="dark"] code {
+    color: #f472b6;
+  }
+
+  [data-theme="dark"] pre {
+    color: var(--text-color);
+  }
+
   /* 暗色模式下的状态徽章 */
   [data-theme="dark"] .status-badge.enabled {
     background-color: rgba(16, 185, 129, 0.2);
@@ -347,6 +464,7 @@
   /* 暗色模式下的 Cookie 值显示 */
   [data-theme="dark"] .cookie-value {
     background-color: var(--input-bg);
+    border-color: var(--border-color);
     color: var(--text-color);
   }
 

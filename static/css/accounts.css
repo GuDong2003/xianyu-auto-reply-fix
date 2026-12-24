@@ -253,6 +253,7 @@ input:checked + .status-slider:before {
   width: 28px;
   min-width: 28px;
   height: 28px;
+  min-height: 28px !important;
   border-radius: 0.5rem !important;
   margin-left: 0 !important;
   padding: 0;
@@ -459,7 +460,8 @@ input:checked + .status-slider:before {
 
 .account-diagnostics-card .card-header .form-select {
   border-color: rgba(255, 255, 255, 0.28);
-  background: rgba(255, 255, 255, 0.14);
+  background-color: rgba(255, 255, 255, 0.14);
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23ffffff' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
   color: #fff;
   box-shadow: none;
 }
@@ -1341,7 +1343,8 @@ input:checked + .status-slider:before {
 
 [data-theme="dark"] .account-diagnostics-card .card-header .form-select {
   border-color: rgba(255, 255, 255, 0.22);
-  background: rgba(255, 255, 255, 0.1);
+  background-color: rgba(255, 255, 255, 0.1);
+  background-image: url("data:image/svg+xml,%3csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 16 16'%3e%3cpath fill='none' stroke='%23ffffff' stroke-linecap='round' stroke-linejoin='round' stroke-width='2' d='m2 5 6 6 6-6'/%3e%3c/svg%3e");
   color: #fff;
 }
 
@@ -1399,6 +1402,56 @@ input:checked + .status-slider:before {
 
 [data-theme="dark"] .account-diagnostics-status-item.is-readiness {
   background: linear-gradient(135deg, rgba(67, 56, 202, 0.26), rgba(30, 41, 59, 0.96) 52%);
+}
+
+[data-theme="dark"] .account-diagnostics-status-item.is-connection .account-diagnostics-status-item-icon,
+[data-theme="dark"] .account-diagnostics-status-item.is-connection .account-diagnostics-status-item-label {
+  color: #93c5fd;
+}
+
+[data-theme="dark"] .account-diagnostics-status-item.is-keepalive .account-diagnostics-status-item-icon,
+[data-theme="dark"] .account-diagnostics-status-item.is-keepalive .account-diagnostics-status-item-label {
+  color: #6ee7b7;
+}
+
+[data-theme="dark"] .account-diagnostics-status-item.is-token .account-diagnostics-status-item-icon,
+[data-theme="dark"] .account-diagnostics-status-item.is-token .account-diagnostics-status-item-label {
+  color: #fcd34d;
+}
+
+[data-theme="dark"] .account-diagnostics-status-item.is-readiness .account-diagnostics-status-item-icon,
+[data-theme="dark"] .account-diagnostics-status-item.is-readiness .account-diagnostics-status-item-label {
+  color: #c7d2fe;
+}
+
+[data-theme="dark"] .about-status-badge.is-success {
+  color: #6ee7b7;
+  background: rgba(16, 185, 129, 0.2);
+  border-color: rgba(16, 185, 129, 0.34);
+}
+
+[data-theme="dark"] .about-status-badge.is-warning {
+  color: #fcd34d;
+  background: rgba(245, 158, 11, 0.2);
+  border-color: rgba(245, 158, 11, 0.34);
+}
+
+[data-theme="dark"] .about-status-badge.is-danger {
+  color: #fca5a5;
+  background: rgba(239, 68, 68, 0.2);
+  border-color: rgba(239, 68, 68, 0.34);
+}
+
+[data-theme="dark"] .about-status-badge.is-info {
+  color: #93c5fd;
+  background: rgba(59, 130, 246, 0.2);
+  border-color: rgba(59, 130, 246, 0.34);
+}
+
+[data-theme="dark"] .about-status-badge.is-secondary {
+  color: #cbd5e1;
+  background: rgba(148, 163, 184, 0.18);
+  border-color: rgba(148, 163, 184, 0.3);
 }
 
 [data-theme="dark"] .account-diagnostics-vnc-panel {

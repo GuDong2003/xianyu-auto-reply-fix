@@ -5,31 +5,98 @@
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>用户注册 - 闲鱼管理系统</title>
     <link rel="icon" type="image/png" href="/static/favicon.png">
+    <script>
+        (function() {
+            var savedMode = localStorage.getItem('darkMode') || 'light';
+            var isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            var shouldBeDark = savedMode === 'dark' || (savedMode === 'auto' && isSystemDark);
+            if (shouldBeDark) {
+                document.documentElement.setAttribute('data-theme', 'dark');
+                document.documentElement.setAttribute('data-bs-theme', 'dark');
+            } else {
+                document.documentElement.removeAttribute('data-theme');
+                document.documentElement.setAttribute('data-bs-theme', 'light');
+            }
+        })();
+    </script>
     <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
     <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
     <style>
+        :root {
+            --primary-color: #4f46e5;
+            --primary-hover: #4338ca;
+            --card-bg: #ffffff;
+            --text-color: #1f2937;
+            --text-secondary: #6b7280;
+            --input-bg: #ffffff;
+            --input-border: #d1d5db;
+            --border-color: #e5e7eb;
+        }
+        [data-theme="dark"] {
+            color-scheme: dark;
+            --card-bg: #1e293b;
+            --text-color: #f1f5f9;
+            --text-secondary: #94a3b8;
+            --input-bg: #293548;
+            --input-border: #475569;
+            --border-color: #334155;
+        }
         body {
+            font-family: 'Inter', 'Segoe UI', Tahoma, Geneva, Verdana, sans-serif;
             background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            color: var(--text-color);
             min-height: 100vh;
             display: flex;
             align-items: center;
             justify-content: center;
-            padding: 10px;
+            padding: 16px;
+            transition: background 0.3s ease, color 0.3s ease;
+        }
+        [data-theme="dark"] body {
+            background: radial-gradient(circle at top right, rgba(99, 102, 241, 0.28), transparent 45%),
+                        linear-gradient(135deg, #0f172a 0%, #1e1b4b 100%);
+        }
+        .auth-theme-toggle {
+            position: fixed;
+            top: 16px;
+            right: 16px;
+            width: 38px;
+            height: 38px;
+            border-radius: 10px;
+            border: 1px solid rgba(255, 255, 255, 0.28);
+            background: rgba(255, 255, 255, 0.16);
+            color: #ffffff;
+            display: inline-flex;
+            align-items: center;
+            justify-content: center;
+            cursor: pointer;
+            backdrop-filter: blur(8px);
+            transition: background 0.2s ease, transform 0.2s ease;
+            z-index: 20;
+        }
+        .auth-theme-toggle:hover {
+            background: rgba(255, 255, 255, 0.28);
+            transform: scale(1.04);
         }
         .register-container {
-            background: white;
-            border-radius: 12px;
-            box-shadow: 0 10px 25px rgba(0, 0, 0, 0.1);
+            background: var(--card-bg);
+            border: 1px solid rgba(255, 255, 255, 0.12);
+            border-radius: 16px;
+            box-shadow: 0 16px 36px rgba(0, 0, 0, 0.14);
             overflow: hidden;
-            max-width: 420px;
+            max-width: 430px;
             width: 100%;
             max-height: 95vh;
             overflow-y: auto;
         }
+        [data-theme="dark"] .register-container {
+            border-color: var(--border-color);
+            box-shadow: 0 24px 48px rgba(2, 6, 23, 0.55);
+        }
         .register-header {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
             color: white;
-            padding: 1.2rem;
+            padding: 1.25rem;
             text-align: center;
         }
         .register-header h2 {
@@ -41,43 +108,50 @@
             font-size: 0.85rem;
         }
         .register-body {
-            padding: 1.2rem;
+            padding: 1.35rem;
         }
         .form-control {
             border-radius: 8px;
-            border: 1px solid #e9ecef;
+            border: 1px solid var(--input-border);
+            background-color: var(--input-bg);
+            color: var(--text-color);
             padding: 8px 12px;
-            transition: all 0.3s ease;
+            transition: border-color 0.2s ease, box-shadow 0.2s ease;
             font-size: 0.9rem;
         }
+        .form-control::placeholder {
+            color: var(--text-secondary);
+        }
         .form-control:focus {
-            border-color: #667eea;
-            box-shadow: 0 0 0 0.15rem rgba(102, 126, 234, 0.2);
+            border-color: var(--primary-color);
+            background-color: var(--input-bg);
+            color: var(--text-color);
+            box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.2);
         }
         .btn-register {
-            background: linear-gradient(135deg, #667eea 0%, #764ba2 100%);
+            background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
             border: none;
             border-radius: 8px;
             padding: 10px;
             font-weight: 600;
-            transition: all 0.3s ease;
-            font-size: 0.9rem;
+            transition: all 0.2s ease;
+            font-size: 0.92rem;
         }
         .btn-register:hover {
             transform: translateY(-1px);
-            box-shadow: 0 4px 12px rgba(102, 126, 234, 0.3);
+            box-shadow: 0 4px 12px rgba(79, 70, 229, 0.35);
         }
         .btn-code {
             border-radius: 8px;
-            border: 1px solid #667eea;
-            color: #667eea;
+            border: 1px solid var(--primary-color);
+            color: var(--primary-color);
             font-weight: 600;
-            transition: all 0.3s ease;
+            transition: all 0.2s ease;
             padding: 8px 12px;
             font-size: 0.85rem;
         }
         .btn-code:hover {
-            background: #667eea;
+            background: var(--primary-color);
             color: white;
         }
         .btn-code:disabled {
@@ -86,10 +160,10 @@
         }
         .login-link {
             text-align: center;
-            margin-top: 0.8rem;
+            margin-top: 0.85rem;
         }
         .login-link a {
-            color: #667eea;
+            color: var(--primary-color);
             text-decoration: none;
             font-weight: 600;
             font-size: 0.9rem;
@@ -107,7 +181,7 @@
             margin-bottom: 0.8rem;
         }
         .countdown {
-            color: #6c757d;
+            color: var(--text-secondary);
             font-size: 0.8rem;
         }
         .mb-3 {
@@ -117,14 +191,29 @@
             margin-bottom: 0.3rem;
             font-weight: 600;
             font-size: 0.85rem;
-            color: #495057;
+            color: var(--text-color);
         }
         .form-text {
             margin-top: 0.2rem;
             font-size: 0.75rem;
+            color: var(--text-secondary);
         }
         .captcha-container img {
-            height: 32px !important;
+            height: 38px !important;
+        }
+        [data-theme="dark"] .btn-code {
+            color: #a5b4fc;
+            border-color: rgba(129, 140, 248, 0.55);
+        }
+        [data-theme="dark"] .login-link a {
+            color: #93c5fd;
+        }
+        [data-theme="dark"] .text-muted {
+            color: var(--text-secondary) !important;
+        }
+        [data-theme="dark"] .captcha-container img {
+            border-color: var(--input-border) !important;
+            background: #e2e8f0 !important;
         }
 
         /* 响应式优化 */
@@ -167,6 +256,9 @@
     </style>
 </head>
 <body>
+    <button type="button" class="auth-theme-toggle" id="authThemeToggle" onclick="toggleAuthDarkMode()" title="切换亮色/暗色模式" aria-label="切换亮色或暗色模式">
+        <i class="bi bi-moon-fill" id="authThemeIcon"></i>
+    </button>
     <div class="register-container">
         <div class="register-header">
             <h2 class="mb-0">
@@ -540,8 +632,41 @@
             }
         });
 
+        function applyAuthDarkMode(mode) {
+            const html = document.documentElement;
+            const isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+            const shouldBeDark = mode === 'dark' || (mode === 'auto' && isSystemDark);
+            if (shouldBeDark) {
+                html.setAttribute('data-theme', 'dark');
+                html.setAttribute('data-bs-theme', 'dark');
+            } else {
+                html.removeAttribute('data-theme');
+                html.setAttribute('data-bs-theme', 'light');
+            }
+            const icon = document.getElementById('authThemeIcon');
+            if (icon) {
+                icon.classList.remove('bi-moon-fill', 'bi-sun-fill', 'bi-circle-half');
+                icon.classList.add(mode === 'auto' ? 'bi-circle-half' : (mode === 'dark' ? 'bi-sun-fill' : 'bi-moon-fill'));
+            }
+        }
+
+        function toggleAuthDarkMode() {
+            const current = localStorage.getItem('darkMode') || 'light';
+            const next = current === 'light' ? 'dark' : (current === 'dark' ? 'auto' : 'light');
+            localStorage.setItem('darkMode', next);
+            applyAuthDarkMode(next);
+        }
+
         // 页面加载完成后初始化
         document.addEventListener('DOMContentLoaded', function() {
+            applyAuthDarkMode(localStorage.getItem('darkMode') || 'light');
+            if (window.matchMedia) {
+                window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+                    if ((localStorage.getItem('darkMode') || 'light') === 'auto') {
+                        applyAuthDarkMode('auto');
+                    }
+                });
+            }
             loadCaptcha();
         });
 

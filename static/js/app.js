@@ -23298,33 +23298,25 @@ function parseLocalUpdateLog(content) {
 }
 
 /**
- * 从静态文本加载当前版本及版本历史。
+ * 从静态文本加载当前版本号（更新日志改为打开弹窗时分页懒加载）。
  */
 async function loadLocalVersionMetadata() {
     const cacheBust = Date.now();
-    const [versionResult, updateLogResult] = await Promise.allSettled([
-        fetch(`/static/version.txt?t=${cacheBust}`),
-        fetch(`/static/update_log.txt?t=${cacheBust}`)
-    ]);
-
-    if (versionResult.status === 'fulfilled' && versionResult.value.ok) {
-        const versionText = (await versionResult.value.text()).trim();
-        LOCAL_VERSION = versionText || DEFAULT_VERSION;
-    } else {
+    try {
+        const versionRes = await fetch(`/static/version.txt?t=${cacheBust}`);
+        if (versionRes.ok) {
+            const versionText = (await versionRes.text()).trim();
+            LOCAL_VERSION = versionText || DEFAULT_VERSION;
+        } else {
+            console.warn('无法读取本地版本文件，使用默认版本');
+            LOCAL_VERSION = DEFAULT_VERSION;
+        }
+    } catch (error) {
         console.warn('无法读取本地版本文件，使用默认版本');
         LOCAL_VERSION = DEFAULT_VERSION;
     }
 
     LOCAL_VERSION_HISTORY.version = LOCAL_VERSION;
-
-    if (updateLogResult.status === 'fulfilled' && updateLogResult.value.ok) {
-        const updateLogText = await updateLogResult.value.text();
-        LOCAL_VERSION_HISTORY.versionHistory = parseLocalUpdateLog(updateLogText);
-    } else {
-        console.warn('无法读取本地更新日志');
-        LOCAL_VERSION_HISTORY.versionHistory = [];
-    }
-
     currentSystemVersion = LOCAL_VERSION;
 }
 
@@ -23560,96 +23552,407 @@ async function showUpdateInfo(newVersion) {
 // =============================================================================
 
 /**
- * 显示更新日志弹窗
+ * 更新日志时间轴 + 分页懒加载状态与渲染控制器
  */
-function showChangelogModal() {
-    const changelogContent = document.getElementById('changelogContent');
-    if (!changelogContent) return;
+const CHANGELOG_PAGE_SIZE = 6;
+const changelogTimelineState = {
+    initialized: false,
+    loadedCount: 0,
+    total: 0,
+    hasMore: true,
+    isLoading: false,
+    items: [],
+    timelineIndex: [],
+    observer: null,
+    listenersBound: false,
+    scrubbing: false,
+    tooltipTimer: null
+};
 
-    // 从 LOCAL_VERSION_HISTORY 统一读取，避免维护两份数据
-    const prefixTypeMap = {
-        '新功能': 'feature',
-        '优化': 'optimize',
-        '修复': 'fix',
-        '文档': 'docs'
-    };
-    const changelog = LOCAL_VERSION_HISTORY.versionHistory.map(v => ({
-        version: v.version,
-        date: v.date,
-        changes: v.updates.map(text => {
-            let type = 'feature';
-            let cleanText = text;
-            const match = text.match(/^【(.+?)】(.+)$/);
-            if (match) {
-                if (prefixTypeMap[match[1]]) {
-                    type = prefixTypeMap[match[1]];
-                    cleanText = match[2];
-                } else {
-                    // 模块名前缀（如【菜单管理】），保留完整文本
-                    type = 'feature';
-                    cleanText = text;
-                }
-            }
-            return { type, text: cleanText };
-        })
-    }));
+function renderChangelogReleaseNode(release) {
+    const node = document.createElement('div');
+    node.className = 'changelog-release-node' + (release.index === 0 ? ' is-latest' : '');
+    node.dataset.index = String(release.index);
+    node.dataset.month = release.month || '';
 
-    // 生成HTML
-    const html = changelog.map(release => {
-        const changesHtml = release.changes.map(change => {
-            let icon, color;
-            switch (change.type) {
-                case 'feature':
-                    icon = 'bi-plus-circle-fill';
-                    color = '#28a745';
-                    break;
-                case 'optimize':
-                    icon = 'bi-arrow-up-circle-fill';
-                    color = '#17a2b8';
-                    break;
-                case 'fix':
-                    icon = 'bi-wrench';
-                    color = '#dc3545';
-                    break;
-                case 'docs':
-                    icon = 'bi-file-earmark-text-fill';
-                    color = '#6f42c1';
-                    break;
-                default:
-                    icon = 'bi-dot';
-                    color = '#6c757d';
-            }
-            return `
-                <div class="d-flex align-items-start mb-2">
-                    <i class="bi ${icon} me-2" style="color: ${color}; margin-top: 3px;"></i>
-                    <span>${escapeHtml(change.text)}</span>
-                </div>
-            `;
-        }).join('');
-
+    const changesHtml = (release.changes || []).map(change => {
+        const typeKey = ['feature', 'optimize', 'fix', 'security', 'docs'].includes(change.type)
+            ? change.type
+            : 'feature';
+        const label = change.label || '更新';
         return `
-            <div class="changelog-version mb-4">
-                <div class="d-flex align-items-center mb-2">
-                    <span class="badge bg-primary me-2">${escapeHtml(release.version)}</span>
-                    ${release.date ? `<small class="text-muted">${escapeHtml(release.date)}</small>` : ''}
-                </div>
-                <div class="ps-2 border-start border-2" style="border-color: var(--primary-color) !important;">
-                    ${changesHtml}
-                </div>
+            <div class="changelog-change-item">
+                <span class="changelog-change-tag changelog-tag-${typeKey}">${escapeHtml(label)}</span>
+                <span>${escapeHtml(change.text || '')}</span>
             </div>
         `;
-    }).join('') || `
-        <div class="text-center text-muted py-4">
-            <i class="bi bi-journal-x d-block mb-2" style="font-size: 28px;"></i>
-            暂无本地更新日志
+    }).join('');
+
+    node.innerHTML = `
+        <span class="changelog-release-dot"></span>
+        <div class="changelog-release-head">
+            <div class="d-flex align-items-center gap-2">
+                <span class="changelog-version-pill">${escapeHtml(release.version || '')}</span>
+                ${release.index === 0 ? '<span class="changelog-latest-pill">最新</span>' : ''}
+            </div>
+            ${release.date ? `<span class="changelog-release-date">${escapeHtml(release.date)}</span>` : ''}
         </div>
+        <div>${changesHtml}</div>
     `;
+    return node;
+}
 
-    changelogContent.innerHTML = html;
+function updateChangelogCounters() {
+    const loadedBadge = document.getElementById('changelogLoadedBadge');
+    const totalCountEl = document.getElementById('changelogTotalCount');
+    const sentinel = document.getElementById('changelogLoadSentinel');
 
-    // 显示模态框
-    const modal = new bootstrap.Modal(document.getElementById('changelogModal'));
+    if (loadedBadge) {
+        loadedBadge.textContent = changelogTimelineState.total > 0
+            ? `已加载 ${changelogTimelineState.loadedCount} / ${changelogTimelineState.total} 版`
+            : '暂无日志';
+    }
+    if (totalCountEl) {
+        totalCountEl.textContent = changelogTimelineState.total > 0
+            ? `共 ${changelogTimelineState.total} 版`
+            : '-';
+    }
+    if (sentinel && !changelogTimelineState.isLoading) {
+        if (changelogTimelineState.total === 0) {
+            sentinel.textContent = '暂无本地更新日志';
+        } else if (changelogTimelineState.hasMore) {
+            sentinel.textContent = '继续向下滚动加载更多历史版本...';
+        } else {
+            sentinel.textContent = `已展示全部 ${changelogTimelineState.total} 个版本`;
+        }
+    }
+}
+
+function renderChangelogTimelineRail() {
+    const ticksContainer = document.getElementById('changelogScrubberTicks');
+    const mobileMonthsEl = document.getElementById('changelogMobileMonths');
+    if (!ticksContainer) return;
+
+    ticksContainer.innerHTML = '';
+    if (mobileMonthsEl) mobileMonthsEl.innerHTML = '';
+
+    const indexList = changelogTimelineState.timelineIndex;
+    if (!indexList.length) return;
+
+    // 按月份去重建立锚点，避免右侧刻度过度拥挤
+    const monthAnchors = [];
+    const seenMonths = new Set();
+    for (const item of indexList) {
+        const key = item.month || item.version;
+        if (!seenMonths.has(key)) {
+            seenMonths.add(key);
+            monthAnchors.push({
+                key,
+                label: item.month ? item.month.slice(2) : item.version,
+                fullLabel: item.month || item.version,
+                index: item.index,
+                version: item.version
+            });
+        }
+    }
+
+    // 最多显示 12 个均匀分布的月份刻度
+    let visibleAnchors = monthAnchors;
+    if (monthAnchors.length > 12) {
+        visibleAnchors = [];
+        for (let i = 0; i < 12; i++) {
+            const pick = Math.round((i * (monthAnchors.length - 1)) / 11);
+            const anchor = monthAnchors[pick];
+            if (!visibleAnchors.includes(anchor)) {
+                visibleAnchors.push(anchor);
+            }
+        }
+    }
+
+    visibleAnchors.forEach((anchor, idx) => {
+        const tick = document.createElement('div');
+        tick.className = 'changelog-month-tick' + (idx === 0 ? ' active' : '');
+        tick.dataset.index = String(anchor.index);
+        tick.dataset.monthKey = anchor.key;
+        tick.textContent = anchor.label;
+        tick.title = `跳转到 ${anchor.fullLabel} (${anchor.version})`;
+        tick.addEventListener('click', (event) => {
+            event.stopPropagation();
+            jumpToChangelogIndex(anchor.index);
+        });
+        ticksContainer.appendChild(tick);
+
+        if (mobileMonthsEl) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'changelog-mobile-chip' + (idx === 0 ? ' active' : '');
+            chip.dataset.monthKey = anchor.key;
+            chip.textContent = anchor.fullLabel;
+            chip.addEventListener('click', () => jumpToChangelogIndex(anchor.index));
+            mobileMonthsEl.appendChild(chip);
+        }
+    });
+
+    syncChangelogScrubberToIndex(0);
+}
+
+function syncChangelogScrubberToIndex(index) {
+    const total = changelogTimelineState.timelineIndex.length;
+    if (!total) return;
+    const safeIdx = Math.min(total - 1, Math.max(0, index));
+    const entry = changelogTimelineState.timelineIndex[safeIdx];
+    const track = document.getElementById('changelogScrubberTrack');
+    const thumb = document.getElementById('changelogScrubberThumb');
+    const progress = document.getElementById('changelogScrubberProgress');
+    const currentVersionEl = document.getElementById('changelogCurrentVersion');
+
+    if (currentVersionEl && entry) {
+        currentVersionEl.textContent = entry.version;
+    }
+    if (track && thumb && progress) {
+        const trackHeight = Math.max(0, track.clientHeight - 16);
+        const ratio = total > 1 ? safeIdx / (total - 1) : 0;
+        const topPx = 8 + ratio * trackHeight;
+        thumb.style.top = `${topPx}px`;
+        progress.style.height = `${Math.max(0, topPx - 8)}px`;
+    }
+
+    const activeKey = entry ? (entry.month || entry.version) : '';
+    document.querySelectorAll('#changelogScrubberTicks .changelog-month-tick').forEach(el => {
+        el.classList.toggle('active', el.dataset.monthKey === activeKey);
+    });
+    document.querySelectorAll('#changelogMobileMonths .changelog-mobile-chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.monthKey === activeKey);
+    });
+}
+
+function syncChangelogScrubberFromScroll() {
+    if (changelogTimelineState.scrubbing) return;
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const listEl = document.getElementById('changelogTimelineList');
+    if (!scrollArea || !listEl) return;
+
+    const nodes = listEl.querySelectorAll('.changelog-release-node');
+    if (!nodes.length) return;
+
+    const cursorY = scrollArea.scrollTop + 44;
+    let activeIdx = 0;
+    for (const node of nodes) {
+        if (node.offsetTop <= cursorY) {
+            activeIdx = Number(node.dataset.index || 0);
+        } else {
+            break;
+        }
+    }
+    syncChangelogScrubberToIndex(activeIdx);
+}
+
+async function fetchChangelogBatch(offset, limit, includeIndex = false) {
+    const params = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        include_index: includeIndex ? 'true' : 'false'
+    });
+    const response = await fetch(`/api/changelog?${params.toString()}`, { cache: 'no-store' });
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    return response.json();
+}
+
+function appendChangelogItemsToDOM(newItems) {
+    const listEl = document.getElementById('changelogTimelineList');
+    if (!listEl || !Array.isArray(newItems) || !newItems.length) return;
+
+    const fragment = document.createDocumentFragment();
+    newItems.forEach(item => {
+        changelogTimelineState.items.push(item);
+        fragment.appendChild(renderChangelogReleaseNode(item));
+    });
+    listEl.appendChild(fragment);
+    changelogTimelineState.loadedCount = changelogTimelineState.items.length;
+}
+
+async function loadNextChangelogBatch(batchSize = CHANGELOG_PAGE_SIZE, includeIndex = false) {
+    if (changelogTimelineState.isLoading) return;
+    if (!includeIndex && !changelogTimelineState.hasMore) return;
+
+    const sentinel = document.getElementById('changelogLoadSentinel');
+    changelogTimelineState.isLoading = true;
+    if (sentinel) {
+        sentinel.innerHTML = '<span class="spinner-border spinner-border-sm me-2" role="status"></span>正在加载历史版本...';
+    }
+
+    try {
+        const data = await fetchChangelogBatch(changelogTimelineState.loadedCount, batchSize, includeIndex);
+        changelogTimelineState.total = Number(data.total || 0);
+        changelogTimelineState.hasMore = Boolean(data.has_more);
+        if (includeIndex && Array.isArray(data.timeline_index)) {
+            changelogTimelineState.timelineIndex = data.timeline_index;
+            renderChangelogTimelineRail();
+        }
+        appendChangelogItemsToDOM(data.items || []);
+        changelogTimelineState.initialized = true;
+    } catch (error) {
+        console.error('加载更新日志失败:', error);
+        if (sentinel) {
+            sentinel.innerHTML = '<button type="button" class="btn btn-sm btn-outline-primary" onclick="loadNextChangelogBatch()">加载失败，点击重试</button>';
+        }
+        changelogTimelineState.isLoading = false;
+        return;
+    }
+
+    changelogTimelineState.isLoading = false;
+    updateChangelogCounters();
+    syncChangelogScrubberFromScroll();
+}
+
+async function jumpToChangelogIndex(targetIndex) {
+    const total = changelogTimelineState.timelineIndex.length;
+    if (!total) return;
+    const safeIdx = Math.min(total - 1, Math.max(0, targetIndex));
+
+    // 如目标版本尚未加载，按需分页补齐到目标版本（+2 缓冲）
+    const desiredCount = Math.min(total, safeIdx + 3);
+    while (changelogTimelineState.loadedCount < desiredCount && changelogTimelineState.hasMore) {
+        const remaining = desiredCount - changelogTimelineState.loadedCount;
+        await loadNextChangelogBatch(Math.min(50, Math.max(CHANGELOG_PAGE_SIZE, remaining)), false);
+        if (changelogTimelineState.loadedCount === 0) break;
+    }
+
+    const listEl = document.getElementById('changelogTimelineList');
+    const targetNode = listEl && listEl.querySelector(`.changelog-release-node[data-index="${safeIdx}"]`);
+    if (targetNode) {
+        targetNode.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        targetNode.classList.add('active-jump');
+        setTimeout(() => targetNode.classList.remove('active-jump'), 1100);
+    }
+    syncChangelogScrubberToIndex(safeIdx);
+}
+
+function bindChangelogTimelineInteractions() {
+    if (changelogTimelineState.listenersBound) return;
+    changelogTimelineState.listenersBound = true;
+
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const rail = document.getElementById('changelogScrubberRail');
+    const track = document.getElementById('changelogScrubberTrack');
+    const tooltip = document.getElementById('changelogScrubTooltip');
+    const modalEl = document.getElementById('changelogModal');
+
+    if (scrollArea) {
+        scrollArea.addEventListener('scroll', syncChangelogScrubberFromScroll, { passive: true });
+    }
+
+    const resolveIndexFromPointer = (clientY) => {
+        const total = changelogTimelineState.timelineIndex.length;
+        if (!track || !total) return 0;
+        const rect = track.getBoundingClientRect();
+        const usable = Math.max(1, rect.height - 16);
+        const ratio = Math.min(1, Math.max(0, (clientY - rect.top - 8) / usable));
+        return Math.round(ratio * (total - 1));
+    };
+
+    const showTooltipForPointer = (clientY, idx) => {
+        if (!tooltip || !rail) return;
+        const entry = changelogTimelineState.timelineIndex[idx];
+        if (!entry) return;
+        const railRect = rail.getBoundingClientRect();
+        const y = Math.min(railRect.height - 24, Math.max(28, clientY - railRect.top));
+        tooltip.textContent = entry.date ? `${entry.date} · ${entry.version}` : entry.version;
+        tooltip.style.top = `${y}px`;
+        tooltip.classList.add('show');
+    };
+
+    if (track) {
+        track.addEventListener('pointerdown', (event) => {
+            if (event.target.closest('.changelog-month-tick')) return;
+            changelogTimelineState.scrubbing = true;
+            if (track.setPointerCapture) track.setPointerCapture(event.pointerId);
+            const idx = resolveIndexFromPointer(event.clientY);
+            syncChangelogScrubberToIndex(idx);
+            showTooltipForPointer(event.clientY, idx);
+        });
+
+        track.addEventListener('pointermove', (event) => {
+            if (!changelogTimelineState.scrubbing) return;
+            const idx = resolveIndexFromPointer(event.clientY);
+            syncChangelogScrubberToIndex(idx);
+            showTooltipForPointer(event.clientY, idx);
+        });
+
+        const finishScrub = (event) => {
+            if (!changelogTimelineState.scrubbing) return;
+            changelogTimelineState.scrubbing = false;
+            const idx = resolveIndexFromPointer(event.clientY);
+            showTooltipForPointer(event.clientY, idx);
+            jumpToChangelogIndex(idx);
+            clearTimeout(changelogTimelineState.tooltipTimer);
+            changelogTimelineState.tooltipTimer = setTimeout(() => {
+                if (tooltip) tooltip.classList.remove('show');
+            }, 450);
+        };
+
+        track.addEventListener('pointerup', finishScrub);
+        track.addEventListener('pointercancel', finishScrub);
+    }
+
+    if (modalEl) {
+        modalEl.addEventListener('shown.bs.modal', () => {
+            setupChangelogIntersectionObserver();
+            syncChangelogScrubberFromScroll();
+        });
+        modalEl.addEventListener('hidden.bs.modal', () => {
+            if (changelogTimelineState.observer) {
+                changelogTimelineState.observer.disconnect();
+                changelogTimelineState.observer = null;
+            }
+            if (tooltip) tooltip.classList.remove('show');
+        });
+    }
+}
+
+function setupChangelogIntersectionObserver() {
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const sentinel = document.getElementById('changelogLoadSentinel');
+    if (!scrollArea || !sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    if (changelogTimelineState.observer) {
+        changelogTimelineState.observer.disconnect();
+    }
+    changelogTimelineState.observer = new IntersectionObserver((entries) => {
+        if (entries[0] && entries[0].isIntersecting && changelogTimelineState.hasMore && !changelogTimelineState.isLoading) {
+            loadNextChangelogBatch(CHANGELOG_PAGE_SIZE, false);
+        }
+    }, {
+        root: scrollArea,
+        rootMargin: '120px'
+    });
+    changelogTimelineState.observer.observe(sentinel);
+}
+
+/**
+ * 显示更新日志弹窗（首次仅加载前 6 个版本，滚动触底或拖动时间条按需加载）
+ */
+async function showChangelogModal() {
+    const modalEl = document.getElementById('changelogModal');
+    if (!modalEl) return;
+
+    bindChangelogTimelineInteractions();
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
     modal.show();
+
+    if (!changelogTimelineState.initialized) {
+        const listEl = document.getElementById('changelogTimelineList');
+        if (listEl) listEl.innerHTML = '';
+        changelogTimelineState.loadedCount = 0;
+        changelogTimelineState.items = [];
+        changelogTimelineState.hasMore = true;
+        await loadNextChangelogBatch(CHANGELOG_PAGE_SIZE, true);
+    } else {
+        updateChangelogCounters();
+        syncChangelogScrubberFromScroll();
+    }
 }
 
 /**
@@ -24029,10 +24332,26 @@ async function showVersionInfo(version) {
     // 构建项目介绍
     const intro = versionInfo?.intro || '此版本为本人利用业余时间开发，功能可能不完善，欢迎大家提出建议和bug，我会尽快修复。此版本纯粹免费，没有任何收费项目，请大家放心使用。如果大家觉得这个项目对你有帮助，可以请我喝杯咖啡，支持我继续开发。';
     
-    // 构建版本历史
-    let versionHistoryHtml = '';
+    // 构建版本历史（仅按需展示最近 6 个版本，完整历史走时间轴弹窗懒加载）
+    let recentReleases = [];
     if (versionInfo?.versionHistory && versionInfo.versionHistory.length > 0) {
-        versionHistoryHtml = versionInfo.versionHistory.map((item, index) => {
+        recentReleases = versionInfo.versionHistory.slice(0, 6);
+    } else {
+        try {
+            const pageData = await fetchChangelogBatch(0, 6, false);
+            recentReleases = (pageData.items || []).map(item => ({
+                version: item.version,
+                date: item.date,
+                updates: (item.changes || []).map(c => c.label ? `【${c.label}】${c.text}` : c.text)
+            }));
+        } catch (err) {
+            console.warn('获取最近更新日志失败:', err);
+        }
+    }
+
+    let versionHistoryHtml = '';
+    if (recentReleases.length > 0) {
+        versionHistoryHtml = recentReleases.map((item, index) => {
             const isLatest = index === 0;
             const bgClass = isLatest ? 'background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg));' : 'background: var(--surface-subtle);';
             const borderColor = isLatest ? 'border-left: 4px solid var(--success-color);' : 'border-left: 4px solid var(--border-color);';
@@ -24042,13 +24361,13 @@ async function showVersionInfo(version) {
                 <div class="mb-3 p-3 rounded-3" style="${bgClass} ${borderColor}">
                     <div class="d-flex align-items-center justify-content-between mb-2">
                         <div>
-                            <span class="badge me-2" style="${badgeStyle} font-size: 14px; padding: 6px 12px;">${item.version}</span>
+                            <span class="badge me-2" style="${badgeStyle} font-size: 14px; padding: 6px 12px;">${escapeHtml(item.version)}</span>
                             ${isLatest ? '<span class="badge bg-success" style="font-size: 12px;">最新</span>' : ''}
                         </div>
-                        ${item.date ? `<small style="color: var(--text-secondary); font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${item.date}</small>` : ''}
+                        ${item.date ? `<small style="color: var(--text-secondary); font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${escapeHtml(item.date)}</small>` : ''}
                     </div>
                     <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: var(--text-color);">
-                        ${item.updates.map(u => `<li>${u}</li>`).join('')}
+                        ${item.updates.map(u => `<li>${escapeHtml(u)}</li>`).join('')}
                     </ul>
                 </div>
             `;

@@ -1177,3 +1177,380 @@ textarea.form-control {
   margin-left: 8px;
   font-size: 0.7rem;
 }
+
+/* ==================== 更新日志时间轴 + 懒加载 ==================== */
+.changelog-modal-content {
+  overflow: hidden;
+}
+
+.changelog-loaded-badge {
+  font-size: 0.75rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+}
+
+.changelog-mobile-months {
+  display: none;
+  gap: 6px;
+  overflow-x: auto;
+  padding: 10px 14px;
+  border-bottom: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+  scrollbar-width: none;
+}
+
+.changelog-mobile-months::-webkit-scrollbar {
+  display: none;
+}
+
+.changelog-mobile-chip {
+  flex: 0 0 auto;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.76rem;
+  font-weight: 500;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.changelog-mobile-chip.active {
+  border-color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 14%, var(--card-bg));
+  color: var(--primary-color);
+  font-weight: 600;
+}
+
+.changelog-timeline-shell {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) 118px;
+  height: min(68vh, 560px);
+  position: relative;
+  background: var(--card-bg);
+}
+
+.changelog-timeline-scroll {
+  overflow-y: auto;
+  padding: 20px 22px 24px 26px;
+  scroll-behavior: smooth;
+}
+
+.changelog-timeline-scroll::-webkit-scrollbar {
+  width: 6px;
+}
+
+.changelog-timeline-scroll::-webkit-scrollbar-thumb {
+  background: color-mix(in srgb, var(--secondary-color) 45%, transparent);
+  border-radius: 999px;
+}
+
+.changelog-timeline-list {
+  position: relative;
+  padding-left: 22px;
+}
+
+.changelog-timeline-list::before {
+  content: "";
+  position: absolute;
+  left: 6px;
+  top: 10px;
+  bottom: 10px;
+  width: 2px;
+  background: var(--border-color);
+}
+
+.changelog-release-node {
+  position: relative;
+  margin-bottom: 18px;
+  padding: 13px 15px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+  transition: border-color 0.2s ease, box-shadow 0.2s ease;
+}
+
+.changelog-release-node:last-child {
+  margin-bottom: 8px;
+}
+
+.changelog-release-node.active-jump {
+  border-color: var(--primary-color);
+  box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
+}
+
+.changelog-release-dot {
+  position: absolute;
+  left: -21px;
+  top: 18px;
+  width: 11px;
+  height: 11px;
+  border-radius: 50%;
+  background: var(--card-bg);
+  border: 2.5px solid var(--text-secondary);
+}
+
+.changelog-release-node.is-latest .changelog-release-dot {
+  border-color: var(--primary-color);
+  background: var(--primary-color);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-color) 20%, transparent);
+}
+
+.changelog-release-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.changelog-version-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 10px;
+  border-radius: 999px;
+  font-size: 0.82rem;
+  font-weight: 700;
+  color: var(--primary-color);
+  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
+}
+
+.changelog-latest-pill {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--success-color);
+  color: #ffffff;
+}
+
+.changelog-release-date {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+  font-variant-numeric: tabular-nums;
+}
+
+.changelog-change-item {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  font-size: 0.86rem;
+  line-height: 1.55;
+  color: var(--text-color);
+  margin-bottom: 6px;
+}
+
+.changelog-change-item:last-child {
+  margin-bottom: 0;
+}
+
+.changelog-change-tag {
+  flex-shrink: 0;
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 1px 6px;
+  border-radius: 5px;
+  margin-top: 2px;
+}
+
+.changelog-tag-feature {
+  background: color-mix(in srgb, var(--success-color) 16%, transparent);
+  color: var(--success-color);
+}
+
+.changelog-tag-optimize {
+  background: color-mix(in srgb, #0284c7 16%, transparent);
+  color: #0284c7;
+}
+
+[data-theme="dark"] .changelog-tag-optimize {
+  color: #38bdf8;
+}
+
+.changelog-tag-fix {
+  background: color-mix(in srgb, var(--danger-color) 16%, transparent);
+  color: var(--danger-color);
+}
+
+.changelog-tag-security {
+  background: color-mix(in srgb, #d97706 16%, transparent);
+  color: #d97706;
+}
+
+[data-theme="dark"] .changelog-tag-security {
+  color: #fbbf24;
+}
+
+.changelog-tag-docs {
+  background: color-mix(in srgb, #7c3aed 16%, transparent);
+  color: #7c3aed;
+}
+
+[data-theme="dark"] .changelog-tag-docs {
+  color: #c4b5fd;
+}
+
+.changelog-load-sentinel {
+  text-align: center;
+  padding: 14px 8px 6px;
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+}
+
+/* 右侧时间轴进度条 */
+.changelog-scrubber-rail {
+  border-left: 1px solid var(--border-color);
+  background: var(--card-bg);
+  padding: 12px 8px;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: space-between;
+  position: relative;
+  user-select: none;
+  touch-action: none;
+}
+
+.changelog-scrubber-meta {
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--text-secondary);
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.changelog-scrubber-track {
+  flex: 1;
+  position: relative;
+  margin: 8px 0;
+  cursor: pointer;
+}
+
+.changelog-scrubber-line {
+  position: absolute;
+  left: 14px;
+  top: 8px;
+  bottom: 8px;
+  width: 2px;
+  border-radius: 2px;
+  background: var(--border-color);
+}
+
+.changelog-scrubber-progress {
+  position: absolute;
+  left: 14px;
+  top: 8px;
+  width: 2px;
+  height: 0;
+  border-radius: 2px;
+  background: var(--primary-color);
+  transition: height 0.14s ease;
+}
+
+.changelog-scrubber-thumb {
+  position: absolute;
+  left: 10px;
+  top: 8px;
+  width: 10px;
+  height: 10px;
+  border-radius: 50%;
+  background: var(--primary-color);
+  box-shadow: 0 0 0 4px color-mix(in srgb, var(--primary-color) 22%, transparent);
+  transform: translateY(-50%);
+  transition: top 0.12s ease;
+  pointer-events: none;
+  z-index: 3;
+}
+
+.changelog-scrubber-ticks {
+  position: relative;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  padding: 4px 0;
+  z-index: 2;
+}
+
+.changelog-month-tick {
+  position: relative;
+  display: flex;
+  align-items: center;
+  padding: 2px 4px 2px 24px;
+  font-size: 0.72rem;
+  color: var(--text-secondary);
+  border-radius: 6px;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  transition: background-color 0.15s ease, color 0.15s ease;
+}
+
+.changelog-month-tick::before {
+  content: "";
+  position: absolute;
+  left: 12px;
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: var(--border-color);
+}
+
+.changelog-month-tick:hover {
+  color: var(--text-color);
+  background: var(--surface-subtle);
+}
+
+.changelog-month-tick.active {
+  color: var(--primary-color);
+  font-weight: 700;
+}
+
+.changelog-month-tick.active::before {
+  background: var(--primary-color);
+}
+
+.changelog-scrub-tooltip {
+  position: absolute;
+  right: 112px;
+  background: #111827;
+  color: #ffffff;
+  font-size: 0.76rem;
+  font-weight: 500;
+  padding: 5px 10px;
+  border-radius: 7px;
+  white-space: nowrap;
+  pointer-events: none;
+  opacity: 0;
+  transform: translateY(-50%);
+  transition: opacity 0.12s ease;
+  box-shadow: 0 8px 20px rgba(0, 0, 0, 0.28);
+  z-index: 10;
+}
+
+.changelog-scrub-tooltip.show {
+  opacity: 1;
+}
+
+@media (max-width: 640px) {
+  .changelog-mobile-months {
+    display: flex;
+  }
+
+  .changelog-timeline-shell {
+    grid-template-columns: 1fr;
+    height: min(62vh, 480px);
+  }
+
+  .changelog-timeline-scroll {
+    padding: 16px 14px 20px 18px;
+  }
+
+  .changelog-scrubber-rail {
+    display: none;
+  }
+}

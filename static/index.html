@@ -6306,21 +6306,42 @@
     </div>
   </div>
 
-  <!-- 更新日志模态框 -->
+  <!-- 更新日志模态框（时间轴进度条 + 滚动懒加载） -->
   <div class="modal fade" id="changelogModal" tabindex="-1">
-    <div class="modal-dialog modal-lg modal-dialog-scrollable">
-      <div class="modal-content">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+      <div class="modal-content changelog-modal-content">
         <div class="modal-header">
-          <h5 class="modal-title">
-            <i class="bi bi-clock-history me-2"></i>更新日志
-          </h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            <h5 class="modal-title mb-0">
+              <i class="bi bi-clock-history me-2"></i>更新日志
+            </h5>
+            <span class="badge bg-secondary-subtle text-secondary border changelog-loaded-badge" id="changelogLoadedBadge">加载中...</span>
+          </div>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
         </div>
-        <div class="modal-body" id="changelogContent">
-          <!-- 动态加载更新日志内容 -->
+        <div class="modal-body p-0" id="changelogContent">
+          <div class="changelog-mobile-months" id="changelogMobileMonths"></div>
+          <div class="changelog-timeline-shell">
+            <div class="changelog-timeline-scroll" id="changelogScrollArea">
+              <div class="changelog-timeline-list" id="changelogTimelineList"></div>
+              <div class="changelog-load-sentinel" id="changelogLoadSentinel">正在加载更新日志...</div>
+            </div>
+            <div class="changelog-scrubber-rail" id="changelogScrubberRail" aria-label="版本时间轴导航">
+              <div class="changelog-scrubber-meta" id="changelogCurrentVersion">-</div>
+              <div class="changelog-scrubber-track" id="changelogScrubberTrack">
+                <div class="changelog-scrubber-line"></div>
+                <div class="changelog-scrubber-progress" id="changelogScrubberProgress"></div>
+                <div class="changelog-scrubber-thumb" id="changelogScrubberThumb"></div>
+                <div class="changelog-scrubber-ticks" id="changelogScrubberTicks"></div>
+              </div>
+              <div class="changelog-scrubber-meta" id="changelogTotalCount">-</div>
+              <div class="changelog-scrub-tooltip" id="changelogScrubTooltip"></div>
+            </div>
+          </div>
         </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+        <div class="modal-footer justify-content-between flex-wrap gap-2">
+          <small class="text-muted">向下滚动自动加载更多 · 右侧时间条支持点击或拖动直达</small>
+          <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">关闭</button>
         </div>
       </div>
     </div>

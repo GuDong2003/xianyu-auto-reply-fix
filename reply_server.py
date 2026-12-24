@@ -1727,6 +1727,27 @@ def get_site_branding_config():
     )
 
 
+@app.get('/api/changelog')
+def get_paginated_changelog_api(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(6, ge=1, le=50),
+    include_index: bool = Query(False),
+):
+    """公开接口：分页返回本地更新日志明细及轻量时间轴索引，供弹窗按需懒加载。"""
+    from utils.changelog_loader import get_paginated_changelog
+
+    payload = get_paginated_changelog(
+        static_dir,
+        offset=offset,
+        limit=limit,
+        include_index=include_index,
+    )
+    return JSONResponse(
+        content=payload,
+        headers={'Cache-Control': 'no-cache'},
+    )
+
+
 @app.get('/api/branding/{slot}')
 def get_site_branding_asset(slot: str, v: Optional[str] = None):
     """公开接口：读取站点自定义 Logo 或 Favicon，缺失时自动回退默认图标。"""

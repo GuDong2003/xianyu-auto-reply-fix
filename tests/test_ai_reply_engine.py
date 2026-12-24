@@ -259,6 +259,94 @@ class AIReplyEngineUnitTests(unittest.TestCase):
                 self.engine._call_dashscope_api(ds_settings, messages)
             self.assertIn('finish_reason=length', ctx.exception.user_message)
 
+    def test_openai_responses_skips_temperature_for_gpt5_and_reasoning_models(self):
+        messages = [{'role': 'user', 'content': '包邮吗'}]
+        ok_resp = _mock_response(200, {'output_text': '包邮的亲'})
+
+        for model_name in ('gpt-5.6-luna', 'openai/gpt-5-mini', 'o1', 'o3-mini', 'o4-mini'):
+            with self.subTest(model_name=model_name):
+                settings = {
+                    'base_url': 'https://api.example.invalid/v1',
+                    'api_key': 'sk-test',
+                    'model_name': model_name,
+                    'api_type': 'openai_responses',
+                }
+                with mock.patch('ai_reply_engine.requests.post', return_value=ok_resp) as post_mock:
+                    self.assertEqual(self.engine._call_openai_responses_api(settings, messages), '包邮的亲')
+                self.assertNotIn('temperature', post_mock.call_args.kwargs['json'])
+
+        gpt4_settings = {
+            'base_url': 'https://api.example.invalid/v1',
+            'api_key': 'sk-test',
+            'model_name': 'gpt-4.1',
+            'api_type': 'openai_responses',
+        }
+        with mock.patch('ai_reply_engine.requests.post', return_value=ok_resp) as post_mock:
+            self.assertEqual(self.engine._call_openai_responses_api(gpt4_settings, messages), '包邮的亲')
+        self.assertEqual(post_mock.call_args.kwargs['json']['temperature'], 0.7)
+
+    def test_openai_responses_retries_without_temperature_on_http_400(self):
+        messages = [{'role': 'user', 'content': '在吗'}]
+        settings = {
+            'base_url': 'https://api.example.invalid/v1',
+            'api_key': 'sk-test',
+            'model_name': 'custom-luna-pro',
+            'api_type': 'openai_responses',
+        }
+        err_400 = _mock_response(400, {
+            'error': {'message': "Unsupported parameter: 'temperature' is not supported with this model."},
+        })
+        ok_resp = _mock_response(200, {'output_text': '在的亲'})
+
+        with mock.patch('ai_reply_engine.requests.post', side_effect=[err_400, ok_resp]) as post_mock:
+            self.assertEqual(self.engine._call_openai_responses_api(settings, messages), '在的亲')
+
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertIn('temperature', post_mock.call_args_list[0].kwargs['json'])
+        self.assertNotIn('temperature', post_mock.call_args_list[1].kwargs['json'])
+
+    def test_openai_chat_and_azure_retry_without_temperature_and_max_tokens_on_http_400(self):
+        messages = [{'role': 'user', 'content': '可以便宜点吗'}]
+        chat_settings = {
+            'base_url': 'https://api.example.invalid/v1',
+            'api_key': 'sk-test',
+            'model_name': 'custom-reasoning-alias',
+            'api_type': 'openai',
+        }
+        err_temp = _mock_response(400, {
+            'error': {'message': "Unsupported parameter: 'temperature' is not supported with this model."},
+        })
+        err_max = _mock_response(400, {
+            'error': {'message': "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead."},
+        })
+        ok_chat = _mock_response(200, {
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '亲，最低价了哦'}}],
+        })
+
+        with mock.patch('ai_reply_engine.requests.post', side_effect=[err_temp, err_max, ok_chat]) as post_mock:
+            self.assertEqual(self.engine._call_openai_chat_api(chat_settings, messages), '亲，最低价了哦')
+
+        self.assertEqual(post_mock.call_count, 3)
+        self.assertIn('temperature', post_mock.call_args_list[0].kwargs['json'])
+        self.assertNotIn('temperature', post_mock.call_args_list[1].kwargs['json'])
+        self.assertIn('max_tokens', post_mock.call_args_list[1].kwargs['json'])
+        self.assertNotIn('max_tokens', post_mock.call_args_list[2].kwargs['json'])
+        self.assertEqual(
+            post_mock.call_args_list[2].kwargs['json']['max_completion_tokens'],
+            self.engine_module.DEFAULT_MAX_TOKENS,
+        )
+
+        azure_settings = {
+            'base_url': 'https://demo.openai.azure.com/openai/deployments/custom-alias',
+            'api_key': 'azure-secret',
+            'model_name': 'custom-alias',
+            'api_type': 'azure_openai',
+        }
+        with mock.patch('ai_reply_engine.requests.post', side_effect=[err_temp, ok_chat]) as post_mock:
+            self.assertEqual(self.engine._call_azure_openai_api(azure_settings, messages), '亲，最低价了哦')
+        self.assertEqual(post_mock.call_count, 2)
+        self.assertNotIn('temperature', post_mock.call_args_list[1].kwargs['json'])
+
     def test_http_errors_and_timeouts_return_clear_sanitized_messages(self):
         settings = {
             'base_url': 'https://openrouter.ai/api/v1',

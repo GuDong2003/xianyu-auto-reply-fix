@@ -32,6 +32,20 @@ _SENSITIVE_QUERY_RE = re.compile(
 _BEARER_TOKEN_RE = re.compile(r'(Bearer\s+)[^\s"\'<>]+', re.IGNORECASE)
 _HTML_TAG_RE = re.compile(r'<[^>]+>')
 _VERSION_PATH_RE = re.compile(r'/v\d+$', re.IGNORECASE)
+_NO_TEMPERATURE_MODEL_RE = re.compile(
+    r'^(?:o[134](?:[-.\s_]|$)|gpt-5(?:[-.\s_]|$))',
+    re.IGNORECASE,
+)
+_UNSUPPORTED_TEMPERATURE_RE = re.compile(
+    r"temperature.*(?:not supported|unsupported|only the default|does not support)|"
+    r"(?:unsupported|unknown)\s+parameter[^\n]*temperature",
+    re.IGNORECASE,
+)
+_UNSUPPORTED_MAX_TOKENS_RE = re.compile(
+    r"max_tokens.*(?:not supported|unsupported|use\s+'?max_completion_tokens'?)|"
+    r"(?:unsupported|unknown)\s+parameter[^\n]*max_tokens",
+    re.IGNORECASE,
+)
 
 
 class AIReplyGenerationError(Exception):
@@ -326,6 +340,64 @@ class AIReplyEngine:
             raise AIReplyGenerationError(f"{provider_name}响应格式异常，请检查接口配置")
 
         return result
+
+    @staticmethod
+    def _supports_temperature(model_name: str) -> bool:
+        """判断模型名是否默认支持自定义 temperature（兼容 provider/model 写法）。"""
+        normalized = str(model_name or '').strip().lower()
+        if not normalized:
+            return True
+        leaf = normalized.rsplit('/', 1)[-1]
+        return not bool(_NO_TEMPERATURE_MODEL_RE.match(leaf))
+
+    def _post_json_with_param_fallback(
+        self,
+        provider_name: str,
+        url: str,
+        headers: dict,
+        payload: dict,
+        settings: dict,
+        *,
+        timeout: int = DEFAULT_REQUEST_TIMEOUT,
+        allow_max_completion_tokens_fallback: bool = False,
+    ) -> dict:
+        """执行 JSON POST；若上游返回 HTTP 400 提示不支持 temperature/max_tokens，自动降级参数重试。"""
+        current_payload = dict(payload)
+        for _ in range(3):
+            try:
+                return self._post_json(
+                    provider_name,
+                    url,
+                    headers,
+                    current_payload,
+                    settings,
+                    timeout=timeout,
+                )
+            except AIReplyGenerationError as exc:
+                if exc.status_code != 400:
+                    raise
+                detail = exc.user_message or ''
+                retried = False
+                if 'temperature' in current_payload and _UNSUPPORTED_TEMPERATURE_RE.search(detail):
+                    current_payload = {k: v for k, v in current_payload.items() if k != 'temperature'}
+                    logger.warning(f"{provider_name}模型不支持 temperature 参数，已自动移除并重试")
+                    retried = True
+                elif (
+                    allow_max_completion_tokens_fallback
+                    and 'max_tokens' in current_payload
+                    and 'max_completion_tokens' not in current_payload
+                    and _UNSUPPORTED_MAX_TOKENS_RE.search(detail)
+                ):
+                    max_val = current_payload['max_tokens']
+                    current_payload = {k: v for k, v in current_payload.items() if k != 'max_tokens'}
+                    current_payload['max_completion_tokens'] = max_val
+                    logger.warning(
+                        f"{provider_name}模型不支持 max_tokens 参数，已自动改用 max_completion_tokens 并重试"
+                    )
+                    retried = True
+                if not retried:
+                    raise
+        raise AIReplyGenerationError(f"{provider_name}请求失败（参数降级重试已耗尽）", status_code=400)
 
     def _extract_text_from_content(self, content: Any) -> str:
         """从字符串或内容块列表中安全提取可见回复文本（自动跳过思考块与空值）。"""
@@ -624,16 +696,18 @@ class AIReplyEngine:
             "model": model_name,
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": temperature
         }
+        if temperature is not None and self._supports_temperature(model_name):
+            data["temperature"] = temperature
 
-        result = self._post_json(
+        result = self._post_json_with_param_fallback(
             "OpenAI Chat API",
             url,
             headers,
             data,
             settings,
             timeout=DEFAULT_REQUEST_TIMEOUT,
+            allow_max_completion_tokens_fallback=True,
         )
         return self._extract_openai_chat_content(result, "OpenAI Chat API", settings)
 
@@ -662,10 +736,11 @@ class AIReplyEngine:
             "model": model_name,
             "input": messages,
             "max_output_tokens": max_tokens,
-            "temperature": temperature
         }
+        if temperature is not None and self._supports_temperature(model_name):
+            data["temperature"] = temperature
 
-        result = self._post_json(
+        result = self._post_json_with_param_fallback(
             "OpenAI Responses API",
             url,
             headers,
@@ -800,16 +875,18 @@ class AIReplyEngine:
         data = {
             "messages": messages,
             "max_tokens": max_tokens,
-            "temperature": temperature
         }
+        if temperature is not None and self._supports_temperature(str(settings.get('model_name') or '')):
+            data["temperature"] = temperature
 
-        result = self._post_json(
+        result = self._post_json_with_param_fallback(
             "Azure OpenAI API",
             url,
             headers,
             data,
             settings,
             timeout=DEFAULT_REQUEST_TIMEOUT,
+            allow_max_completion_tokens_fallback=True,
         )
         return self._extract_openai_chat_content(result, "Azure OpenAI API", settings)
 

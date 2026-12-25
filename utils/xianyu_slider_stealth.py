@@ -3625,7 +3625,8 @@ class XianyuSliderStealth:
                     cookie_name_lower = cookie_name.lower()
                     if cookie_name_lower.startswith('x5') or 'x5sec' in cookie_name_lower:
                         x5_cookies[cookie_name] = cookie_value
-                        logger.info(f"【{self.pure_user_id}】x5相关cookie已获取: {cookie_name} = {cookie_value}")
+                        val_len = len(str(cookie_value)) if cookie_value is not None else 0
+                        logger.info(f"【{self.pure_user_id}】x5相关cookie已获取: {cookie_name} (长度: {val_len})")
 
                 logger.info(f"【{self.pure_user_id}】找到{len(x5_cookies)}个x5相关cookies: {list(x5_cookies.keys())}")
 

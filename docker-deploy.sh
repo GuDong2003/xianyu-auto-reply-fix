@@ -191,9 +191,9 @@ show_access_info() {
     fi
     
     echo ""
-    echo "🔐 默认登录信息:"
+    echo "🔐 初始登录信息:"
     echo "   用户名: admin"
-    echo "   密码:   admin123"
+    echo "   密码:   若未设置 ADMIN_PASSWORD，请执行 '$0 logs' 查看首次启动生成的随机初始密码"
     echo ""
     echo "📊 管理命令:"
     echo "   查看状态: $0 status"

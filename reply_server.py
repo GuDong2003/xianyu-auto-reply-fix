@@ -102,7 +102,6 @@ KEYWORDS_FILE = Path(__file__).parent / "回复关键字.txt"
 
 # 简单的用户认证配置
 ADMIN_USERNAME = "admin"
-DEFAULT_ADMIN_PASSWORD = "admin123"  # 系统初始化时的默认密码
 SESSION_TOKENS = {}  # 存储会话token: {token: {'user_id': int, 'username': str, 'timestamp': float}}
 TOKEN_EXPIRE_TIME = 24 * 60 * 60  # token过期时间：24小时
 
@@ -1655,7 +1654,7 @@ def _get_login_page_public_config() -> Dict[str, bool]:
         show_default_login_info = is_show_login_info_enabled(info_str)
     except Exception as e:
         logger.error(f"获取登录信息显示状态失败: {e}")
-        show_default_login_info = not is_show_login_info_forced_disabled()
+        show_default_login_info = False
 
     try:
         captcha_str = db_manager.get_system_setting('login_captcha_enabled')
@@ -9190,7 +9189,7 @@ def get_login_info_status():
         return {"enabled": enabled_bool}
     except Exception as e:
         logger.error(f"获取登录信息显示状态失败: {e}")
-        return {"enabled": not is_show_login_info_forced_disabled()}
+        return {"enabled": False}
 
 
 class RegistrationSettingUpdate(BaseModel):

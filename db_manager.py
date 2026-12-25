@@ -1,5 +1,6 @@
 import sqlite3
 import os
+import sys
 import threading
 import hashlib
 import hmac
@@ -20,6 +21,7 @@ from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
 
 from utils.security_helpers import (
+    generate_initial_admin_password,
     get_default_registration_enabled_str,
     get_default_show_login_info_str,
     is_registration_forced_disabled,
@@ -1753,6 +1755,23 @@ Cookie数量: {cookie_count}
             logger.error(f"数据库版本检查或升级失败: {e}")
             raise
             
+    def _emit_generated_admin_password_notice(self, password: str) -> None:
+        """将首次自动生成的管理员初始密码仅输出到标准错误，避免进入持久化文件日志。"""
+        notice = (
+            "\n"
+            "============================================================\n"
+            "  首次初始化已自动生成管理员初始密码（仅本次输出，不写入日志文件）\n"
+            "  管理员用户名: admin\n"
+            f"  初始登录密码: {password}\n"
+            "  请首次登录后及时修改密码，或在初始化前通过 ADMIN_PASSWORD 环境变量指定。\n"
+            "============================================================\n"
+        )
+        try:
+            sys.stderr.write(notice)
+            sys.stderr.flush()
+        except Exception:
+            pass
+
     def update_admin_user_id(self, cursor):
         """更新admin用户ID"""
         try:
@@ -1762,9 +1781,14 @@ Cookie数量: {cookie_count}
             admin_exists = cursor.fetchone()[0] > 0
 
             if not admin_exists:
-                # 首次创建admin用户，优先读取环境变量 ADMIN_PASSWORD，未配置时沿用默认密码
+                # 首次创建admin用户：优先读取环境变量 ADMIN_PASSWORD；未配置时自动生成随机强密码，不再写死默认密码
                 configured_admin_password = os.getenv('ADMIN_PASSWORD', '').strip()
-                initial_admin_password = configured_admin_password or "admin123"
+                if configured_admin_password:
+                    initial_admin_password = configured_admin_password
+                    generated_random_password = False
+                else:
+                    initial_admin_password = generate_initial_admin_password(16)
+                    generated_random_password = True
                 default_password_hash = self._hash_password(initial_admin_password)
                 # 检查is_admin列是否存在
                 try:
@@ -1779,10 +1803,14 @@ Cookie数量: {cookie_count}
                     INSERT INTO users (username, email, password_hash) VALUES
                     ('admin', 'admin@localhost', ?)
                     ''', (default_password_hash,))
-                if configured_admin_password and configured_admin_password != "admin123":
-                    logger.info("创建默认admin用户，已使用环境变量 ADMIN_PASSWORD 初始化密码")
+                if generated_random_password:
+                    self._emit_generated_admin_password_notice(initial_admin_password)
+                    logger.warning(
+                        "首次初始化未配置 ADMIN_PASSWORD，已为 admin 自动生成随机初始密码"
+                        "（已输出到启动控制台 / docker logs，不写入日志文件），请首次登录后尽快修改"
+                    )
                 else:
-                    logger.info("创建默认admin用户，默认密码已初始化，请尽快修改")
+                    logger.info("创建默认admin用户，已使用环境变量 ADMIN_PASSWORD 初始化密码")
 
             # 获取admin用户ID，用于历史数据绑定
             self._execute_sql(cursor, "SELECT id FROM users WHERE username = 'admin'")
@@ -4464,7 +4492,7 @@ Cookie数量: {cookie_count}
                             chunk = cookie_id_list[start:start + 500]
                             placeholders = ','.join(['?' for _ in chunk])
                             cursor.execute(
-                                f'SELECT id FROM cookies WHERE id IN ({placeholders}) AND user_id != ?',
+                                f'SELECT id FROM cookies WHERE id IN ({placeholders}) AND (user_id IS NULL OR user_id != ?)',
                                 [*chunk, user_id],
                             )
                             if cursor.fetchone():

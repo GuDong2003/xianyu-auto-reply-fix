@@ -31,6 +31,7 @@ class BackupImportSecurityTests(unittest.TestCase):
         cls.resources.enter_context(mock.patch.dict(os.environ, {
             'DB_PATH': str(Path(cls.temp_dir) / 'backup-security-base.db'),
             'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode(),
+            'ADMIN_PASSWORD': 'BackupTestAdmin!2026',
             'SQL_LOG_ENABLED': 'false',
         }))
         cls.resources.enter_context(mock.patch.object(logger, '_log'))
@@ -363,7 +364,8 @@ class BackupImportSecurityTests(unittest.TestCase):
         """新密码使用加盐 scrypt；旧无盐 SHA-256 哈希可登录并在成功后自动静默升级。"""
         admin = self.db.get_user_by_username('admin')
         self.assertTrue(admin['password_hash'].startswith('scrypt$'))
-        self.assertTrue(self.db.verify_user_password('admin', 'admin123'))
+        self.assertTrue(self.db.verify_user_password('admin', 'BackupTestAdmin!2026'))
+        self.assertFalse(self.db.verify_user_password('admin', 'admin123'))
         self.assertFalse(self.db.verify_user_password('admin', 'wrong-pass'))
 
         # 相同明文密码应产生不同加盐哈希
@@ -406,6 +408,45 @@ class BackupImportSecurityTests(unittest.TestCase):
         self.assertTrue(upgraded_hash.startswith('scrypt$'))
         self.assertTrue(self.db.verify_user_password('legacy_user', legacy_pass))
         self.assertFalse(self.db.verify_user_password('legacy_user', 'wrong'))
+
+    def test_user_import_rejects_claiming_legacy_null_user_id_cookie(self):
+        """遗留允许 NULL user_id 的旧表结构中，user_id IS NULL 账号不允许普通用户通过备份导入抢占。"""
+        # 模拟旧版通过 ALTER TABLE cookies ADD COLUMN user_id INTEGER 升级而来、允许 NULL 的表结构
+        with self.db.lock:
+            self.db.conn.execute("PRAGMA foreign_keys = OFF")
+            self.db.conn.execute("ALTER TABLE cookies RENAME TO cookies_strict_bak")
+            self.db.conn.execute(
+                "CREATE TABLE cookies (id TEXT PRIMARY KEY, value TEXT, user_id INTEGER)"
+            )
+            self.db.conn.execute(
+                "INSERT INTO cookies (id, value, user_id) SELECT id, value, user_id FROM cookies_strict_bak"
+            )
+            self.db.conn.execute("DROP TABLE cookies_strict_bak")
+            self.db.conn.execute(
+                "INSERT INTO cookies (id, value, user_id) VALUES (?, ?, NULL)",
+                ('legacy_unowned_shop', 'legacy-cookie-secret'),
+            )
+            self.db.conn.commit()
+            self.db.conn.execute("PRAGMA foreign_keys = ON")
+
+        response = self.upload_backup({
+            'data': {
+                'cookies': {
+                    'columns': ['id', 'value', 'user_id'],
+                    'rows': [['legacy_unowned_shop', 'hijacked-cookie', self.attacker_id]],
+                },
+            },
+        })
+        self.assertEqual(response.status_code, 400)
+
+        # 确认被拒绝后仍保持 user_id IS NULL，未被抢占
+        with self.db.lock:
+            row = self.db.conn.execute(
+                "SELECT user_id FROM cookies WHERE id = ?",
+                ('legacy_unowned_shop',),
+            ).fetchone()
+        self.assertIsNotNone(row)
+        self.assertIsNone(row[0])
 
 
 if __name__ == '__main__':

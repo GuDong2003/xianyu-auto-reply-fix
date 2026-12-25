@@ -178,9 +178,9 @@ python Start.py
 | Docker Compose 国内配置 | `http://localhost:8000` | `http://localhost:8000/docs` | `http://localhost:8000/health` |
 | 本地运行 | `http://localhost:8090` | `http://localhost:8090/docs` | `http://localhost:8090/health` |
 
-默认管理员账号（首次初始化且未自定义密码时）：
+首次初始化管理员账号：
 
 - 用户名：`admin`
-- 密码：`admin123`
+- 密码：优先使用环境变量 `ADMIN_PASSWORD`；若未设置，系统会在首次建库时自动生成 16 位随机强密码并打印到启动控制台 / `docker logs`（不写入日志文件，老库升级不受影响）。
 
-> ⚠️ 首次登录后请立即修改默认密码。
+> ⚠️ 首次登录后请尽快修改初始密码，生产环境建议在 `.env` 中预先设置独立的强密码。

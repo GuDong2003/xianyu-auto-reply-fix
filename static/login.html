@@ -468,28 +468,28 @@
         </a>
       </div>
 
-      <!-- 默认账号提示 -->
+      <!-- 默认账号提示（默认隐藏，仅在后台显式开启后展示用户名提示，不暴露硬编码密码） -->
       <div id="defaultLoginInfo" class="mt-4 p-3 bg-light rounded-3">
         <div class="text-center">
           <small class="text-muted">
             <i class="bi bi-info-circle me-1"></i>
-            默认登录账号
+            首次初始化登录提示
           </small>
         </div>
         <div class="mt-2">
           <div class="d-flex justify-content-between align-items-center mb-1">
-            <small class="text-muted">用户名：</small>
+            <small class="text-muted">管理员用户名：</small>
             <code class="bg-white px-2 py-1 rounded">admin</code>
           </div>
-          <div class="d-flex justify-content-between align-items-center">
-            <small class="text-muted">密码：</small>
-            <code class="bg-white px-2 py-1 rounded">admin123</code>
+          <div class="d-flex justify-content-between align-items-center gap-2">
+            <small class="text-muted flex-shrink-0">初始密码：</small>
+            <small class="text-muted text-end">请查看启动控制台 / <code>docker logs</code> 或环境变量 <code>ADMIN_PASSWORD</code></small>
           </div>
         </div>
         <div class="text-center mt-2">
           <button type="button" class="btn btn-sm btn-outline-primary" onclick="fillDefaultCredentials()">
             <i class="bi bi-arrow-down-circle me-1"></i>
-            使用默认账号
+            填入管理员用户名
           </button>
         </div>
       </div>
@@ -667,22 +667,20 @@
       loadEmailSecurityCaptcha();
     }
 
-    // 填充默认登录凭据
+    // 填充管理员用户名（不再硬编码填充默认密码）
     function fillDefaultCredentials() {
-      document.getElementById('username').value = 'admin';
-      document.getElementById('password').value = 'admin123';
-      hideError();
-
-      // 添加一个小动画效果
       const usernameInput = document.getElementById('username');
       const passwordInput = document.getElementById('password');
+      usernameInput.value = 'admin';
+      hideError();
 
       usernameInput.style.backgroundColor = '#e3f2fd';
-      passwordInput.style.backgroundColor = '#e3f2fd';
+      if (passwordInput) {
+        passwordInput.focus();
+      }
 
       setTimeout(() => {
         usernameInput.style.backgroundColor = '';
-        passwordInput.style.backgroundColor = '';
       }, 1000);
     }
     

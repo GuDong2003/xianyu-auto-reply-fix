@@ -45,7 +45,8 @@ services:
       - SQL_LOG_ENABLED=${SQL_LOG_ENABLED:-true}
       - SQL_LOG_LEVEL=${SQL_LOG_LEVEL:-INFO}
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
-      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-admin123}
+      # 首次初始化管理员密码（留空时将在首次启动自动生成随机强密码并输出到容器日志 docker logs）
+      - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
       - JWT_SECRET_KEY=${JWT_SECRET_KEY:-default-secret-key}
       - SESSION_TIMEOUT=${SESSION_TIMEOUT:-3600}
       # 多用户系统配置

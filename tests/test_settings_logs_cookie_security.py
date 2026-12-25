@@ -327,6 +327,7 @@ class BatchOneSecurityTests(unittest.TestCase):
             (self.repo_root / 'XianyuAutoAsync.py', 'Cookie内容: {result}'),
             (self.repo_root / 'utils' / 'xianyu_slider_stealth.py', '完整Cookie内容:'),
             (self.repo_root / 'utils' / 'xianyu_slider_stealth.py', 'Cookie字符串格式:'),
+            (self.repo_root / 'utils' / 'xianyu_slider_stealth.py', 'x5相关cookie已获取: {cookie_name} = {cookie_value}'),
             (self.repo_root / 'utils' / 'slider_patch.py', 'logger.info(f"Cookie字符串:" + cookie_str)'),
         ]
         for path, forbidden in checks:

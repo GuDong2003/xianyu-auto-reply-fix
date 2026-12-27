@@ -68,7 +68,7 @@ docker compose up -d
 - API 文档：`http://localhost:9000/docs`
 - 健康检查：`http://localhost:9000/health`
 
-首次初始化的默认管理员账号为 `admin` / `admin123`。该默认值仅用于本地初始化，请在首次登录后立即修改，并确保 `.env` 中已设置独立的强密码和 JWT 密钥。
+首次初始化的管理员账号为 `admin`。如未在 `.env` 中配置 `ADMIN_PASSWORD`，系统会在首次启动时自动生成 16 位随机强密码并打印到启动控制台 / `docker logs`（不写入日志文件）；已有数据库重启升级不会覆盖原有密码。请在首次登录后及时修改密码，并确保 `.env` 中已设置独立的 `JWT_SECRET_KEY`。
 
 默认持久化目录为 `data/`、`logs/` 和 `backups/`；升级或重建容器前请先备份。
 

@@ -34,14 +34,24 @@
 
       var cachedThemeColor = localStorage.getItem('themeColor');
       if (/^#[0-9A-Fa-f]{6}$/.test(cachedThemeColor)) {
+        var hoverHex = adjustBrightness(cachedThemeColor, -20);
         document.documentElement.style.setProperty('--primary-color', cachedThemeColor);
-        document.documentElement.style.setProperty('--primary-hover', adjustBrightness(cachedThemeColor, -20));
+        document.documentElement.style.setProperty('--primary-hover', hoverHex);
         document.documentElement.style.setProperty('--primary-light', adjustBrightness(cachedThemeColor, 40));
+        document.documentElement.style.setProperty('--bs-primary', cachedThemeColor);
+        document.documentElement.style.setProperty('--bs-link-color', cachedThemeColor);
+        document.documentElement.style.setProperty('--bs-link-hover-color', hoverHex);
       }
 
-      var savedMode = localStorage.getItem('darkMode');
-      if (savedMode === 'dark') {
+      var savedMode = localStorage.getItem('darkMode') || 'light';
+      var isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var shouldBeDark = savedMode === 'dark' || (savedMode === 'auto' && isSystemDark);
+      if (shouldBeDark) {
         document.documentElement.setAttribute('data-theme', 'dark');
+        document.documentElement.setAttribute('data-bs-theme', 'dark');
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+        document.documentElement.setAttribute('data-bs-theme', 'light');
       }
       // 主题设置完成，显示页面
       document.documentElement.classList.add('theme-ready');
@@ -50,7 +60,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
-  <link rel="stylesheet" href="/static/css/app.css">
+  <link rel="stylesheet" href="/static/css/app.css?v=1.2.18">
   <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
 </head>
 <body>
@@ -171,7 +181,7 @@
       <!-- 管理员专用菜单 -->
       <div id="adminMenuSection" style="display: none;">
         <div class="nav-divider mt-3 mb-2">
-          <small class="text-white-50">管理员功能</small>
+          <small>管理员功能</small>
         </div>
         <div class="nav-item" data-menu-id="user-management">
           <a href="javascript:void(0)" class="nav-link" onclick="showSection('user-management')">
@@ -208,7 +218,7 @@
 
       <!-- 底部分隔符 -->
       <div class="nav-divider mt-3 mb-2">
-        <small class="text-white-50">系统操作</small>
+        <small>系统操作</small>
       </div>
       <div class="nav-item">
         <a href="javascript:void(0)" class="nav-link" onclick="logout()">
@@ -483,14 +493,14 @@
             <!-- 添加方式选择 -->
             <div class="row mb-4">
               <div class="col-12">
-                <div class="d-grid gap-2 d-md-flex justify-content-md-center">
-                  <button type="button" class="btn btn-lg me-md-2 flex-fill qr-login-btn" onclick="showQRCodeLogin()" style="max-width: 300px;">
+                <div class="d-grid gap-2 d-md-flex flex-wrap justify-content-md-center">
+                  <button type="button" class="btn btn-lg flex-fill qr-login-btn" onclick="showQRCodeLogin()" style="max-width: 300px;">
                     <i class="bi bi-qr-code me-2"></i>
                     <span class="fw-bold">扫码登录</span>
                     <br>
                     <small class="opacity-75">适合直接添加新账号</small>
                   </button>
-                  <button type="button" class="btn btn-outline-info btn-lg me-md-2 flex-fill qr-login-lite-btn" onclick="showQRCodeLogin('lite')" style="max-width: 300px;">
+                  <button type="button" class="btn btn-outline-info btn-lg flex-fill qr-login-lite-btn" onclick="showQRCodeLogin('lite')" style="max-width: 300px;">
                     <i class="bi bi-qr-code-scan me-2"></i>
                     <span class="fw-bold">轻量扫码</span>
                     <br>
@@ -636,16 +646,16 @@
 
         <!-- Cookie列表卡片 -->
         <div class="card">
-          <div class="card-header d-flex justify-content-between align-items-center">
+          <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
             <span><i class="bi bi-list-ul me-2"></i>账号列表</span>
-            <div class="d-flex align-items-center gap-2">
+            <div class="d-flex align-items-center flex-wrap gap-2">
               <div id="debounce-delay-control" class="input-group input-group-sm" style="width: auto; display: none;">
                 <span class="input-group-text">回复延迟</span>
                 <input type="text" class="form-control text-center" id="debounceDelay" value="3" style="width: 50px;" inputmode="numeric" pattern="[0-9]*">
                 <span class="input-group-text">秒</span>
                 <button class="btn btn-sm btn-outline-primary" onclick="saveDebounceDelay()">保存</button>
               </div>
-              <div class="btn-group">
+              <div class="btn-group flex-wrap">
                 <button class="btn btn-sm btn-outline-success" onclick="openDefaultReplyManager()">
                   <i class="bi bi-chat-text me-1"></i>默认回复管理
                 </button>
@@ -1198,44 +1208,42 @@
         <!-- 筛选和搜索 -->
         <div class="card mb-4">
           <div class="card-body">
-            <div class="row align-items-end mb-3">
-              <div class="col-md-6">
+            <div class="row g-3 align-items-end mb-3">
+              <div class="col-md-5 col-lg-4">
                 <label for="itemCookieFilter" class="form-label">筛选账号</label>
                 <select class="form-select" id="itemCookieFilter" onchange="loadItemsByCookie()">
                   <option value="">所有账号</option>
                 </select>
               </div>
 
-              <div class="col-md-6">
-                <div class="d-flex justify-content-end align-items-end gap-2">
+              <div class="col-md-7 col-lg-8">
+                <div class="d-flex flex-wrap justify-content-md-end align-items-end gap-2">
                   <!-- 页码输入 -->
                   <div class="d-flex align-items-center gap-2">
-                    <label for="pageNumber" class="form-label mb-0 text-nowrap">页码:</label>
+                    <label for="pageNumber" class="form-label mb-0 text-nowrap">页码</label>
                     <input type="number" class="form-control" id="pageNumber" placeholder="页码" min="1" value="1" style="width: 80px;">
                   </div>
-                  <div class="d-flex gap-2">
-                    <button id="syncPageItemsBtn" class="btn btn-success" onclick="getAllItemsFromAccount(this)">
-                      <i class="bi bi-download me-1"></i>同步指定页
-                    </button>
-                    <button id="syncAllItemsBtn" class="btn btn-warning" onclick="getAllItemsFromAccountAll(this)">
-                      <i class="bi bi-collection me-1"></i>同步所有页
-                    </button>
-                    <button class="btn btn-primary" onclick="refreshItems()">
-                      <i class="bi bi-arrow-clockwise me-1"></i>刷新列表
-                    </button>
-                  </div>
+                  <button id="syncPageItemsBtn" class="btn btn-success" onclick="getAllItemsFromAccount(this)">
+                    <i class="bi bi-download me-1"></i>同步指定页
+                  </button>
+                  <button id="syncAllItemsBtn" class="btn btn-warning" onclick="getAllItemsFromAccountAll(this)">
+                    <i class="bi bi-collection me-1"></i>同步所有页
+                  </button>
+                  <button class="btn btn-primary" onclick="refreshItems()">
+                    <i class="bi bi-arrow-clockwise me-1"></i>刷新列表
+                  </button>
                 </div>
               </div>
             </div>
 
-            <div class="d-flex align-items-center gap-2 mb-2">
-              <label for="itemListingFilter" class="form-label mb-0">商品状态</label>
-              <select id="itemListingFilter" class="form-select form-select-sm w-auto" onchange="filterItems()">
+            <div class="d-flex flex-wrap align-items-center gap-2 mb-2">
+              <label for="itemListingFilter" class="form-label mb-0 text-nowrap">商品状态</label>
+              <select id="itemListingFilter" class="form-select w-auto" onchange="filterItems()">
                 <option value="listed">在售商品</option>
                 <option value="unlisted">非在售商品</option>
                 <option value="all">所有商品</option>
               </select>
-              <button type="button" class="btn btn-sm btn-outline-secondary" onclick="showDuplicateItems()">
+              <button type="button" class="btn btn-outline-secondary" onclick="showDuplicateItems()">
                 <i class="bi bi-exclamation-triangle me-1"></i>查重复商品
               </button>
             </div>
@@ -1247,21 +1255,27 @@
 
         <!-- 商品列表 -->
         <div class="card">
-          <div class="card-header d-flex justify-content-between align-items-center">
-            <div class="d-flex align-items-center gap-3">
-              <input type="text" class="form-control" id="itemSearchInput"
-                     placeholder="搜索商品标题或详情..." style="width: 300px;">
-              <h5 class="mb-0">商品列表(自动发货根据商品标题和商品详情匹配关键字)</h5>
+          <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <div>
+              <h5 class="mb-0"><i class="bi bi-box-seam me-2"></i>商品列表</h5>
+              <small class="text-muted">自动发货根据商品标题和商品详情匹配关键字</small>
             </div>
             <button class="btn btn-sm btn-outline-danger" onclick="batchDeleteItems()" id="batchDeleteBtn" disabled>
-              <i class="bi bi-trash"></i> 批量删除
+              <i class="bi bi-trash me-1"></i>批量删除
             </button>
           </div>
           <div class="card-body">
-            <!-- 搜索统计信息 -->
-            <div id="itemSearchStats" class="text-muted small mb-2" style="display: none;">
-              <i class="bi bi-search me-1"></i>
-              <span id="itemSearchStatsText"></span>
+            <!-- 表格工具栏：搜索 + 统计 -->
+            <div class="table-toolbar">
+              <div class="table-toolbar-search">
+                <i class="bi bi-search"></i>
+                <input type="text" class="form-control" id="itemSearchInput"
+                       placeholder="搜索商品标题或详情...">
+              </div>
+              <div id="itemSearchStats" class="text-muted small" style="display: none;">
+                <i class="bi bi-search me-1"></i>
+                <span id="itemSearchStatsText"></span>
+              </div>
             </div>
             <div class="table-responsive">
               <table class="table table-hover">
@@ -1278,7 +1292,7 @@
                     <th style="width: 8%">多规格</th>
                     <th style="width: 8%">多数量发货</th>
                     <th style="width: 10%">更新时间</th>
-                    <th style="width: 15%">操作</th>
+                    <th style="width: 15%" class="text-center">操作</th>
                   </tr>
                 </thead>
                 <tbody id="itemsTableBody">
@@ -1292,11 +1306,11 @@
 
           <!-- 分页控件 -->
           <div class="card-footer" id="itemsPagination">
-            <div class="d-flex justify-content-between align-items-center">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
               <div class="text-muted small">
                 <span id="itemsPageInfo">显示第 1-10 条，共 0 条记录</span>
               </div>
-              <div class="d-flex align-items-center gap-2">
+              <div class="d-flex align-items-center flex-wrap gap-2">
                 <div class="btn-group" role="group">
                   <button type="button" class="btn btn-outline-secondary btn-sm" id="itemsFirstPage" onclick="goToItemsPage(1)" disabled>
                     <i class="bi bi-chevron-double-left"></i>
@@ -1349,7 +1363,7 @@
         <!-- Cookie筛选 -->
         <div class="card mb-4">
           <div class="card-body">
-            <div class="row align-items-end">
+            <div class="row g-3 align-items-end">
               <div class="col-md-6">
                 <label for="itemReplayCookieFilter" class="form-label">筛选账号</label>
                 <select class="form-select" id="itemReplayCookieFilter" onchange="loadItemsReplayByCookie()">
@@ -1357,15 +1371,13 @@
                 </select>
               </div>
               <div class="col-md-6">
-                <div class="d-flex justify-content-end align-items-end gap-2">
-                  <div class="d-flex gap-2">
-                    <button class="btn btn-success" onclick="showItemReplayEdit()">
-                      添加商品回复
-                    </button>
-                    <button class="btn btn-primary" onclick="refreshItemReplayS()">
-                      <i class="bi bi-arrow-clockwise me-1"></i>刷新
-                    </button>
-                  </div>
+                <div class="d-flex flex-wrap justify-content-md-end align-items-end gap-2">
+                  <button class="btn btn-success" onclick="showItemReplayEdit()">
+                    <i class="bi bi-plus-lg me-1"></i>添加商品回复
+                  </button>
+                  <button class="btn btn-primary" onclick="refreshItemReplayS()">
+                    <i class="bi bi-arrow-clockwise me-1"></i>刷新
+                  </button>
                 </div>
               </div>
             </div>
@@ -1394,7 +1406,7 @@
                     <th style="width: 20%">商品内容</th>
                     <th style="width: 18%">回复内容</th>
                     <th style="width: 10%">更新时间</th>
-                    <th style="width: 15%">操作</th>
+                    <th style="width: 15%" class="text-center">操作</th>
                   </tr>
                 </thead>
                 <tbody id="itemReplaysTableBody">
@@ -1500,71 +1512,77 @@
         <p class="text-muted mb-0">查看和管理所有订单信息</p>
       </div>
       <div class="content-body">
-        <!-- Cookie筛选器 -->
-        <div class="row mb-3">
-          <div class="col-md-4">
-            <label class="form-label">筛选账号</label>
-            <select class="form-select" id="orderCookieFilter" onchange="loadOrdersByCookie()">
-              <option value="">所有账号</option>
-            </select>
-          </div>
-          <div class="col-md-4">
-            <label class="form-label">订单状态</label>
-            <select class="form-select" id="orderStatusFilter" onchange="filterOrders()">
-              <option value="">所有状态</option>
-              <option value="processing">处理中</option>
-              <option value="pending_payment">待付款</option>
-              <option value="pending_ship">待发货</option>
-              <option value="partial_success">部分发货</option>
-              <option value="partial_pending_finalize">待补确认</option>
-              <option value="shipped">已发货</option>
-              <option value="completed">交易成功</option>
-              <option value="refunding">退款中</option>
-              <option value="cancelled">交易关闭</option>
-              <option value="unknown">未知</option>
-            </select>
-          </div>
-          <div class="col-md-4">
-            <label class="form-label">&nbsp;</label>
-            <div class="d-flex gap-2 flex-wrap justify-content-md-end">
-              <button class="btn btn-primary" onclick="openOrderHistorySyncModal()">
-                <i class="bi bi-clock-history"></i> 历史同步
-              </button>
-              <button class="btn btn-outline-warning" onclick="openOrderRecoverModal()">
-                <i class="bi bi-search"></i> 按订单ID补抓
-              </button>
-              <button class="btn btn-outline-primary" onclick="refreshOrders()">
-                <i class="bi bi-arrow-clockwise"></i> 刷新
-              </button>
-              <button class="btn btn-outline-secondary" onclick="clearOrderFilters()">
-                <i class="bi bi-x-circle"></i> 清空筛选
-              </button>
+        <!-- 筛选器卡片（与商品管理保持一致） -->
+        <div class="card mb-4">
+          <div class="card-body">
+            <div class="row g-3 align-items-end">
+              <div class="col-md-4 col-lg-3">
+                <label class="form-label" for="orderCookieFilter">筛选账号</label>
+                <select class="form-select" id="orderCookieFilter" onchange="loadOrdersByCookie()">
+                  <option value="">所有账号</option>
+                </select>
+              </div>
+              <div class="col-md-4 col-lg-3">
+                <label class="form-label" for="orderStatusFilter">订单状态</label>
+                <select class="form-select" id="orderStatusFilter" onchange="filterOrders()">
+                  <option value="">所有状态</option>
+                  <option value="processing">处理中</option>
+                  <option value="pending_payment">待付款</option>
+                  <option value="pending_ship">待发货</option>
+                  <option value="partial_success">部分发货</option>
+                  <option value="partial_pending_finalize">待补确认</option>
+                  <option value="shipped">已发货</option>
+                  <option value="completed">交易成功</option>
+                  <option value="refunding">退款中</option>
+                  <option value="cancelled">交易关闭</option>
+                  <option value="unknown">未知</option>
+                </select>
+              </div>
+              <div class="col-md-4 col-lg-6">
+                <div class="d-flex gap-2 flex-wrap justify-content-lg-end">
+                  <button class="btn btn-primary" onclick="openOrderHistorySyncModal()">
+                    <i class="bi bi-clock-history me-1"></i>历史同步
+                  </button>
+                  <button class="btn btn-outline-warning" onclick="openOrderRecoverModal()">
+                    <i class="bi bi-search me-1"></i>按订单ID补抓
+                  </button>
+                  <button class="btn btn-outline-primary" onclick="refreshOrders()">
+                    <i class="bi bi-arrow-clockwise me-1"></i>刷新
+                  </button>
+                  <button class="btn btn-outline-secondary" onclick="clearOrderFilters()">
+                    <i class="bi bi-x-circle me-1"></i>清空筛选
+                  </button>
+                </div>
+              </div>
             </div>
           </div>
         </div>
 
         <!-- 订单列表 -->
         <div class="card">
-          <div class="card-header d-flex justify-content-between align-items-center">
-            <div class="d-flex align-items-center gap-3">
-              <input type="text" class="form-control" id="orderSearchInput"
-                     placeholder="搜索订单ID、商品ID、买家ID或昵称..." style="width: 300px;">
-              <h5 class="mb-0">订单列表</h5>
-            </div>
-            <div class="d-flex gap-2">
+          <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+            <h5 class="mb-0"><i class="bi bi-receipt me-2"></i>订单列表</h5>
+            <div class="d-flex gap-2 flex-wrap">
               <button class="btn btn-sm btn-outline-primary" onclick="batchRefreshOrders()" id="batchRefreshOrdersBtn" disabled>
-                <i class="bi bi-arrow-clockwise"></i> 批量刷新
+                <i class="bi bi-arrow-clockwise me-1"></i>批量刷新
               </button>
               <button class="btn btn-sm btn-outline-danger" onclick="batchDeleteOrders()" id="batchDeleteOrdersBtn" disabled>
-                <i class="bi bi-trash"></i> 批量删除
+                <i class="bi bi-trash me-1"></i>批量删除
               </button>
             </div>
           </div>
           <div class="card-body">
-            <!-- 搜索统计信息 -->
-            <div id="orderSearchStats" class="text-muted small mb-2" style="display: none;">
-              <i class="bi bi-search me-1"></i>
-              <span id="orderSearchStatsText"></span>
+            <!-- 表格工具栏：搜索 + 统计 -->
+            <div class="table-toolbar">
+              <div class="table-toolbar-search">
+                <i class="bi bi-search"></i>
+                <input type="text" class="form-control" id="orderSearchInput"
+                       placeholder="搜索订单ID、商品ID、买家ID或昵称...">
+              </div>
+              <div id="orderSearchStats" class="text-muted small" style="display: none;">
+                <i class="bi bi-search me-1"></i>
+                <span id="orderSearchStatsText"></span>
+              </div>
             </div>
             <div class="table-responsive">
               <table class="table table-hover">
@@ -1596,11 +1614,11 @@
 
           <!-- 分页控件 -->
           <div class="card-footer" id="ordersPagination">
-            <div class="d-flex justify-content-between align-items-center">
+            <div class="d-flex justify-content-between align-items-center flex-wrap gap-2">
               <div class="text-muted small">
                 <span id="ordersPageInfo">显示第 1-10 条，共 0 条记录</span>
               </div>
-              <div class="d-flex align-items-center gap-2">
+              <div class="d-flex align-items-center flex-wrap gap-2">
                 <div class="btn-group" role="group">
                   <button type="button" class="btn btn-outline-secondary btn-sm" id="ordersFirstPage" onclick="goToOrdersPage(1)" disabled>
                     <i class="bi bi-chevron-double-left"></i>
@@ -2771,9 +2789,9 @@
             </button>
           </div>
           <div class="card-body">
-            <div class="row align-items-center">
+            <div class="row g-3 align-items-end">
               <div class="col-md-3">
-                <label class="form-label">显示行数</label>
+                <label class="form-label" for="logLines">显示行数</label>
                 <select class="form-select" id="logLines" onchange="loadSystemLogs()">
                   <option value="50">50行</option>
                   <option value="100" selected>100行</option>
@@ -2782,9 +2800,9 @@
                   <option value="1000">1000行</option>
                 </select>
               </div>
-              <div class="col-md-4">
+              <div class="col-md-5">
                 <label class="form-label">日志级别过滤</label>
-                <div class="d-flex gap-2 flex-wrap">
+                <div class="control-inline-slot d-flex gap-2 flex-wrap">
                   <span class="badge bg-secondary filter-badge active" data-level="" onclick="filterLogsByLevel('')">
                     全部
                   </span>
@@ -2802,23 +2820,22 @@
                   </span>
                 </div>
               </div>
-              <div class="col-md-3">
+              <div class="col-md-2">
                 <label class="form-label">自动刷新</label>
-                <div class="form-check form-switch">
-                  <input class="form-check-input" type="checkbox" id="autoRefreshLogs" onchange="toggleLogAutoRefresh()">
-                  <label class="form-check-label" for="autoRefreshLogs">
-                    <span id="autoRefreshLogLabel">关闭</span>
-                    <i id="autoRefreshLogIcon" class="bi bi-circle" style="display: none;"></i>
-                  </label>
+                <div class="control-inline-slot">
+                  <div class="form-check form-switch mb-0">
+                    <input class="form-check-input" type="checkbox" id="autoRefreshLogs" onchange="toggleLogAutoRefresh()">
+                    <label class="form-check-label" for="autoRefreshLogs">
+                      <span id="autoRefreshLogLabel">关闭</span>
+                      <i id="autoRefreshLogIcon" class="bi bi-circle" style="display: none;"></i>
+                    </label>
+                  </div>
                 </div>
               </div>
-              <div class="col-md-2">
-                <label class="form-label">&nbsp;</label>
-                <div class="d-grid">
-                  <button class="btn btn-primary" onclick="loadSystemLogs()">
-                    <i class="bi bi-arrow-clockwise"></i> 刷新
-                  </button>
-                </div>
+              <div class="col-md-2 d-grid">
+                <button class="btn btn-primary" onclick="loadSystemLogs()">
+                  <i class="bi bi-arrow-clockwise me-1"></i>刷新
+                </button>
               </div>
             </div>
           </div>
@@ -3791,6 +3808,105 @@
           </div>
         </div>
 
+        <!-- 第二行：站点品牌与图标设置 (仅管理员可见，占满两列) -->
+        <div id="site-branding-settings" class="row mt-4" style="display: none;">
+          <div class="col-12">
+            <div class="card">
+              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div class="d-flex align-items-center">
+                  <i class="bi bi-image me-2"></i>站点品牌与图标
+                  <span class="badge bg-warning ms-2">管理员专用</span>
+                </div>
+                <small class="text-muted">保存在 data/branding/，全站即时生效且更新代码不丢失</small>
+              </div>
+              <div class="card-body">
+                <!-- 站点名称 -->
+                <div class="site-branding-name-row mb-4">
+                  <label for="siteBrandNameInput" class="form-label fw-bold mb-1">站点名称</label>
+                  <div class="d-flex flex-wrap align-items-center gap-2">
+                    <input type="text" class="form-control site-branding-name-input" id="siteBrandNameInput" maxlength="24" placeholder="闲鱼管理系统">
+                    <button type="button" class="btn btn-primary" id="saveSiteBrandNameBtn" onclick="saveSiteBrandName()">
+                      <i class="bi bi-check-circle me-1"></i>保存名称
+                    </button>
+                    <button type="button" class="btn btn-outline-secondary" id="resetSiteBrandNameBtn" onclick="resetSiteBrandName()">
+                      <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认
+                    </button>
+                  </div>
+                  <div class="form-text">同步修改左上角侧边栏名称、登录/注册页说明和浏览器标签页标题（最多 24 字）</div>
+                </div>
+
+                <!-- 图标双槽：左上角/登录页 Logo + 网页 Favicon -->
+                <div class="row g-3">
+                  <div class="col-md-6">
+                    <div class="site-branding-slot h-100">
+                      <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <div>
+                          <div class="fw-bold">左上角 &amp; 登录页 Logo</div>
+                          <div class="small text-muted">用于后台左上角（24px）与登录页顶部（64px）</div>
+                        </div>
+                        <span class="badge bg-secondary-subtle text-secondary border" id="brandingLogoStatusBadge">默认图标</span>
+                      </div>
+
+                      <div class="site-branding-preview-row my-3">
+                        <div class="site-branding-mock-sidebar">
+                          <img id="brandingPreviewSidebarLogo" src="/static/favicon.png" alt="侧边栏Logo预览">
+                          <span id="brandingPreviewSidebarName">闲鱼管理系统</span>
+                        </div>
+                        <div class="site-branding-mock-login">
+                          <img id="brandingPreviewLoginLogo" src="/static/favicon.png" alt="登录页Logo预览">
+                          <span class="small text-muted">登录页预览</span>
+                        </div>
+                      </div>
+
+                      <input type="file" id="siteLogoFileInput" class="d-none" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" onchange="handleSiteBrandingFileSelected('logo', this)">
+                      <div class="d-flex flex-wrap gap-2 mt-auto">
+                        <button type="button" class="btn btn-primary btn-sm" id="uploadSiteLogoBtn" onclick="triggerSiteBrandingUpload('logo')">
+                          <i class="bi bi-upload me-1"></i>上传 Logo
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" id="resetSiteLogoBtn" onclick="resetSiteBrandingAsset('logo')" disabled>
+                          <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认
+                        </button>
+                      </div>
+                      <div class="form-text mt-2">支持 PNG / JPG / WebP / ICO，建议透明背景正方形，大小 ≤ 2MB</div>
+                    </div>
+                  </div>
+
+                  <div class="col-md-6">
+                    <div class="site-branding-slot h-100">
+                      <div class="d-flex justify-content-between align-items-start gap-2 mb-2">
+                        <div>
+                          <div class="fw-bold">浏览器标签页图标（Favicon）</div>
+                          <div class="small text-muted">未单独上传时自动跟随左侧自定义 Logo</div>
+                        </div>
+                        <span class="badge bg-secondary-subtle text-secondary border" id="brandingFaviconStatusBadge">默认图标</span>
+                      </div>
+
+                      <div class="site-branding-preview-row my-3">
+                        <div class="site-branding-mock-tab">
+                          <img id="brandingPreviewFavicon" src="/static/favicon.png" alt="标签页图标预览">
+                          <span id="brandingPreviewTabName" class="text-truncate">闲鱼管理系统</span>
+                          <i class="bi bi-x text-muted ms-auto"></i>
+                        </div>
+                      </div>
+
+                      <input type="file" id="siteFaviconFileInput" class="d-none" accept="image/png,image/jpeg,image/webp,image/x-icon,.ico" onchange="handleSiteBrandingFileSelected('favicon', this)">
+                      <div class="d-flex flex-wrap gap-2 mt-auto">
+                        <button type="button" class="btn btn-primary btn-sm" id="uploadSiteFaviconBtn" onclick="triggerSiteBrandingUpload('favicon')">
+                          <i class="bi bi-upload me-1"></i>单独上传 Favicon
+                        </button>
+                        <button type="button" class="btn btn-outline-secondary btn-sm" id="resetSiteFaviconBtn" onclick="resetSiteBrandingAsset('favicon')" disabled>
+                          <i class="bi bi-arrow-counterclockwise me-1"></i>恢复默认 / 跟随 Logo
+                        </button>
+                      </div>
+                      <div class="form-text mt-2">自动携带版本号刷新标签页图标，无需手动清浏览器缓存</div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
         <!-- 第二行：登录与注册设置 (仅管理员可见，占满两列) -->
         <div id="login-info-settings" class="row mt-4" style="display: none;">
           <div class="col-12">
@@ -3822,7 +3938,7 @@
                     </div>
                     <div class="form-text">
                       <i class="bi bi-info-circle me-1"></i>
-                      登录页面显示默认用户名和密码
+                      登录页面显示管理员用户名及初始密码获取提示
                     </div>
                   </div>
                   <div class="col-md-4">
@@ -3937,10 +4053,14 @@
         <div id="api-security-settings" class="row mt-4" style="display: none;">
           <div class="col-md-12">
             <div class="card">
-              <div class="card-header">
-                <i class="bi bi-shield-check me-2"></i>API安全设置
-                <button class="btn btn-sm btn-outline-primary ms-2" onclick="showLoginAudit('users')">系统登录记录</button>
-                <span class="badge bg-warning ms-2">管理员专用</span>
+              <div class="card-header d-flex justify-content-between align-items-center flex-wrap gap-2">
+                <div class="d-flex align-items-center gap-2">
+                  <span><i class="bi bi-shield-check me-2"></i>API安全设置</span>
+                  <span class="badge bg-warning text-dark">管理员专用</span>
+                </div>
+                <button class="btn btn-sm btn-outline-primary" onclick="showLoginAudit('users')">
+                  <i class="bi bi-clock-history me-1"></i>系统登录记录
+                </button>
               </div>
               <div class="card-body">
                 <div class="row">
@@ -4193,9 +4313,9 @@
             </h5>
           </div>
           <div class="card-body">
-            <div class="row align-items-center">
+            <div class="row g-3 align-items-end">
               <div class="col-md-6">
-                <label class="form-label">选择数据表</label>
+                <label class="form-label" for="tableSelect">选择数据表</label>
                 <select class="form-select" id="tableSelect" onchange="loadTableData()">
                   <option value="">请选择数据表...</option>
                   <option value="users">users - 用户表</option>
@@ -4222,20 +4342,15 @@
               </div>
               <div class="col-md-3">
                 <label class="form-label">数据统计</label>
-                <div class="card">
-                  <div class="card-body text-center py-2">
-                    <h5 id="recordCount" class="mb-0">-</h5>
-                    <small>条记录</small>
-                  </div>
+                <div class="data-count-pill">
+                  <span class="text-muted small">记录数</span>
+                  <strong id="recordCount">-</strong>
                 </div>
               </div>
-              <div class="col-md-3">
-                <label class="form-label">&nbsp;</label>
-                <div class="d-grid">
-                  <button class="btn btn-primary" onclick="refreshTableData()">
-                    <i class="bi bi-arrow-clockwise"></i> 刷新数据
-                  </button>
-                </div>
+              <div class="col-md-3 d-grid">
+                <button class="btn btn-primary" onclick="refreshTableData()">
+                  <i class="bi bi-arrow-clockwise me-1"></i>刷新数据
+                </button>
               </div>
             </div>
           </div>
@@ -4826,61 +4941,9 @@
               </small>
             </div>
 
-            <!-- 多规格设置 -->
-            <div class="mb-3">
-              <div class="form-check form-switch">
-                <input class="form-check-input" type="checkbox" id="isMultiSpec" onchange="toggleMultiSpecFields()">
-                <label class="form-check-label" for="isMultiSpec">
-                  <strong>多规格卡券</strong>
-                </label>
-              </div>
-              <div class="form-text">开启后可以为同一商品的不同规格创建不同的卡券</div>
-            </div>
-
-            <!-- 多规格字段 -->
-            <div id="multiSpecFields" style="display: none;">
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1名称 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="specName" placeholder="例如：套餐类型、颜色、尺寸">
-                    <div class="form-text">规格1的名称，如套餐类型、颜色等</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1值 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="specValue" placeholder="例如：30天、红色、XL">
-                    <div class="form-text">规格1的具体值，如30天、红色等</div>
-                  </div>
-                </div>
-              </div>
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2名称 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="specName2" placeholder="例如：版本、规格">
-                    <div class="form-text">规格2的名称（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2值 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="specValue2" placeholder="例如：标准版、加强版">
-                    <div class="form-text">规格2的具体值（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-              </div>
-              <div class="alert alert-info">
-                <i class="bi bi-info-circle"></i>
-                <strong>多规格说明：</strong>
-                <ul class="mb-0 mt-2">
-                  <li>同一卡券名称可以创建多个不同规格的卡券</li>
-                  <li>卡券名称+规格1+规格2必须唯一</li>
-                  <li>自动发货时会优先匹配精确规格，找不到时使用普通卡券兜底</li>
-                  <li>规格2为可选项，仅在商品有双规格时需要填写</li>
-                </ul>
-              </div>
+            <div class="alert alert-light border mb-0 py-2 px-3 small text-muted">
+              <i class="bi bi-info-circle me-1"></i>
+              商品规格匹配已统一迁移至「自动发货规则」管理；卡券只需维护发货内容，可在不同商品与规格之间自由复用。
             </div>
           </form>
         </div>
@@ -5192,61 +5255,23 @@
               </small>
             </div>
 
-            <!-- 多规格设置 -->
-            <div class="mb-3">
-              <div class="form-check form-switch">
-                <input class="form-check-input" type="checkbox" id="editIsMultiSpec" onchange="toggleEditMultiSpecFields()">
-                <label class="form-check-label" for="editIsMultiSpec">
-                  <strong>多规格卡券</strong>
-                </label>
-              </div>
-              <div class="form-text">开启后可以为同一商品的不同规格创建不同的卡券</div>
-            </div>
-
-            <!-- 多规格字段 -->
-            <div id="editMultiSpecFields" style="display: none;">
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1名称 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="editSpecName" placeholder="例如：套餐类型、颜色、尺寸">
-                    <div class="form-text">规格1的名称，如套餐类型、颜色等</div>
-                  </div>
+            <!-- 历史多规格卡券平滑兼容提示（仅对旧数据展示，新卡券不再维护规格） -->
+            <div id="editLegacyCardSpecBox" class="alert alert-warning py-2 px-3 mb-3" style="display: none;">
+              <div class="d-flex justify-content-between align-items-start gap-2 flex-wrap">
+                <div>
+                  <div class="fw-semibold small"><i class="bi bi-tags me-1"></i>历史规格标记（兼容保留）</div>
+                  <div class="small mt-1" id="editLegacyCardSpecText"></div>
+                  <div class="text-muted small mt-1">商品规格现已统一在「自动发货规则」中配置，历史规则已自动迁移。确认规则无误后，可清除本卡券的旧规格标记。</div>
                 </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格1值 <span class="text-danger">*</span></label>
-                    <input type="text" class="form-control" id="editSpecValue" placeholder="例如：30天、红色、XL">
-                    <div class="form-text">规格1的具体值，如30天、红色等</div>
-                  </div>
-                </div>
+                <button type="button" class="btn btn-outline-danger btn-sm text-nowrap" onclick="clearLegacyCardSpecInEditModal()">
+                  清除旧规格标记
+                </button>
               </div>
-              <div class="row">
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2名称 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="editSpecName2" placeholder="例如：版本、规格">
-                    <div class="form-text">规格2的名称（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-                <div class="col-md-6">
-                  <div class="mb-3">
-                    <label class="form-label">规格2值 <small class="text-muted">(可选)</small></label>
-                    <input type="text" class="form-control" id="editSpecValue2" placeholder="例如：标准版、加强版">
-                    <div class="form-text">规格2的具体值（可选，用于双规格商品）</div>
-                  </div>
-                </div>
-              </div>
-              <div class="alert alert-info">
-                <i class="bi bi-info-circle"></i>
-                <strong>多规格说明：</strong>
-                <ul class="mb-0 mt-2">
-                  <li>同一卡券名称可以创建多个不同规格的卡券</li>
-                  <li>卡券名称+规格1+规格2必须唯一</li>
-                  <li>自动发货时会优先匹配精确规格，找不到时使用普通卡券兜底</li>
-                  <li>规格2为可选项，仅在商品有双规格时需要填写</li>
-                </ul>
-              </div>
+              <input type="checkbox" id="editIsMultiSpec" class="d-none">
+              <input type="hidden" id="editSpecName">
+              <input type="hidden" id="editSpecValue">
+              <input type="hidden" id="editSpecName2">
+              <input type="hidden" id="editSpecValue2">
             </div>
           </form>
         </div>
@@ -5260,7 +5285,7 @@
 
   <!-- 添加发货规则模态框 -->
   <div class="modal fade" id="addDeliveryRuleModal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title">
@@ -5285,6 +5310,15 @@
                 <span class="badge bg-secondary" id="boundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+            </div>
+            <div class="mb-3">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <label class="form-label mb-0">匹配规格（可多选，按商品分组）</label>
+                <span class="badge bg-secondary" id="ruleSpecCount">不限规格</span>
+              </div>
+              <div class="delivery-spec-picker" id="ruleSpecPicker"></div>
+              <div id="ruleSpecWarning"></div>
+              <small class="form-text text-muted">不勾选任何规格 = 通用规则；勾选后仅匹配已选中的商品 SKU（同一张卡券可同时覆盖多个商品或规格）</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5327,7 +5361,7 @@
 
   <!-- 编辑发货规则模态框 -->
   <div class="modal fade" id="editDeliveryRuleModal" tabindex="-1">
-    <div class="modal-dialog">
+    <div class="modal-dialog modal-lg">
       <div class="modal-content">
         <div class="modal-header">
           <h5 class="modal-title">
@@ -5353,6 +5387,15 @@
                 <span class="badge bg-secondary" id="editBoundItemCount">已选 0</span>
               </div>
               <small class="form-text text-muted">绑定后按商品ID精确发货，优先级高于关键字；留空则走关键字匹配</small>
+            </div>
+            <div class="mb-3">
+              <div class="d-flex justify-content-between align-items-center mb-1">
+                <label class="form-label mb-0">匹配规格（可多选，按商品分组）</label>
+                <span class="badge bg-secondary" id="editRuleSpecCount">不限规格</span>
+              </div>
+              <div class="delivery-spec-picker" id="editRuleSpecPicker"></div>
+              <div id="editRuleSpecWarning"></div>
+              <small class="form-text text-muted">不勾选任何规格 = 通用规则；勾选后仅匹配已选中的商品 SKU（同一张卡券可同时覆盖多个商品或规格）</small>
             </div>
             <div class="mb-3">
               <label class="form-label">匹配卡券 <span class="text-danger">*</span></label>
@@ -5517,7 +5560,7 @@
 
   <!-- JS依赖 -->
   <script src="/static/lib/bootstrap/bootstrap.bundle.min.js"></script>
-  <script src="/static/js/app.js?v=1.2.12"></script>
+  <script src="/static/js/app.js?v=1.2.17"></script>
   <script src="/static/js/auto-relist.js?v=1.0.0"></script>
   <script src="/static/js/login-audit.js?v=1.0.0"></script>
   <script src="/static/js/ai-pause.js?v=1.0.0"></script>
@@ -5769,8 +5812,46 @@
                   </div>
 
                   <div class="ai-config-grid">
+                    <div class="ai-config-item ai-config-item-wide">
+                      <label for="aiBaseUrl" class="form-label"><i class="bi bi-link-45deg me-1"></i>API地址</label>
+                      <input type="url" class="form-control" id="aiBaseUrl"
+                        value="https://dashscope.aliyuncs.com/compatible-mode/v1" placeholder="API Base URL"
+                        oninput="updateApiUrlPreview(); scheduleAIModelsFetch();">
+                      <div class="ai-endpoint-preview" id="apiUrlPreview"></div>
+                    </div>
+
                     <div class="ai-config-item">
-                      <label for="aiModelName" class="form-label"><i class="bi bi-cpu me-1"></i>AI模型</label>
+                      <label for="aiApiType" class="form-label"><i class="bi bi-diagram-3 me-1"></i>API类型</label>
+                      <select class="form-select" id="aiApiType" onchange="updateApiUrlPreview(); scheduleAIModelsFetch({ immediate: true });">
+                        <option value="">自动识别</option>
+                        <option value="openai">OpenAI (Chat Completions)</option>
+                        <option value="openai_responses">OpenAI (Responses API)</option>
+                        <option value="gemini">Google Gemini</option>
+                        <option value="anthropic">Anthropic Claude</option>
+                        <option value="azure_openai">Azure OpenAI</option>
+                        <option value="ollama">Ollama</option>
+                      </select>
+                      <small class="form-text text-muted">选择你的API服务商，或使用自动识别</small>
+                    </div>
+
+                    <div class="ai-config-item">
+                      <label for="aiApiKey" class="form-label"><i class="bi bi-key me-1"></i>API密钥 <span class="text-danger">*</span></label>
+                      <input type="password" class="form-control" id="aiApiKey" placeholder="请输入API密钥"
+                        oninput="scheduleAIModelsFetch();" required>
+                      <small class="form-text text-muted">填写地址和密钥后会自动拉取可用模型列表</small>
+                    </div>
+
+                    <div class="ai-config-item ai-config-item-wide">
+                      <div class="ai-model-header">
+                        <label for="aiModelName" class="form-label mb-0"><i class="bi bi-cpu me-1"></i>AI模型</label>
+                        <button type="button" class="btn btn-outline-secondary btn-sm text-nowrap" id="aiFetchModelsBtn"
+                          onclick="fetchAIModels({ manual: true })">
+                          <i class="bi bi-arrow-clockwise me-1"></i>刷新模型
+                        </button>
+                      </div>
+                      <input type="search" class="form-control form-control-sm mb-2" id="aiModelFilter"
+                        placeholder="输入关键词筛选已拉取模型（如 gpt-5、claude、deepseek）..."
+                        oninput="filterAIModelOptions()" style="display: none;">
                       <select class="form-select" id="aiModelName" onchange="toggleCustomModelInput()">
                         <optgroup label="DashScope (推荐)">
                           <option value="deepseek-v3.2">DeepSeek V3.2</option>
@@ -5788,34 +5869,7 @@
                       </select>
                       <input type="text" class="form-control mt-2" id="customModelName" placeholder="请输入自定义模型名称"
                         style="display: none;">
-                    </div>
-
-                    <div class="ai-config-item">
-                      <label for="aiApiType" class="form-label"><i class="bi bi-diagram-3 me-1"></i>API类型</label>
-                      <select class="form-select" id="aiApiType" onchange="updateApiUrlPreview()">
-                        <option value="">自动识别</option>
-                        <option value="openai">OpenAI (Chat Completions)</option>
-                        <option value="openai_responses">OpenAI (Responses API)</option>
-                        <option value="gemini">Google Gemini</option>
-                        <option value="anthropic">Anthropic Claude</option>
-                        <option value="azure_openai">Azure OpenAI</option>
-                        <option value="ollama">Ollama</option>
-                      </select>
-                      <small class="form-text text-muted">选择你的API服务商，或使用自动识别</small>
-                    </div>
-
-                    <div class="ai-config-item ai-config-item-wide">
-                      <label for="aiBaseUrl" class="form-label"><i class="bi bi-link-45deg me-1"></i>API地址</label>
-                      <input type="url" class="form-control" id="aiBaseUrl"
-                        value="https://dashscope.aliyuncs.com/compatible-mode/v1" placeholder="API Base URL"
-                        oninput="updateApiUrlPreview()">
-                      <div class="ai-endpoint-preview" id="apiUrlPreview"></div>
-                    </div>
-
-                    <div class="ai-config-item ai-config-item-wide">
-                      <label for="aiApiKey" class="form-label"><i class="bi bi-key me-1"></i>API密钥 <span class="text-danger">*</span></label>
-                      <input type="password" class="form-control" id="aiApiKey" placeholder="请输入API密钥" required>
-                      <small class="form-text text-muted">通义千问请使用DashScope API Key，GPT请使用OpenAI API Key</small>
+                      <div class="ai-model-fetch-status is-muted" id="aiModelFetchStatus">填写 API 地址和密钥后自动拉取模型列表</div>
                     </div>
                   </div>
                 </div>
@@ -6339,21 +6393,42 @@
     </div>
   </div>
 
-  <!-- 更新日志模态框 -->
+  <!-- 更新日志模态框（时间轴进度条 + 滚动懒加载） -->
   <div class="modal fade" id="changelogModal" tabindex="-1">
-    <div class="modal-dialog modal-lg modal-dialog-scrollable">
-      <div class="modal-content">
+    <div class="modal-dialog modal-lg modal-dialog-centered">
+      <div class="modal-content changelog-modal-content">
         <div class="modal-header">
-          <h5 class="modal-title">
-            <i class="bi bi-clock-history me-2"></i>更新日志
-          </h5>
-          <button type="button" class="btn-close" data-bs-dismiss="modal"></button>
+          <div class="d-flex align-items-center gap-2 flex-wrap">
+            <h5 class="modal-title mb-0">
+              <i class="bi bi-clock-history me-2"></i>更新日志
+            </h5>
+            <span class="badge bg-secondary-subtle text-secondary border changelog-loaded-badge" id="changelogLoadedBadge">加载中...</span>
+          </div>
+          <button type="button" class="btn-close" data-bs-dismiss="modal" aria-label="关闭"></button>
         </div>
-        <div class="modal-body" id="changelogContent">
-          <!-- 动态加载更新日志内容 -->
+        <div class="modal-body p-0" id="changelogContent">
+          <div class="changelog-mobile-months" id="changelogMobileMonths"></div>
+          <div class="changelog-timeline-shell">
+            <div class="changelog-timeline-scroll" id="changelogScrollArea">
+              <div class="changelog-timeline-list" id="changelogTimelineList"></div>
+              <div class="changelog-load-sentinel" id="changelogLoadSentinel">正在加载更新日志...</div>
+            </div>
+            <div class="changelog-scrubber-rail" id="changelogScrubberRail" aria-label="版本时间轴导航">
+              <div class="changelog-scrubber-meta" id="changelogCurrentVersion">-</div>
+              <div class="changelog-scrubber-track" id="changelogScrubberTrack">
+                <div class="changelog-scrubber-line"></div>
+                <div class="changelog-scrubber-progress" id="changelogScrubberProgress"></div>
+                <div class="changelog-scrubber-thumb" id="changelogScrubberThumb"></div>
+                <div class="changelog-scrubber-ticks" id="changelogScrubberTicks"></div>
+              </div>
+              <div class="changelog-scrubber-meta" id="changelogTotalCount">-</div>
+              <div class="changelog-scrub-tooltip" id="changelogScrubTooltip"></div>
+            </div>
+          </div>
         </div>
-        <div class="modal-footer">
-          <button type="button" class="btn btn-secondary" data-bs-dismiss="modal">关闭</button>
+        <div class="modal-footer justify-content-between flex-wrap gap-2">
+          <small class="text-muted">向下滚动自动加载更多 · 右侧时间条支持点击或拖动直达</small>
+          <button type="button" class="btn btn-secondary btn-sm" data-bs-dismiss="modal">关闭</button>
         </div>
       </div>
     </div>

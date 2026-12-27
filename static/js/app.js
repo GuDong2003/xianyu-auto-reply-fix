@@ -361,8 +361,10 @@ function applyDarkMode(mode) {
 
     if (shouldBeDark) {
         html.setAttribute('data-theme', 'dark');
+        html.setAttribute('data-bs-theme', 'dark');
     } else {
         html.removeAttribute('data-theme');
+        html.setAttribute('data-bs-theme', 'light');
     }
 
     updateDarkModeIcon(mode);
@@ -6727,6 +6729,11 @@ async function checkAuth() {
         }
 
         // 显示登录与注册设置
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
+        if (siteBrandingSettings) {
+        siteBrandingSettings.style.display = 'flex';
+        }
+
         const loginInfoSettings = document.getElementById('login-info-settings');
         if (loginInfoSettings) {
         loginInfoSettings.style.display = 'flex';
@@ -6744,6 +6751,10 @@ async function checkAuth() {
 
         await loadRiskControlNightSettings();
     } else {
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
+        if (siteBrandingSettings) {
+        siteBrandingSettings.style.display = 'none';
+        }
         const riskControlSettings = document.getElementById('risk-control-settings');
         if (riskControlSettings) {
         riskControlSettings.style.display = 'none';
@@ -7127,6 +7138,13 @@ let aiConfigLoadVersion = 0;
 let _aiConfigInitialSnapshot = '';
 let aiTestItemsMap = new Map();
 let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+let _aiModelsFetchTimer = null;
+let _aiModelsFetchToken = 0;
+let _aiModelsFetchController = null;
+let _aiFetchedModels = [];
+let _aiLastModelsFetchKey = '';
+let _aiModelsFetchingKey = '';
+let _aiModelsModalCleanupBound = false;
 
 function _parseSafeInt(value, fallback) {
     const parsed = parseInt(value, 10);
@@ -7513,6 +7531,346 @@ async function loadAITestItems(accountId, loadVersion) {
     onTestItemSelectChange();
 }
 
+function getCurrentAIModelValue() {
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    if (!modelSelect) return '';
+    if (modelSelect.value === 'custom') {
+        return (customModelInput ? customModelInput.value : '').trim();
+    }
+    return (modelSelect.value || '').trim();
+}
+
+function setAIModelValue(modelName) {
+    const modelSelect = document.getElementById('aiModelName');
+    const customModelInput = document.getElementById('customModelName');
+    if (!modelSelect || !customModelInput) return;
+
+    const target = String(modelName || '').trim();
+    const availableValues = Array.from(modelSelect.options)
+        .map(o => o.value)
+        .filter(v => v && v !== 'custom');
+
+    if (target && availableValues.includes(target)) {
+        modelSelect.value = target;
+        customModelInput.style.display = 'none';
+        customModelInput.value = '';
+    } else if (target) {
+        modelSelect.value = 'custom';
+        customModelInput.style.display = 'block';
+        customModelInput.value = target;
+    } else {
+        toggleCustomModelInput();
+    }
+}
+
+function setAIModelFetchStatus(text, tone = 'muted') {
+    const statusEl = document.getElementById('aiModelFetchStatus');
+    if (!statusEl) return;
+    statusEl.textContent = text;
+    statusEl.className = `ai-model-fetch-status is-${tone}`;
+}
+
+function setAIModelFetchButtonLoading(loading) {
+    const btn = document.getElementById('aiFetchModelsBtn');
+    if (!btn) return;
+    btn.disabled = !!loading;
+    btn.innerHTML = loading
+        ? '<span class="spinner-border spinner-border-sm me-1" role="status" aria-hidden="true"></span>拉取中...'
+        : '<i class="bi bi-arrow-clockwise me-1"></i>刷新模型';
+}
+
+function cancelPendingAIModelsFetch() {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+    _aiModelsFetchToken += 1;
+    _aiModelsFetchingKey = '';
+    if (_aiModelsFetchController) {
+        try { _aiModelsFetchController.abort(); } catch (e) {}
+        _aiModelsFetchController = null;
+    }
+    setAIModelFetchButtonLoading(false);
+}
+
+function resetFetchedAIModels() {
+    cancelPendingAIModelsFetch();
+    _aiFetchedModels = [];
+    _aiLastModelsFetchKey = '';
+    const existingGroup = document.getElementById('aiFetchedModelsGroup');
+    if (existingGroup) existingGroup.remove();
+    const filterInput = document.getElementById('aiModelFilter');
+    if (filterInput) {
+        filterInput.value = '';
+        filterInput.style.display = 'none';
+    }
+    setAIModelFetchStatus('填写 API 地址和密钥后自动拉取模型列表', 'muted');
+}
+
+function renderFetchedAIModels(preferredModel = null) {
+    const modelSelect = document.getElementById('aiModelName');
+    if (!modelSelect) return { matchedCount: 0, totalCount: _aiFetchedModels.length };
+
+    const currentModel = preferredModel !== null ? String(preferredModel || '').trim() : getCurrentAIModelValue();
+    const existingGroup = document.getElementById('aiFetchedModelsGroup');
+    if (existingGroup) existingGroup.remove();
+
+    const filterInput = document.getElementById('aiModelFilter');
+    let keyword = '';
+    if (filterInput) {
+        if (_aiFetchedModels.length > 8) {
+            filterInput.style.display = 'block';
+            keyword = (filterInput.value || '').trim().toLowerCase();
+        } else {
+            filterInput.value = '';
+            filterInput.style.display = 'none';
+        }
+    }
+
+    let matched = _aiFetchedModels;
+    if (_aiFetchedModels.length > 0) {
+        matched = keyword
+            ? _aiFetchedModels.filter(m => m.toLowerCase().includes(keyword))
+            : _aiFetchedModels;
+
+        const group = document.createElement('optgroup');
+        group.id = 'aiFetchedModelsGroup';
+        group.label = keyword
+            ? `已拉取模型 (匹配 ${matched.length} / 共 ${_aiFetchedModels.length})`
+            : `已拉取模型 (${_aiFetchedModels.length})`;
+
+        if (currentModel && _aiFetchedModels.includes(currentModel) && !matched.includes(currentModel)) {
+            const currentOpt = document.createElement('option');
+            currentOpt.value = currentModel;
+            currentOpt.textContent = `${currentModel}（当前已选）`;
+            group.appendChild(currentOpt);
+        }
+
+        if (matched.length === 0) {
+            const emptyOpt = document.createElement('option');
+            emptyOpt.value = '';
+            emptyOpt.disabled = true;
+            emptyOpt.textContent = '未找到匹配的模型';
+            group.appendChild(emptyOpt);
+        } else {
+            matched.forEach(modelId => {
+                const opt = document.createElement('option');
+                opt.value = modelId;
+                opt.textContent = modelId;
+                group.appendChild(opt);
+            });
+        }
+
+        modelSelect.insertBefore(group, modelSelect.firstChild);
+    }
+
+    setAIModelValue(currentModel);
+    return { matchedCount: matched.length, totalCount: _aiFetchedModels.length, keyword };
+}
+
+function filterAIModelOptions() {
+    const { matchedCount, totalCount, keyword } = renderFetchedAIModels();
+    if (totalCount <= 0) return;
+    if (keyword) {
+        setAIModelFetchStatus(`已筛选出 ${matchedCount} / ${totalCount} 个模型`, matchedCount > 0 ? 'success' : 'warning');
+    } else {
+        setAIModelFetchStatus(`已拉取 ${totalCount} 个模型，请在下方手动选择`, 'success');
+    }
+}
+
+function _isValidHttpUrl(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        return (parsed.protocol === 'http:' || parsed.protocol === 'https:') && Boolean(parsed.hostname);
+    } catch (e) {
+        return false;
+    }
+}
+
+function _hasQueryApiKey(rawUrl) {
+    try {
+        const parsed = new URL(rawUrl);
+        return Boolean((parsed.searchParams.get('key') || '').trim());
+    } catch (e) {
+        return false;
+    }
+}
+
+function scheduleAIModelsFetch({ immediate = false, silent = true } = {}) {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+
+    const enabledEl = document.getElementById('aiReplyEnabled');
+    if (enabledEl && !enabledEl.checked) {
+        return;
+    }
+
+    const baseUrlEl = document.getElementById('aiBaseUrl');
+    const apiKeyEl = document.getElementById('aiApiKey');
+    const apiTypeEl = document.getElementById('aiApiType');
+    if (!baseUrlEl || !apiKeyEl || !apiTypeEl) return;
+
+    const baseUrl = (baseUrlEl.value || '').trim();
+    const apiKey = (apiKeyEl.value || '').trim();
+    const apiType = (apiTypeEl.value || '').trim();
+
+    const urlValid = _isValidHttpUrl(baseUrl);
+    const hasCredential = Boolean(apiKey) || apiType === 'ollama' || _hasQueryApiKey(baseUrl);
+
+    if (!urlValid || !hasCredential) {
+        cancelPendingAIModelsFetch();
+        _aiLastModelsFetchKey = '';
+        if (apiType === 'ollama') {
+            setAIModelFetchStatus('填写有效的 Ollama 地址后自动拉取模型列表', 'muted');
+        } else {
+            setAIModelFetchStatus('填写 API 地址和密钥后自动拉取模型列表', 'muted');
+        }
+        return;
+    }
+
+    const requestKey = JSON.stringify([apiType, baseUrl, apiKey]);
+    if (requestKey === _aiLastModelsFetchKey || requestKey === _aiModelsFetchingKey) {
+        return;
+    }
+
+    if (immediate) {
+        fetchAIModels({ manual: false, silent });
+    } else {
+        _aiModelsFetchTimer = setTimeout(() => {
+            _aiModelsFetchTimer = null;
+            fetchAIModels({ manual: false, silent });
+        }, 700);
+    }
+}
+
+async function fetchAIModels({ manual = false, silent = false } = {}) {
+    if (_aiModelsFetchTimer) {
+        clearTimeout(_aiModelsFetchTimer);
+        _aiModelsFetchTimer = null;
+    }
+
+    const baseUrlEl = document.getElementById('aiBaseUrl');
+    const apiKeyEl = document.getElementById('aiApiKey');
+    const apiTypeEl = document.getElementById('aiApiType');
+    if (!baseUrlEl || !apiKeyEl || !apiTypeEl) return;
+
+    const baseUrl = (baseUrlEl.value || '').trim();
+    const apiKey = (apiKeyEl.value || '').trim();
+    const apiType = (apiTypeEl.value || '').trim();
+
+    if (!_isValidHttpUrl(baseUrl)) {
+        if (manual) {
+            setAIModelFetchStatus('请先填写以 http:// 或 https:// 开头的有效 API 地址', 'warning');
+            showToast('请先填写有效的 API 地址', 'warning');
+        }
+        return;
+    }
+
+    if (!apiKey && apiType !== 'ollama' && !_hasQueryApiKey(baseUrl)) {
+        if (manual) {
+            setAIModelFetchStatus('请先填写 API 密钥后再拉取模型列表', 'warning');
+            showToast('请先填写 API 密钥', 'warning');
+        }
+        return;
+    }
+
+    const requestKey = JSON.stringify([apiType, baseUrl, apiKey]);
+    if (!manual && (requestKey === _aiLastModelsFetchKey || requestKey === _aiModelsFetchingKey)) {
+        return;
+    }
+
+    if (_aiModelsFetchController) {
+        try { _aiModelsFetchController.abort(); } catch (e) {}
+    }
+    const controller = new AbortController();
+    _aiModelsFetchController = controller;
+    _aiModelsFetchingKey = requestKey;
+    const token = ++_aiModelsFetchToken;
+
+    setAIModelFetchButtonLoading(true);
+    setAIModelFetchStatus('正在拉取可用模型列表...', 'loading');
+
+    try {
+        const response = await fetch(`${apiBase}/ai-reply-models`, {
+            method: 'POST',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: JSON.stringify({
+                base_url: baseUrl,
+                api_key: apiKey,
+                api_type: apiType
+            }),
+            signal: controller.signal
+        });
+
+        let data = {};
+        try {
+            data = await response.json();
+        } catch (e) {
+            data = {};
+        }
+
+        if (token !== _aiModelsFetchToken) return;
+
+        if (!response.ok) {
+            const errMsg = data.detail || data.message || `拉取模型列表失败（HTTP ${response.status}）`;
+            _aiLastModelsFetchKey = '';
+            _aiFetchedModels = [];
+            renderFetchedAIModels();
+            setAIModelFetchStatus(errMsg, 'error');
+            if (manual && !silent) {
+                showToast(errMsg, 'warning');
+            }
+            return;
+        }
+
+        _aiLastModelsFetchKey = requestKey;
+        const filterInput = document.getElementById('aiModelFilter');
+        if (filterInput) filterInput.value = '';
+
+        if (data.supported === false) {
+            _aiFetchedModels = [];
+            renderFetchedAIModels();
+            setAIModelFetchStatus(data.message || '当前 API 类型不支持自动拉取模型列表，请手动输入', 'warning');
+            return;
+        }
+
+        _aiFetchedModels = Array.isArray(data.models) ? data.models : [];
+        renderFetchedAIModels();
+
+        if (_aiFetchedModels.length > 0) {
+            setAIModelFetchStatus(`已拉取 ${_aiFetchedModels.length} 个模型，请在下方手动选择`, 'success');
+            if (manual && !silent) {
+                showToast(`已拉取 ${_aiFetchedModels.length} 个模型`, 'success');
+            }
+        } else {
+            setAIModelFetchStatus(data.message || '接口调用成功，但未返回可用模型，可继续手动输入', 'warning');
+        }
+    } catch (error) {
+        if (error && error.name === 'AbortError') return;
+        if (token !== _aiModelsFetchToken) return;
+        _aiLastModelsFetchKey = '';
+        _aiFetchedModels = [];
+        renderFetchedAIModels();
+        const errMsg = '拉取模型列表失败，请检查网络连接或手动输入模型名称';
+        setAIModelFetchStatus(errMsg, 'error');
+        if (manual && !silent) {
+            showToast(errMsg, 'warning');
+        }
+    } finally {
+        if (token === _aiModelsFetchToken) {
+            _aiModelsFetchController = null;
+            _aiModelsFetchingKey = '';
+            setAIModelFetchButtonLoading(false);
+        }
+    }
+}
+
 // 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
 function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
@@ -7568,6 +7926,9 @@ async function configAIReply(accountId) {
     ]);
     if (loadVersion !== aiConfigLoadVersion) return;
 
+    // 重置上一个账号拉取的动态模型列表
+    resetFetchedAIModels();
+
     // 填充表单
     document.getElementById('aiConfigAccountId').value = accountId;
     document.getElementById('aiConfigAccountIdDisplay').value = accountId;
@@ -7575,21 +7936,7 @@ async function configAIReply(accountId) {
     document.getElementById('aiManualPauseEnabled').checked = !!manualPause.enabled;
     document.getElementById('aiManualPauseMinutes').value = manualPause.minutes || 10;
     // 处理模型名称
-    const modelSelect = document.getElementById('aiModelName');
-    const customModelInput = document.getElementById('customModelName');
-    const modelName = settings.model_name;
-    // 检查是否是预设模型
-    const presetModels = ['deepseek-v3.2', 'kimi-k2.5', 'qwen3-max-2026-01-23', 'qwen3.5-plus', 'gpt-4o-mini', 'gpt-4o'];
-    if (presetModels.includes(modelName)) {
-        modelSelect.value = modelName;
-        customModelInput.style.display = 'none';
-        customModelInput.value = '';
-    } else {
-        // 自定义模型
-        modelSelect.value = 'custom';
-        customModelInput.style.display = 'block';
-        customModelInput.value = modelName;
-    }
+    setAIModelValue(settings.model_name);
     document.getElementById('aiBaseUrl').value = settings.base_url;
     const normalizedApiType = settings.api_type === 'dashscope' ? '' : (settings.api_type || '');
     document.getElementById('aiApiType').value = normalizedApiType;
@@ -7632,8 +7979,8 @@ async function configAIReply(accountId) {
     const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
     _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
 
-    // 更新状态提示、端点预览、议价区显隐并加载预设与商品
-    toggleAIReplySettings();
+    // 更新状态提示、端点预览、议价区显隐并加载预设与商品（初始打开等弹窗显示后再统一拉取模型列表）
+    toggleAIReplySettings({ triggerModelFetch: false });
     updateApiUrlPreview();
     onBargainModeChange();
     await Promise.all([
@@ -7642,9 +7989,21 @@ async function configAIReply(accountId) {
     ]);
     if (loadVersion !== aiConfigLoadVersion) return;
 
+    // 绑定关闭弹窗时取消未完成模型拉取的清理监听（仅绑定一次）
+    const modalEl = document.getElementById('aiReplyConfigModal');
+    if (modalEl && !_aiModelsModalCleanupBound) {
+        modalEl.addEventListener('hidden.bs.modal', cancelPendingAIModelsFetch);
+        _aiModelsModalCleanupBound = true;
+    }
+
     // 显示模态框
-    const modal = new bootstrap.Modal(document.getElementById('aiReplyConfigModal'));
+    const modal = new bootstrap.Modal(modalEl);
     modal.show();
+
+    // 若已启用且地址与密钥已就绪，打开时自动拉取模型列表（不覆盖已选模型）
+    if (settings.ai_enabled) {
+        scheduleAIModelsFetch({ immediate: true, silent: true });
+    }
 
     } catch (error) {
     console.error('获取AI回复设置失败:', error);
@@ -7714,7 +8073,7 @@ function updateApiUrlPreview() {
 }
 
 // 更新AI开关状态提示（配置区与测试区始终保持可见，支持未启用前先配置并测试）
-function toggleAIReplySettings() {
+function toggleAIReplySettings({ triggerModelFetch = true } = {}) {
     const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const settingsDiv = document.getElementById('aiReplySettings');
     const bargainSettings = document.getElementById('bargainSettings');
@@ -7730,6 +8089,9 @@ function toggleAIReplySettings() {
         modeHint.textContent = enabled
             ? '已勾选启用：保存配置后，线上聊天将按当前规则接入 AI 自动回复。'
             : '当前未开启线上自动回复，您可先配置参数并在底部直接测试，确认满意后再开启并保存。';
+    }
+    if (enabled && triggerModelFetch) {
+        scheduleAIModelsFetch({ immediate: true, silent: true });
     }
 }
 
@@ -8023,25 +8385,16 @@ function loadAIPreset() {
     const preset = _aiPresets.find(p => String(p.id) === presetId);
     if (!preset) return;
 
-    // 填充模型
-    const modelSelect = document.getElementById('aiModelName');
-    const customModelInput = document.getElementById('customModelName');
-    const builtinModels = Array.from(modelSelect.options).map(o => o.value).filter(v => v && v !== 'custom');
-    if (builtinModels.includes(preset.model_name)) {
-        modelSelect.value = preset.model_name;
-        customModelInput.style.display = 'none';
-        customModelInput.value = '';
-    } else {
-        modelSelect.value = 'custom';
-        customModelInput.style.display = 'block';
-        customModelInput.value = preset.model_name;
-    }
+    // 填充预设并重新拉取对应模型列表
+    resetFetchedAIModels();
+    setAIModelValue(preset.model_name);
 
     document.getElementById('aiBaseUrl').value = preset.base_url;
     document.getElementById('aiApiKey').value = preset.api_key;
     const normalizedPresetApiType = preset.api_type === 'dashscope' ? '' : (preset.api_type || '');
     document.getElementById('aiApiType').value = normalizedPresetApiType;
     updateApiUrlPreview();
+    scheduleAIModelsFetch({ immediate: true, silent: true });
 
     showToast(`已切换到预设「${preset.preset_name}」`, 'success');
 }
@@ -9500,14 +9853,14 @@ function renderCardsList(cards) {
         `${card.delay_seconds}秒` :
         '<span class="text-muted">立即</span>';
 
-    // 规格信息显示
-    let specDisplay = '<span class="text-muted">普通卡券</span>';
+    // 规格信息显示（卡券已回归纯内容；旧带规格卡券保留清晰标识便于平滑清理）
+    let specDisplay = '<span class="text-muted">通用卡券</span>';
     if (card.is_multi_spec && card.spec_name && card.spec_value) {
-        let specInfo = `${card.spec_name}: ${card.spec_value}`;
+        let specInfo = `${escapeHtml(card.spec_name)}: ${escapeHtml(card.spec_value)}`;
         if (card.spec_name_2 && card.spec_value_2) {
-            specInfo += `<br>${card.spec_name_2}: ${card.spec_value_2}`;
+            specInfo += `<br>${escapeHtml(card.spec_name_2)}: ${escapeHtml(card.spec_value_2)}`;
         }
-        specDisplay = `<span class="badge bg-primary">${specInfo}</span>`;
+        specDisplay = `<span class="badge bg-warning-subtle text-warning border" title="历史遗留规格标记，规格现已统一在发货规则管理">旧规格<br>${specInfo}</span>`;
     }
 
     tr.innerHTML = `
@@ -9677,8 +10030,11 @@ function handleParamClick(paramElement, textarea) {
 
 // 切换多规格字段显示
 function toggleMultiSpecFields() {
-    const isMultiSpec = document.getElementById('isMultiSpec').checked;
-    document.getElementById('multiSpecFields').style.display = isMultiSpec ? 'block' : 'none';
+    const cb = document.getElementById('isMultiSpec');
+    const fields = document.getElementById('multiSpecFields');
+    if (cb && fields) {
+        fields.style.display = cb.checked ? 'block' : 'none';
+    }
 }
 
 // 初始化卡券图片文件选择器
@@ -9881,31 +10237,25 @@ function hideEditCardImagePreview() {
     }
 }
 
-// 切换编辑多规格字段显示
+// 切换编辑卡券多规格字段（保留旧接口避免外部调用报错）
 function toggleEditMultiSpecFields() {
     const checkbox = document.getElementById('editIsMultiSpec');
-    const fieldsDiv = document.getElementById('editMultiSpecFields');
-
-    if (!checkbox) {
-    console.error('编辑多规格开关元素未找到');
-    return;
+    const legacyBox = document.getElementById('editLegacyCardSpecBox');
+    if (legacyBox && checkbox) {
+        legacyBox.style.display = checkbox.checked ? 'block' : 'none';
     }
+}
 
-    if (!fieldsDiv) {
-    console.error('编辑多规格字段容器未找到');
-    return;
-    }
-
-    const isMultiSpec = checkbox.checked;
-    const displayStyle = isMultiSpec ? 'block' : 'none';
-
-    console.log('toggleEditMultiSpecFields - 多规格状态:', isMultiSpec);
-    console.log('toggleEditMultiSpecFields - 设置显示样式:', displayStyle);
-
-    fieldsDiv.style.display = displayStyle;
-
-    // 验证设置是否生效
-    console.log('toggleEditMultiSpecFields - 实际显示样式:', fieldsDiv.style.display);
+function clearLegacyCardSpecInEditModal() {
+    const checkbox = document.getElementById('editIsMultiSpec');
+    if (checkbox) checkbox.checked = false;
+    ['editSpecName', 'editSpecValue', 'editSpecName2', 'editSpecValue2'].forEach(id => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+    });
+    const legacyBox = document.getElementById('editLegacyCardSpecBox');
+    if (legacyBox) legacyBox.style.display = 'none';
+    showToast('已标记清除该卡券的旧规格标记，点击「保存修改」生效', 'info');
 }
 
 // 清空添加卡券表单
@@ -9920,17 +10270,6 @@ function clearAddCardForm() {
         } else {
             element.value = value;
         }
-        } else {
-        console.warn(`Element with id '${id}' not found`);
-        }
-    };
-
-    const setElementDisplay = (id, display) => {
-        const element = document.getElementById(id);
-        if (element) {
-        element.style.display = display;
-        } else {
-        console.warn(`Element with id '${id}' not found`);
         }
     };
 
@@ -9939,14 +10278,6 @@ function clearAddCardForm() {
     setElementValue('cardType', 'text');
     setElementValue('cardDescription', '');
     setElementValue('cardDelaySeconds', '0');
-    setElementValue('isMultiSpec', false);
-    setElementValue('specName', '');
-    setElementValue('specValue', '');
-    setElementValue('specName2', '');
-    setElementValue('specValue2', '');
-
-    // 隐藏多规格字段
-    setElementDisplay('multiSpecFields', 'none');
 
     // 清空类型相关字段
     setElementValue('textContent', '');
@@ -9970,7 +10301,7 @@ function clearAddCardForm() {
     }
 }
 
-// 保存卡券
+// 保存卡券（新建卡券统一为纯发货内容，规格由发货规则管理）
 async function saveCard() {
     try {
     const cardType = document.getElementById('cardType').value;
@@ -9981,37 +10312,17 @@ async function saveCard() {
         return;
     }
 
-    // 检查多规格设置
-    const isMultiSpec = document.getElementById('isMultiSpec').checked;
-    const specName = document.getElementById('specName').value;
-    const specValue = document.getElementById('specValue').value;
-    const specName2 = document.getElementById('specName2').value;
-    const specValue2 = document.getElementById('specValue2').value;
-
-    // 调试日志
-    console.log('[DEBUG] 创建卡券 - isMultiSpec:', isMultiSpec);
-    console.log('[DEBUG] 创建卡券 - specName:', specName);
-    console.log('[DEBUG] 创建卡券 - specValue:', specValue);
-    console.log('[DEBUG] 创建卡券 - specName2:', specName2);
-    console.log('[DEBUG] 创建卡券 - specValue2:', specValue2);
-
-    // 验证多规格字段
-    if (isMultiSpec && (!specName || !specValue)) {
-        showToast('多规格卡券必须填写规格1名称和规格1值', 'warning');
-        return;
-    }
-
     const cardData = {
         name: cardName,
         type: cardType,
         description: document.getElementById('cardDescription').value,
         delay_seconds: parseInt(document.getElementById('cardDelaySeconds').value) || 0,
         enabled: true,
-        is_multi_spec: isMultiSpec,
-        spec_name: isMultiSpec ? specName : null,
-        spec_value: isMultiSpec ? specValue : null,
-        spec_name_2: isMultiSpec ? specName2 : null,
-        spec_value_2: isMultiSpec ? specValue2 : null
+        is_multi_spec: false,
+        spec_name: null,
+        spec_value: null,
+        spec_name_2: null,
+        spec_value_2: null
     };
 
     // 调试日志 - 显示完整的 cardData
@@ -10255,8 +10566,23 @@ function renderDeliveryRulesList(rules) {
         }
     }
 
-    const specDetailsHtml = (rule.is_multi_spec && rule.spec_name && rule.spec_value)
-        ? `<br><small class="text-muted mt-1 d-block"><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name)}: ${escapeHtml(rule.spec_value)}${rule.spec_name_2 && rule.spec_value_2 ? `<br><i class="bi bi-tags"></i> ${escapeHtml(rule.spec_name_2)}: ${escapeHtml(rule.spec_value_2)}` : ''}</small>`
+    const ruleSpecList = Array.isArray(rule.spec_rules) ? rule.spec_rules : [];
+    const specBadgesHtml = ruleSpecList.length > 0
+        ? (() => {
+            const visibleSpecs = ruleSpecList.slice(0, 4);
+            const badges = visibleSpecs.map(s => {
+                const pair1 = `${s.spec_name}:${s.spec_value}`;
+                const pair2 = (s.spec_name_2 && s.spec_value_2) ? ` / ${s.spec_name_2}:${s.spec_value_2}` : '';
+                const itemPrefix = s.item_id && (new Set(ruleSpecList.map(x => x.item_id).filter(Boolean)).size > 1)
+                    ? `[${(window._itemTitleMap && window._itemTitleMap[s.item_id]) ? window._itemTitleMap[s.item_id].slice(0, 8) : s.item_id}] `
+                    : '';
+                return `<span class="badge delivery-rule-spec-badge me-1 mb-1" title="${escapeHtml(s.item_id ? '商品 ' + s.item_id + ' · ' : '')}${escapeHtml(pair1 + pair2)}"><i class="bi bi-tags me-1"></i>${escapeHtml(itemPrefix + pair1 + pair2)}</span>`;
+            }).join('');
+            const moreBadge = ruleSpecList.length > 4
+                ? `<span class="badge bg-secondary-subtle text-secondary border me-1 mb-1">+${ruleSpecList.length - 4} 组规格</span>`
+                : '';
+            return `<div class="mt-1">${badges}${moreBadge}</div>`;
+        })()
         : '';
 
     const keywordText = String(rule.keyword || '').trim();
@@ -10273,13 +10599,13 @@ function renderDeliveryRulesList(rules) {
         <td>
         ${keywordText ? `<div class="fw-bold">${escapeHtml(keywordText)}</div>` : '<div class="text-muted small">仅按绑定商品匹配</div>'}
         ${boundItemsHtml}
-        ${rule.description ? `<small class="text-muted">${escapeHtml(rule.description)}</small>` : ''}
+        ${specBadgesHtml}
+        ${rule.description ? `<small class="text-muted d-block mt-1">${escapeHtml(rule.description)}</small>` : ''}
         </td>
         <td>
         <div>
             <span class="badge bg-primary">${escapeHtml(rule.card_name || '未知卡券')}</span>
             ${cardTypeBadge}
-            ${specDetailsHtml}
         </div>
         </td>
         <td class="text-nowrap">${triggerModeBadge}</td>
@@ -10505,6 +10831,10 @@ function createBoundItemOptionNode(containerId, itemId, labelText, isSelected) {
         label.classList.toggle('is-selected', checkbox.checked);
         label.setAttribute('aria-selected', checkbox.checked ? 'true' : 'false');
         updateBoundItemCount(containerId);
+        const modalKey = containerId === 'editBoundItem' ? 'edit' : (containerId === 'boundItem' ? 'add' : '');
+        if (modalKey) {
+            syncDeliveryRuleSpecsForBoundItems(modalKey);
+        }
     });
 
     const textSpan = document.createElement('span');
@@ -10580,14 +10910,461 @@ async function loadItemsForSelect(containerId, selectedItemIds) {
     filterBoundItems(containerId, searchId);
 }
 
+// ==================== 发货规则「商品 + 规格」按商品分组多选器 ====================
+
+const _DELIVERY_SPEC_MODAL_CONFIG = {
+    add: {
+        itemContainerId: 'boundItem',
+        specContainerId: 'ruleSpecPicker',
+        countBadgeId: 'ruleSpecCount',
+        warningId: 'ruleSpecWarning',
+    },
+    edit: {
+        itemContainerId: 'editBoundItem',
+        specContainerId: 'editRuleSpecPicker',
+        countBadgeId: 'editRuleSpecCount',
+        warningId: 'editRuleSpecWarning',
+    },
+};
+
+function _getDeliverySpecState(modalKey) {
+    if (!window._deliveryRuleSpecState) {
+        window._deliveryRuleSpecState = {};
+    }
+    if (!window._deliveryRuleSpecState[modalKey]) {
+        window._deliveryRuleSpecState[modalKey] = {
+            specsByItem: {},
+            selectedMap: new Map(), // key -> { item_id, spec_name, spec_value, spec_name_2, spec_value_2 }
+            manualByItem: {},       // itemId || '__keyword__' -> [{...}]
+            refreshingItems: new Set(),
+            fetchSeq: 0,
+        };
+    }
+    return window._deliveryRuleSpecState[modalKey];
+}
+
+function _normDeliverySpecText(val) {
+    return String(val || '').trim().toLowerCase().replace(/[\s\u3000]+/g, '');
+}
+
+function _deliverySpecKey(itemId, s1n, s1v, s2n = '', s2v = '') {
+    return [
+        String(itemId || '').trim(),
+        _normDeliverySpecText(s1n),
+        _normDeliverySpecText(s1v),
+        _normDeliverySpecText(s2n),
+        _normDeliverySpecText(s2v),
+    ].join('\u001f');
+}
+
+function initDeliveryRuleSpecPicker(modalKey, initialSpecRules = []) {
+    const state = _getDeliverySpecState(modalKey);
+    state.selectedMap = new Map();
+    state.manualByItem = {};
+    state.refreshingItems = new Set();
+    state.fetchSeq += 1;
+
+    (Array.isArray(initialSpecRules) ? initialSpecRules : []).forEach(entry => {
+        if (!entry || !entry.spec_name || !entry.spec_value) return;
+        const normalized = {
+            item_id: String(entry.item_id || '').trim(),
+            spec_name: String(entry.spec_name || '').trim(),
+            spec_value: String(entry.spec_value || '').trim(),
+            spec_name_2: String(entry.spec_name_2 || '').trim(),
+            spec_value_2: String(entry.spec_value_2 || '').trim(),
+        };
+        const key = _deliverySpecKey(
+            normalized.item_id,
+            normalized.spec_name,
+            normalized.spec_value,
+            normalized.spec_name_2,
+            normalized.spec_value_2
+        );
+        state.selectedMap.set(key, normalized);
+        const bucketKey = normalized.item_id || '__keyword__';
+        if (!state.manualByItem[bucketKey]) state.manualByItem[bucketKey] = [];
+        state.manualByItem[bucketKey].push({ ...normalized, price: '', source: 'saved' });
+    });
+
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+async function syncDeliveryRuleSpecsForBoundItems(modalKey, { forceFetchIds = [] } = {}) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return;
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+
+    const forceSet = new Set(forceFetchIds || []);
+    const needFetchIds = boundIds.filter(id => forceSet.has(id) || !state.specsByItem[id]);
+
+    renderDeliveryRuleSpecPicker(modalKey);
+    if (needFetchIds.length === 0) return;
+
+    const seq = ++state.fetchSeq;
+    try {
+        const resp = await fetch(
+            `${apiBase}/delivery-rules/item-specs?item_ids=${encodeURIComponent(needFetchIds.join(','))}`,
+            { headers: { 'Authorization': `Bearer ${authToken}` } }
+        );
+        if (!resp.ok) return;
+        const data = await resp.json();
+        if (state.fetchSeq !== seq) return;
+        const itemsMap = (data && data.items) || {};
+        Object.keys(itemsMap).forEach(id => {
+            state.specsByItem[id] = itemsMap[id];
+        });
+        renderDeliveryRuleSpecPicker(modalKey);
+    } catch (e) {
+        console.error('加载商品SKU规格失败:', e);
+    }
+}
+
+async function refreshDeliveryRuleItemSpecs(modalKey, itemId) {
+    const state = _getDeliverySpecState(modalKey);
+    if (!itemId || state.refreshingItems.has(itemId)) return;
+
+    state.refreshingItems.add(itemId);
+    renderDeliveryRuleSpecPicker(modalKey);
+    try {
+        const resp = await fetch(
+            `${apiBase}/delivery-rules/item-specs/${encodeURIComponent(itemId)}/refresh`,
+            {
+                method: 'POST',
+                headers: { 'Authorization': `Bearer ${authToken}` },
+            }
+        );
+        let data = {};
+        try { data = await resp.json(); } catch (e) {}
+        if (!resp.ok) {
+            showToast(data.detail || '刷新商品规格失败，请稍后重试或手动输入', 'warning');
+            return;
+        }
+        if (data.item) {
+            state.specsByItem[itemId] = data.item;
+        }
+        showToast(data.message || '商品规格已刷新', 'success');
+    } catch (e) {
+        console.error('刷新商品SKU规格失败:', e);
+        showToast('刷新商品规格失败，请检查网络连接', 'warning');
+    } finally {
+        state.refreshingItems.delete(itemId);
+        renderDeliveryRuleSpecPicker(modalKey);
+    }
+}
+
+function _getMergedSpecsForGroup(state, bucketKey, itemId) {
+    const cached = (itemId && state.specsByItem[itemId] && Array.isArray(state.specsByItem[itemId].specs))
+        ? state.specsByItem[itemId].specs
+        : [];
+    const extras = state.manualByItem[bucketKey] || [];
+    const seen = new Set();
+    const merged = [];
+
+    const pushItem = (raw, fallbackSource) => {
+        const s1n = String(raw.spec_name || '').trim();
+        const s1v = String(raw.spec_value || '').trim();
+        if (!s1n || !s1v) return;
+        const s2n = String(raw.spec_name_2 || '').trim();
+        const s2v = String(raw.spec_value_2 || '').trim();
+        const k = _deliverySpecKey(itemId, s1n, s1v, s2n, s2v);
+        if (seen.has(k)) return;
+        seen.add(k);
+        merged.push({
+            key: k,
+            item_id: itemId,
+            spec_name: s1n,
+            spec_value: s1v,
+            spec_name_2: s2n,
+            spec_value_2: s2v,
+            price: raw.price ? String(raw.price) : '',
+            source: raw.source || fallbackSource,
+        });
+    };
+
+    cached.forEach(s => pushItem(s, 'cache'));
+    extras.forEach(s => pushItem(s, 'manual'));
+    return merged;
+}
+
+function toggleDeliveryRuleSpecChoice(modalKey, itemId, specIndex, checked) {
+    const state = _getDeliverySpecState(modalKey);
+    const bucketKey = itemId || '__keyword__';
+    const specs = _getMergedSpecsForGroup(state, bucketKey, itemId);
+    const target = specs[specIndex];
+    if (!target) return;
+
+    if (checked) {
+        state.selectedMap.set(target.key, {
+            item_id: target.item_id,
+            spec_name: target.spec_name,
+            spec_value: target.spec_value,
+            spec_name_2: target.spec_name_2,
+            spec_value_2: target.spec_value_2,
+        });
+    } else {
+        state.selectedMap.delete(target.key);
+    }
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function toggleAllDeliveryRuleSpecsForItem(modalKey, itemId) {
+    const state = _getDeliverySpecState(modalKey);
+    const bucketKey = itemId || '__keyword__';
+    const specs = _getMergedSpecsForGroup(state, bucketKey, itemId);
+    if (specs.length === 0) return;
+
+    const allChecked = specs.every(s => state.selectedMap.has(s.key));
+    if (allChecked) {
+        specs.forEach(s => state.selectedMap.delete(s.key));
+    } else {
+        specs.forEach(s => {
+            state.selectedMap.set(s.key, {
+                item_id: s.item_id,
+                spec_name: s.spec_name,
+                spec_value: s.spec_value,
+                spec_name_2: s.spec_name_2,
+                spec_value_2: s.spec_value_2,
+            });
+        });
+    }
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function addManualDeliveryRuleSpec(modalKey, itemId) {
+    const bucketKey = itemId || '__keyword__';
+    const domSuffix = `${modalKey}_${bucketKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+    const s1nEl = document.getElementById(`manualSpec1Name_${domSuffix}`);
+    const s1vEl = document.getElementById(`manualSpec1Val_${domSuffix}`);
+    const s2nEl = document.getElementById(`manualSpec2Name_${domSuffix}`);
+    const s2vEl = document.getElementById(`manualSpec2Val_${domSuffix}`);
+
+    const s1n = (s1nEl ? s1nEl.value : '').trim();
+    const s1v = (s1vEl ? s1vEl.value : '').trim();
+    const s2n = (s2nEl ? s2nEl.value : '').trim();
+    const s2v = (s2vEl ? s2vEl.value : '').trim();
+
+    if (!s1n || !s1v) {
+        showToast('请至少填写规格1名称和规格1值', 'warning');
+        return;
+    }
+    if (Boolean(s2n) !== Boolean(s2v)) {
+        showToast('规格2名称和规格2值需要同时填写，或同时留空', 'warning');
+        return;
+    }
+
+    const state = _getDeliverySpecState(modalKey);
+    if (!state.manualByItem[bucketKey]) state.manualByItem[bucketKey] = [];
+    const entry = {
+        item_id: itemId || '',
+        spec_name: s1n,
+        spec_value: s1v,
+        spec_name_2: s2n,
+        spec_value_2: s2v,
+        price: '',
+        source: 'manual',
+    };
+    const key = _deliverySpecKey(entry.item_id, s1n, s1v, s2n, s2v);
+    state.manualByItem[bucketKey].push(entry);
+    state.selectedMap.set(key, {
+        item_id: entry.item_id,
+        spec_name: s1n,
+        spec_value: s1v,
+        spec_name_2: s2n,
+        spec_value_2: s2v,
+    });
+    renderDeliveryRuleSpecPicker(modalKey);
+}
+
+function collectDeliveryRuleSpecRules(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return [];
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const boundSet = new Set(boundIds);
+
+    const active = [];
+    state.selectedMap.forEach(entry => {
+        if (boundIds.length > 0) {
+            // 有绑定商品时，只提交当前仍勾选商品的规格，或保留未限定商品ID的关键字兼容规格
+            if (entry.item_id && !boundSet.has(entry.item_id)) return;
+        } else {
+            if (entry.item_id) return;
+        }
+        active.push({
+            item_id: entry.item_id || '',
+            spec_name: entry.spec_name,
+            spec_value: entry.spec_value,
+            spec_name_2: entry.spec_name_2 || '',
+            spec_value_2: entry.spec_value_2 || '',
+        });
+    });
+    return active;
+}
+
+function getUncheckedMultiSpecBoundItems(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return [];
+    const state = _getDeliverySpecState(modalKey);
+    const activeSpecs = collectDeliveryRuleSpecRules(modalKey);
+    if (activeSpecs.length === 0) return [];
+
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const coveredItemIds = new Set(activeSpecs.map(s => s.item_id).filter(Boolean));
+    const hasGenericSpec = activeSpecs.some(s => !s.item_id);
+    if (hasGenericSpec) return [];
+
+    return boundIds.filter(itemId => !coveredItemIds.has(itemId));
+}
+
+function renderDeliveryRuleSpecPicker(modalKey) {
+    const cfg = _DELIVERY_SPEC_MODAL_CONFIG[modalKey];
+    if (!cfg) return;
+    const container = document.getElementById(cfg.specContainerId);
+    const countBadge = document.getElementById(cfg.countBadgeId);
+    const warningEl = document.getElementById(cfg.warningId);
+    if (!container) return;
+
+    const state = _getDeliverySpecState(modalKey);
+    const boundIds = getSelectedBoundItemIds(cfg.itemContainerId);
+    const activeSpecs = collectDeliveryRuleSpecRules(modalKey);
+    const uncheckedItemIds = getUncheckedMultiSpecBoundItems(modalKey);
+    const titleMap = window._itemTitleMap || {};
+
+    if (countBadge) {
+        if (activeSpecs.length > 0) {
+            countBadge.textContent = `已选 ${activeSpecs.length} 组规格`;
+            countBadge.className = 'badge bg-primary';
+        } else {
+            countBadge.textContent = '不限规格（通用）';
+            countBadge.className = 'badge bg-secondary';
+        }
+    }
+
+    const renderGroupHtml = ({ itemId, bucketKey, title, subtitle, sourceBadge, specs, showRefresh, warnUnchecked }) => {
+        const domSuffix = `${modalKey}_${bucketKey.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        const isRefreshing = itemId ? state.refreshingItems.has(itemId) : false;
+        const allChecked = specs.length > 0 && specs.every(s => state.selectedMap.has(s.key));
+        const chipsHtml = specs.length > 0
+            ? `<div class="delivery-spec-grid">${specs.map((s, idx) => {
+                const isChecked = state.selectedMap.has(s.key);
+                const priceTag = s.price ? `<span class="delivery-spec-price">¥${escapeHtml(s.price)}</span>` : '';
+                const srcTag = s.source === 'orders'
+                    ? '<span class="badge bg-info-subtle text-info border ms-1">订单</span>'
+                    : (s.source === 'manual' ? '<span class="badge bg-secondary-subtle text-secondary border ms-1">手动</span>' : '');
+                return `
+                    <label class="delivery-spec-chip ${isChecked ? 'is-checked' : ''}">
+                        <input type="checkbox" class="form-check-input mt-0" ${isChecked ? 'checked' : ''}
+                            onchange="toggleDeliveryRuleSpecChoice('${modalKey}', '${escapeHtml(itemId)}', ${idx}, this.checked)">
+                        <span class="delivery-spec-chip-body">
+                            <span class="d-block"><strong>${escapeHtml(s.spec_name)}</strong>: ${escapeHtml(s.spec_value)}</span>
+                            ${s.spec_name_2 ? `<span class="d-block"><strong>${escapeHtml(s.spec_name_2)}</strong>: ${escapeHtml(s.spec_value_2)}</span>` : ''}
+                            ${(priceTag || srcTag) ? `<span class="d-block mt-1">${priceTag}${srcTag}</span>` : ''}
+                        </span>
+                    </label>
+                `;
+            }).join('')}</div>`
+            : `<div class="text-muted small py-1">${itemId ? '暂未拉取到该商品的 SKU 规格，可点击右侧「刷新规格」拉取，或下方手动补充。' : '未绑定商品：留空则走通用关键字匹配；如需按关键字 + 规格匹配，可在下方手动添加。'}</div>`;
+
+        return `
+            <div class="delivery-spec-group ${warnUnchecked ? 'is-warning' : ''}">
+                <div class="delivery-spec-group-head">
+                    <div class="min-w-0">
+                        <div class="fw-semibold small text-truncate" title="${escapeHtml(title)}">${escapeHtml(title)}</div>
+                        <div class="text-muted" style="font-size: 0.75rem;">${escapeHtml(subtitle)} ${sourceBadge}</div>
+                    </div>
+                    <div class="d-flex gap-1 flex-shrink-0">
+                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="toggleAllDeliveryRuleSpecsForItem('${modalKey}', '${escapeHtml(itemId)}')">${allChecked ? '取消全选' : '全选'}</button>` : ''}
+                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} onclick="refreshDeliveryRuleItemSpecs('${modalKey}', '${escapeHtml(itemId)}')">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
+                    </div>
+                </div>
+                ${chipsHtml}
+                <div class="delivery-spec-manual-row mt-2">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec1Name_${domSuffix}" placeholder="规格1名(如 款式)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec1Val_${domSuffix}" placeholder="规格1值(如 win 版)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec2Name_${domSuffix}" placeholder="规格2名(可选)">
+                    <input type="text" class="form-control form-control-sm" id="manualSpec2Val_${domSuffix}" placeholder="规格2值(可选)">
+                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" onclick="addManualDeliveryRuleSpec('${modalKey}', '${escapeHtml(itemId)}')">+添加</button>
+                </div>
+            </div>
+        `;
+    };
+
+    const groups = [];
+    if (boundIds.length === 0) {
+        const kwSpecs = _getMergedSpecsForGroup(state, '__keyword__', '');
+        groups.push(renderGroupHtml({
+            itemId: '',
+            bucketKey: '__keyword__',
+            title: '关键字模式规格（可选）',
+            subtitle: '未勾选绑定商品时生效',
+            sourceBadge: '',
+            specs: kwSpecs,
+            showRefresh: false,
+            warnUnchecked: false,
+        }));
+    } else {
+        boundIds.forEach(itemId => {
+            const info = state.specsByItem[itemId] || {};
+            const title = info.item_title || titleMap[itemId] || `商品 ${itemId}`;
+            const specs = _getMergedSpecsForGroup(state, itemId, itemId);
+            let sourceBadge = '<span class="badge bg-secondary-subtle text-secondary border ms-1">未同步SKU</span>';
+            if (info.source === 'cache') {
+                sourceBadge = `<span class="badge bg-success-subtle text-success border ms-1">已缓存 ${specs.length} 个SKU</span>`;
+            } else if (info.source === 'orders') {
+                sourceBadge = '<span class="badge bg-info-subtle text-info border ms-1">来自历史订单</span>';
+            } else if (info.source === 'cache_empty') {
+                sourceBadge = '<span class="badge bg-light text-muted border ms-1">无多规格SKU</span>';
+            }
+            groups.push(renderGroupHtml({
+                itemId,
+                bucketKey: itemId,
+                title,
+                subtitle: `ID: ${itemId}`,
+                sourceBadge,
+                specs,
+                showRefresh: true,
+                warnUnchecked: uncheckedItemIds.includes(itemId),
+            }));
+        });
+
+        // 若存在未限定商品ID的旧迁移规格，一并展示以免编辑时不可见
+        const legacyGenericSpecs = _getMergedSpecsForGroup(state, '__keyword__', '');
+        if (legacyGenericSpecs.length > 0) {
+            groups.push(renderGroupHtml({
+                itemId: '',
+                bucketKey: '__keyword__',
+                title: '通用/历史迁移规格（适用于上述已绑商品）',
+                subtitle: '未限定单个商品ID',
+                sourceBadge: '<span class="badge bg-warning-subtle text-warning border ms-1">兼容旧规则</span>',
+                specs: legacyGenericSpecs,
+                showRefresh: false,
+                warnUnchecked: false,
+            }));
+        }
+    }
+
+    container.innerHTML = groups.join('');
+
+    if (warningEl) {
+        if (uncheckedItemIds.length > 0) {
+            const names = uncheckedItemIds.map(id => titleMap[id] || id).join('、');
+            warningEl.innerHTML = `<div class="alert alert-warning py-2 px-3 small mt-2 mb-0"><i class="bi bi-exclamation-triangle me-1"></i><strong>防错发提醒：</strong>已开启指定规格模式，但「${escapeHtml(names)}」下尚未勾选任何规格。保存后本规则不会对该商品触发发货（也不会错发给其他规格）。</div>`;
+        } else {
+            warningEl.innerHTML = '';
+        }
+    }
+}
+
 // 显示添加发货规则模态框
 function showAddDeliveryRuleModal() {
     document.getElementById('addDeliveryRuleForm').reset();
     const modeEl = document.getElementById('ruleTriggerMode');
     if (modeEl) modeEl.value = 'auto';
     updateDeliveryTriggerModeHint('ruleTriggerMode', 'ruleTriggerModeHint');
+    initDeliveryRuleSpecPicker('add', []);
     loadCardsForSelect(); // 加载卡券选项
-    loadItemsForSelect('boundItem', []); // 加载商品多选列表
+    loadItemsForSelect('boundItem', []).then(() => syncDeliveryRuleSpecsForBoundItems('add')); // 加载商品多选列表
     const modal = new bootstrap.Modal(document.getElementById('addDeliveryRuleModal'));
     modal.show();
 }
@@ -10636,13 +11413,13 @@ async function loadCardsForSelect() {
             }
             displayText += ` (${typeText})`;
 
-            // 添加规格信息
+            // 仅对历史带规格旧卡券保留标识，避免旧同名卡券难以区分
             if (card.is_multi_spec && card.spec_name && card.spec_value) {
             let specInfo = `${card.spec_name}:${card.spec_value}`;
             if (card.spec_name_2 && card.spec_value_2) {
                 specInfo += `, ${card.spec_name_2}:${card.spec_value_2}`;
             }
-            displayText += ` [${specInfo}]`;
+            displayText += ` [旧规格: ${specInfo}]`;
             }
 
             option.textContent = displayText;
@@ -10665,9 +11442,15 @@ async function saveDeliveryRule() {
     const triggerMode = document.getElementById('ruleTriggerMode')?.value || 'auto';
     const description = document.getElementById('ruleDescription').value;
     const itemIds = getSelectedBoundItemIds('boundItem');
+    const specRules = collectDeliveryRuleSpecRules('add');
+    const uncheckedMulti = getUncheckedMultiSpecBoundItems('add');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
+        return;
+    }
+
+    if (uncheckedMulti.length > 0 && !confirm('存在已绑定但尚未勾选任何规格的商品，保存后本规则不会对未勾规格的商品触发发货，确定继续保存吗？')) {
         return;
     }
 
@@ -10678,7 +11461,8 @@ async function saveDeliveryRule() {
         enabled: enabled,
         trigger_mode: triggerMode,
         description: description,
-        item_id: itemIds
+        item_id: itemIds,
+        spec_rules: specRules
     };
 
     const response = await fetch(`${apiBase}/delivery-rules`, {
@@ -10725,20 +11509,24 @@ async function editCard(cardId) {
         document.getElementById('editCardDelaySeconds').value = card.delay_seconds || 0;
         document.getElementById('editCardEnabled').checked = card.enabled;
 
-        // 填充多规格字段
-        const isMultiSpec = card.is_multi_spec || false;
-        document.getElementById('editIsMultiSpec').checked = isMultiSpec;
-        document.getElementById('editSpecName').value = card.spec_name || '';
-        document.getElementById('editSpecValue').value = card.spec_value || '';
-        document.getElementById('editSpecName2').value = card.spec_name_2 || '';
-        document.getElementById('editSpecValue2').value = card.spec_value_2 || '';
-
-        // 添加调试日志
-        console.log('编辑卡券 - 多规格状态:', isMultiSpec);
-        console.log('编辑卡券 - 规格1名称:', card.spec_name);
-        console.log('编辑卡券 - 规格1值:', card.spec_value);
-        console.log('编辑卡券 - 规格2名称:', card.spec_name_2);
-        console.log('编辑卡券 - 规格2值:', card.spec_value_2);
+        // 历史带规格卡券平滑兼容展示（新卡券不展示此区）
+        const isMultiSpec = Boolean(card.is_multi_spec && card.spec_name && card.spec_value);
+        const editMultiCb = document.getElementById('editIsMultiSpec');
+        if (editMultiCb) editMultiCb.checked = isMultiSpec;
+        const setVal = (id, v) => { const el = document.getElementById(id); if (el) el.value = v || ''; };
+        setVal('editSpecName', card.spec_name);
+        setVal('editSpecValue', card.spec_value);
+        setVal('editSpecName2', card.spec_name_2);
+        setVal('editSpecValue2', card.spec_value_2);
+        const legacyBox = document.getElementById('editLegacyCardSpecBox');
+        const legacyText = document.getElementById('editLegacyCardSpecText');
+        if (legacyBox) {
+            legacyBox.style.display = isMultiSpec ? 'block' : 'none';
+        }
+        if (legacyText && isMultiSpec) {
+            const part2 = (card.spec_name_2 && card.spec_value_2) ? ` / ${card.spec_name_2}: ${card.spec_value_2}` : '';
+            legacyText.textContent = `${card.spec_name}: ${card.spec_value}${part2}`;
+        }
 
         // 根据类型填充特定字段
         if (card.type === 'api' && card.api_config) {
@@ -10789,18 +11577,7 @@ async function editCard(cardId) {
         // 显示对应的字段
         toggleEditCardTypeFields();
 
-        // 使用延迟调用确保DOM更新完成后再显示多规格字段
-        setTimeout(() => {
-        console.log('延迟调用 toggleEditMultiSpecFields');
         toggleEditMultiSpecFields();
-
-        // 验证多规格字段是否正确显示
-        const multiSpecElement = document.getElementById('editMultiSpecFields');
-        const isChecked = document.getElementById('editIsMultiSpec').checked;
-        console.log('多规格元素存在:', !!multiSpecElement);
-        console.log('多规格开关状态:', isChecked);
-        console.log('多规格字段显示状态:', multiSpecElement ? multiSpecElement.style.display : 'element not found');
-        }, 100);
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editCardModal'));
@@ -11107,7 +11884,9 @@ async function editDeliveryRule(ruleId) {
         const editSearchEl = document.getElementById('editBoundItemSearch');
         if (editSearchEl) editSearchEl.value = '';
         const boundIds = String(rule.item_id || '').split('\n').map(x => x.trim()).filter(Boolean);
+        initDeliveryRuleSpecPicker('edit', Array.isArray(rule.spec_rules) ? rule.spec_rules : []);
         await loadItemsForSelect('editBoundItem', boundIds);
+        await syncDeliveryRuleSpecsForBoundItems('edit');
 
         // 显示模态框
         const modal = new bootstrap.Modal(document.getElementById('editDeliveryRuleModal'));
@@ -11165,13 +11944,13 @@ async function loadCardsForEditSelect() {
             }
             displayText += ` (${typeText})`;
 
-            // 添加规格信息
+            // 仅对历史带规格旧卡券保留标识，避免旧同名卡券难以区分
             if (card.is_multi_spec && card.spec_name && card.spec_value) {
             let specInfo = `${card.spec_name}:${card.spec_value}`;
             if (card.spec_name_2 && card.spec_value_2) {
                 specInfo += `, ${card.spec_name_2}:${card.spec_value_2}`;
             }
-            displayText += ` [${specInfo}]`;
+            displayText += ` [旧规格: ${specInfo}]`;
             }
 
             option.textContent = displayText;
@@ -11195,9 +11974,15 @@ async function updateDeliveryRule() {
     const triggerMode = document.getElementById('editRuleTriggerMode')?.value || 'auto';
     const description = document.getElementById('editRuleDescription').value;
     const itemIds = getSelectedBoundItemIds('editBoundItem');
+    const specRules = collectDeliveryRuleSpecRules('edit');
+    const uncheckedMulti = getUncheckedMultiSpecBoundItems('edit');
 
     if ((!keyword && itemIds.length === 0) || !cardId) {
         showToast('请填写商品关键字或绑定商品（至少一项）', 'warning');
+        return;
+    }
+
+    if (uncheckedMulti.length > 0 && !confirm('存在已绑定但尚未勾选任何规格的商品，保存后本规则不会对未勾规格的商品触发发货，确定继续保存吗？')) {
         return;
     }
 
@@ -11208,7 +11993,8 @@ async function updateDeliveryRule() {
         enabled: enabled,
         trigger_mode: triggerMode,
         description: description,
-        item_id: itemIds
+        item_id: itemIds,
+        spec_rules: specRules
     };
 
     const response = await fetch(`${apiBase}/delivery-rules/${ruleId}`, {
@@ -11625,6 +12411,11 @@ function applyThemeColor(color) {
     const lightColor = adjustBrightness(color, 40);
     document.documentElement.style.setProperty('--primary-light', lightColor);
 
+    // 同步 Bootstrap 语义主色变量，让开关、链接、重点图标统一跟随主题设置
+    document.documentElement.style.setProperty('--bs-primary', color);
+    document.documentElement.style.setProperty('--bs-link-color', color);
+    document.documentElement.style.setProperty('--bs-link-hover-color', hoverColor);
+
     // 缓存主题色，供页面首次渲染前预应用，避免刷新闪回默认蓝色
     localStorage.setItem('themeColor', color);
 }
@@ -11645,8 +12436,8 @@ function adjustBrightness(hex, percent) {
 function updatePresetSelection(selectedColor) {
     document.querySelectorAll('.color-preset').forEach(btn => {
         if (btn.dataset.color === selectedColor) {
-            btn.style.border = '2px solid #333';
-            btn.style.boxShadow = '0 0 0 2px #fff, 0 0 0 4px #333';
+            btn.style.border = '2px solid var(--card-bg)';
+            btn.style.boxShadow = '0 0 0 2px var(--text-color)';
         } else {
             btn.style.border = '2px solid transparent';
             btn.style.boxShadow = 'none';
@@ -18128,6 +18919,7 @@ async function loadSystemSettings() {
 
             // 显示/隐藏管理员专用设置（仅管理员可见）
             const apiSecuritySettings = document.getElementById('api-security-settings');
+            const siteBrandingSettings = document.getElementById('site-branding-settings');
             const loginInfoSettings = document.getElementById('login-info-settings');
             const riskControlSettings = document.getElementById('risk-control-settings');
             const outgoingConfigs = document.getElementById('outgoing-configs');
@@ -18137,6 +18929,9 @@ async function loadSystemSettings() {
 
             if (apiSecuritySettings) {
                 apiSecuritySettings.style.display = isAdmin ? 'block' : 'none';
+            }
+            if (siteBrandingSettings) {
+                siteBrandingSettings.style.display = isAdmin ? 'flex' : 'none';
             }
             if (loginInfoSettings) {
                 loginInfoSettings.style.display = isAdmin ? 'flex' : 'none';
@@ -18160,6 +18955,7 @@ async function loadSystemSettings() {
             // 如果是管理员，加载所有管理员设置
             if (isAdmin) {
                 refreshHotUpdatePreferencesMenu();
+                await loadSiteBrandingSettings();
                 await loadAPISecuritySettings();
                 await loadRegistrationSettings();
                 await loadLoginInfoSettings();
@@ -18170,9 +18966,13 @@ async function loadSystemSettings() {
     } catch (error) {
         console.error('获取用户信息失败:', error);
         // 出错时隐藏管理员功能
+        const siteBrandingSettings = document.getElementById('site-branding-settings');
         const loginInfoSettings = document.getElementById('login-info-settings');
         const riskControlSettings = document.getElementById('risk-control-settings');
         const dashboardHotUpdateGroup = document.getElementById('dashboardHotUpdateGroup');
+        if (siteBrandingSettings) {
+            siteBrandingSettings.style.display = 'none';
+        }
         if (loginInfoSettings) {
             loginInfoSettings.style.display = 'none';
         }
@@ -18693,6 +19493,249 @@ async function loadRegistrationSettings() {
         showToast('加载注册设置失败', 'danger');
     }
 }
+
+// ==================== 站点品牌与图标设置 ====================
+
+let currentSiteBranding = null;
+
+function applySiteBrandingToDOM(branding) {
+    if (!branding || typeof branding !== 'object') return;
+    currentSiteBranding = branding;
+
+    const siteName = String(branding.site_name || branding.default_site_name || '闲鱼管理系统');
+    const logoUrl = String(branding.logo_url || branding.default_icon_url || '/static/favicon.png');
+    const faviconUrl = String(branding.favicon_url || branding.default_icon_url || '/static/favicon.png');
+
+    document.title = siteName;
+
+    const sidebarLogo = document.getElementById('sidebarBrandLogo') || document.querySelector('.sidebar-brand img');
+    if (sidebarLogo) {
+        sidebarLogo.src = logoUrl;
+    }
+
+    const sidebarName = document.getElementById('sidebarBrandName') || document.querySelector('.sidebar-brand span');
+    if (sidebarName) {
+        sidebarName.textContent = siteName;
+    }
+
+    // 替换 <link rel="icon"> 以强制浏览器标签页立即刷新图标
+    const oldLink = document.getElementById('siteFaviconLink') || document.querySelector('link[rel~="icon"]');
+    const nextLink = document.createElement('link');
+    nextLink.id = 'siteFaviconLink';
+    nextLink.rel = 'icon';
+    nextLink.href = faviconUrl;
+    if (oldLink && oldLink.parentNode) {
+        oldLink.parentNode.replaceChild(nextLink, oldLink);
+    } else {
+        document.head.appendChild(nextLink);
+    }
+
+    // 同步系统设置页内的预览区域与状态按钮
+    const nameInput = document.getElementById('siteBrandNameInput');
+    if (nameInput && document.activeElement !== nameInput) {
+        nameInput.value = siteName;
+    }
+    const resetNameBtn = document.getElementById('resetSiteBrandNameBtn');
+    if (resetNameBtn) {
+        resetNameBtn.disabled = !branding.has_custom_site_name;
+    }
+
+    const previewSidebarLogo = document.getElementById('brandingPreviewSidebarLogo');
+    const previewLoginLogo = document.getElementById('brandingPreviewLoginLogo');
+    const previewFavicon = document.getElementById('brandingPreviewFavicon');
+    const previewSidebarName = document.getElementById('brandingPreviewSidebarName');
+    const previewTabName = document.getElementById('brandingPreviewTabName');
+
+    if (previewSidebarLogo) previewSidebarLogo.src = logoUrl;
+    if (previewLoginLogo) previewLoginLogo.src = logoUrl;
+    if (previewFavicon) previewFavicon.src = faviconUrl;
+    if (previewSidebarName) previewSidebarName.textContent = siteName;
+    if (previewTabName) previewTabName.textContent = siteName;
+
+    const logoBadge = document.getElementById('brandingLogoStatusBadge');
+    if (logoBadge) {
+        logoBadge.textContent = branding.has_custom_logo ? '已自定义' : '默认图标';
+        logoBadge.className = branding.has_custom_logo
+            ? 'badge bg-primary-subtle text-primary border'
+            : 'badge bg-secondary-subtle text-secondary border';
+    }
+
+    const faviconBadge = document.getElementById('brandingFaviconStatusBadge');
+    if (faviconBadge) {
+        if (branding.has_custom_favicon) {
+            faviconBadge.textContent = '独立自定义';
+            faviconBadge.className = 'badge bg-primary-subtle text-primary border';
+        } else if (branding.favicon_follows_logo) {
+            faviconBadge.textContent = '跟随自定义 Logo';
+            faviconBadge.className = 'badge bg-info-subtle text-info border';
+        } else {
+            faviconBadge.textContent = '默认图标';
+            faviconBadge.className = 'badge bg-secondary-subtle text-secondary border';
+        }
+    }
+
+    const resetLogoBtn = document.getElementById('resetSiteLogoBtn');
+    if (resetLogoBtn) {
+        resetLogoBtn.disabled = !branding.has_custom_logo;
+    }
+
+    const resetFaviconBtn = document.getElementById('resetSiteFaviconBtn');
+    if (resetFaviconBtn) {
+        resetFaviconBtn.disabled = !branding.has_custom_favicon;
+    }
+}
+
+async function loadSiteBrandingSettings() {
+    try {
+        const response = await fetch('/api/branding', { cache: 'no-store' });
+        if (!response.ok) return;
+        const branding = await response.json();
+        applySiteBrandingToDOM(branding);
+    } catch (error) {
+        console.error('加载站点品牌配置失败:', error);
+    }
+}
+
+async function saveSiteBrandName() {
+    const input = document.getElementById('siteBrandNameInput');
+    const btn = document.getElementById('saveSiteBrandNameBtn');
+    if (!input) return;
+
+    const nextName = input.value.trim();
+    if (nextName.length > 24) {
+        showToast('站点名称不能超过 24 个字符', 'warning');
+        return;
+    }
+
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch('/api/admin/branding/name', {
+            method: 'PUT',
+            headers: {
+                'Content-Type': 'application/json',
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: JSON.stringify({ site_name: nextName })
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '保存站点名称失败');
+        }
+        if (data.branding) {
+            input.value = data.branding.site_name;
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast('站点名称已更新', 'success');
+    } catch (error) {
+        showToast(error.message || '保存站点名称失败', 'danger');
+    } finally {
+        if (btn) btn.disabled = false;
+    }
+}
+
+async function resetSiteBrandName() {
+    const input = document.getElementById('siteBrandNameInput');
+    if (input) input.value = '';
+    await saveSiteBrandName();
+}
+
+function triggerSiteBrandingUpload(slot) {
+    const inputId = slot === 'favicon' ? 'siteFaviconFileInput' : 'siteLogoFileInput';
+    const fileInput = document.getElementById(inputId);
+    if (fileInput) {
+        fileInput.value = '';
+        fileInput.click();
+    }
+}
+
+async function handleSiteBrandingFileSelected(slot, fileInput) {
+    const file = fileInput && fileInput.files && fileInput.files[0];
+    if (!file) return;
+
+    if (file.size > 2 * 1024 * 1024) {
+        showToast('图片大小不能超过 2MB', 'warning');
+        fileInput.value = '';
+        return;
+    }
+    if (file.type === 'image/svg+xml' || /\.svg$/i.test(file.name || '')) {
+        showToast('不支持 SVG 文件，请上传 PNG、JPG、WebP 或 ICO 图片', 'warning');
+        fileInput.value = '';
+        return;
+    }
+
+    const uploadBtn = document.getElementById(slot === 'favicon' ? 'uploadSiteFaviconBtn' : 'uploadSiteLogoBtn');
+    const originalHtml = uploadBtn ? uploadBtn.innerHTML : '';
+    if (uploadBtn) {
+        uploadBtn.disabled = true;
+        uploadBtn.innerHTML = '<span class="spinner-border spinner-border-sm me-1"></span>上传中...';
+    }
+
+    try {
+        const formData = new FormData();
+        formData.append('file', file);
+        const response = await fetch(`/api/admin/branding/${encodeURIComponent(slot)}`, {
+            method: 'POST',
+            headers: {
+                'Authorization': `Bearer ${authToken}`
+            },
+            body: formData
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '上传图标失败');
+        }
+        if (data.branding) {
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast(slot === 'favicon' ? '网页 Favicon 已更新' : '站点 Logo 已更新', 'success');
+    } catch (error) {
+        showToast(error.message || '上传图标失败', 'danger');
+    } finally {
+        fileInput.value = '';
+        if (uploadBtn) {
+            uploadBtn.disabled = false;
+            uploadBtn.innerHTML = originalHtml;
+        }
+    }
+}
+
+async function resetSiteBrandingAsset(slot) {
+    const btn = document.getElementById(slot === 'favicon' ? 'resetSiteFaviconBtn' : 'resetSiteLogoBtn');
+    if (btn) btn.disabled = true;
+    try {
+        const response = await fetch(`/api/admin/branding/${encodeURIComponent(slot)}`, {
+            method: 'DELETE',
+            headers: {
+                'Authorization': `Bearer ${authToken}`
+            }
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) {
+            throw new Error(data.detail || '恢复默认图标失败');
+        }
+        if (data.branding) {
+            applySiteBrandingToDOM(data.branding);
+        }
+        showToast(slot === 'favicon' ? '已恢复 Favicon（无独立图标时跟随 Logo）' : '已恢复默认 Logo', 'success');
+    } catch (error) {
+        showToast(error.message || '恢复默认图标失败', 'danger');
+        if (btn) btn.disabled = false;
+    }
+}
+
+// 站点名称输入时实时预览
+document.addEventListener('DOMContentLoaded', function() {
+    const nameInput = document.getElementById('siteBrandNameInput');
+    if (nameInput) {
+        nameInput.addEventListener('input', function() {
+            const preview = this.value.trim() || '闲鱼管理系统';
+            const sidebarPreview = document.getElementById('brandingPreviewSidebarName');
+            const tabPreview = document.getElementById('brandingPreviewTabName');
+            if (sidebarPreview) sidebarPreview.textContent = preview;
+            if (tabPreview) tabPreview.textContent = preview;
+        });
+    }
+});
 
 // 加载默认登录信息设置
 async function loadLoginInfoSettings() {
@@ -22715,33 +23758,25 @@ function parseLocalUpdateLog(content) {
 }
 
 /**
- * 从静态文本加载当前版本及版本历史。
+ * 从静态文本加载当前版本号（更新日志改为打开弹窗时分页懒加载）。
  */
 async function loadLocalVersionMetadata() {
     const cacheBust = Date.now();
-    const [versionResult, updateLogResult] = await Promise.allSettled([
-        fetch(`/static/version.txt?t=${cacheBust}`),
-        fetch(`/static/update_log.txt?t=${cacheBust}`)
-    ]);
-
-    if (versionResult.status === 'fulfilled' && versionResult.value.ok) {
-        const versionText = (await versionResult.value.text()).trim();
-        LOCAL_VERSION = versionText || DEFAULT_VERSION;
-    } else {
+    try {
+        const versionRes = await fetch(`/static/version.txt?t=${cacheBust}`);
+        if (versionRes.ok) {
+            const versionText = (await versionRes.text()).trim();
+            LOCAL_VERSION = versionText || DEFAULT_VERSION;
+        } else {
+            console.warn('无法读取本地版本文件，使用默认版本');
+            LOCAL_VERSION = DEFAULT_VERSION;
+        }
+    } catch (error) {
         console.warn('无法读取本地版本文件，使用默认版本');
         LOCAL_VERSION = DEFAULT_VERSION;
     }
 
     LOCAL_VERSION_HISTORY.version = LOCAL_VERSION;
-
-    if (updateLogResult.status === 'fulfilled' && updateLogResult.value.ok) {
-        const updateLogText = await updateLogResult.value.text();
-        LOCAL_VERSION_HISTORY.versionHistory = parseLocalUpdateLog(updateLogText);
-    } else {
-        console.warn('无法读取本地更新日志');
-        LOCAL_VERSION_HISTORY.versionHistory = [];
-    }
-
     currentSystemVersion = LOCAL_VERSION;
 }
 
@@ -22817,7 +23852,7 @@ async function showUpdateInfo(newVersion) {
     // 构建更新内容列表
     let updateList = '';
     if (updateInfo.updates && updateInfo.updates.length > 0) {
-        updateList = updateInfo.updates.map(item => `<li style="color: #333; margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
+        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
     }
     
     // 构建安装方式区域
@@ -22829,7 +23864,7 @@ async function showUpdateInfo(newVersion) {
             // 如果有步骤说明（如Docker安装）
             if (method.steps && method.steps.length > 0) {
                 content = `
-                    <div style="background: #2d3748; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
+                    <div style="background: #1e293b; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
                         ${method.steps.map(step => `<div style="margin-bottom: 6px;">${step}</div>`).join('')}
                     </div>
                 `;
@@ -22850,12 +23885,12 @@ async function showUpdateInfo(newVersion) {
             }
             
             return `
-                <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid #e0e0e0;">
+                <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-color);">
                     <div class="d-flex align-items-center justify-content-between" style="background: #5a67d8; color: #fff; padding: 8px 12px;">
                         <span style="font-size: 14px; font-weight: 600;"><i class="bi ${method.icon || 'bi-box'} me-1"></i>${method.name}</span>
                         ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${method.description}</small>` : ''}
                     </div>
-                    <div style="background: #fff; padding: 12px;">${content}</div>
+                    <div style="background: var(--card-bg); color: var(--text-color); padding: 12px;">${content}</div>
                 </div>
             `;
         }).join('');
@@ -22897,46 +23932,46 @@ async function showUpdateInfo(newVersion) {
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
                     <!-- 内容 -->
-                    <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                         <!-- 版本对比 -->
-                        <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                        <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                             <div class="text-center">
-                                <div style="color: #666; font-size: 14px; margin-bottom: 4px;">当前</div>
+                                <div style="color: var(--text-secondary); font-size: 14px; margin-bottom: 4px;">当前</div>
                                 <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${LOCAL_VERSION}</span></div>
                             </div>
                             <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
                             <div class="text-center">
-                                <div style="color: #28a745; font-size: 14px; margin-bottom: 4px;">最新</div>
+                                <div style="color: var(--success-color); font-size: 14px; margin-bottom: 4px;">最新</div>
                                 <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${updateInfo.version}</span></div>
                             </div>
-                            ${updateInfo.releaseDate ? `<span style="color: #888; font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
+                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
                         </div>
                         
                         <!-- 版本简介 -->
                         ${updateInfo.description ? `
-                        <div class="rounded-3 p-3 mb-3" style="background: linear-gradient(135deg, #e3f2fd, #bbdefb); color: #1565c0; font-size: 15px; line-height: 1.5;">
+                        <div class="alert alert-info rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
                             <i class="bi bi-info-circle me-2"></i>${updateInfo.description}
                         </div>
                         ` : ''}
                         
                         <!-- 更新内容 -->
                         <div class="mb-3">
-                            <div class="mb-2" style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-list-check me-2"></i>更新内容</div>
-                            <div class="rounded-3 p-3" style="max-height: 180px; overflow-y: auto; background: #fff; border: 1px solid #e8ecf0; box-shadow: inset 0 1px 3px rgba(0,0,0,0.04);">
-                                ${updateList ? `<ul class="list-unstyled mb-0">${updateList}</ul>` : '<span style="color: #999; font-size: 15px;">暂无</span>'}
+                            <div class="mb-2" style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-list-check me-2"></i>更新内容</div>
+                            <div class="rounded-3 p-3" style="max-height: 180px; overflow-y: auto; background: var(--card-bg); border: 1px solid var(--border-color);">
+                                ${updateList ? `<ul class="list-unstyled mb-0">${updateList}</ul>` : '<span style="color: var(--text-secondary); font-size: 15px;">暂无</span>'}
                             </div>
                         </div>
                         
                         <!-- 重要提示 -->
                         ${updateInfo.notice ? `
-                        <div class="rounded-3 p-3 mb-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 15px; line-height: 1.5;">
+                        <div class="alert alert-warning rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
                             <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${updateInfo.notice}
                         </div>
                         ` : ''}
                         
                         <!-- 安装方式 -->
                         ${installSection ? `
-                        <div class="mb-2" style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-download me-2"></i>安装/升级方式</div>
+                        <div class="mb-2" style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-download me-2"></i>安装/升级方式</div>
                         ${installSection}
                         ` : ''}
                         
@@ -22945,8 +23980,8 @@ async function showUpdateInfo(newVersion) {
                         ${altDownloadSection}
                     </div>
                     <!-- 底部 -->
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
                             <i class="bi bi-x-lg me-1"></i>稍后再说
                         </button>
                         <button type="button" class="btn" id="hotUpdateBtn" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" onclick="performHotUpdate()">
@@ -22977,96 +24012,407 @@ async function showUpdateInfo(newVersion) {
 // =============================================================================
 
 /**
- * 显示更新日志弹窗
+ * 更新日志时间轴 + 分页懒加载状态与渲染控制器
  */
-function showChangelogModal() {
-    const changelogContent = document.getElementById('changelogContent');
-    if (!changelogContent) return;
+const CHANGELOG_PAGE_SIZE = 6;
+const changelogTimelineState = {
+    initialized: false,
+    loadedCount: 0,
+    total: 0,
+    hasMore: true,
+    isLoading: false,
+    items: [],
+    timelineIndex: [],
+    observer: null,
+    listenersBound: false,
+    scrubbing: false,
+    tooltipTimer: null
+};
 
-    // 从 LOCAL_VERSION_HISTORY 统一读取，避免维护两份数据
-    const prefixTypeMap = {
-        '新功能': 'feature',
-        '优化': 'optimize',
-        '修复': 'fix',
-        '文档': 'docs'
-    };
-    const changelog = LOCAL_VERSION_HISTORY.versionHistory.map(v => ({
-        version: v.version,
-        date: v.date,
-        changes: v.updates.map(text => {
-            let type = 'feature';
-            let cleanText = text;
-            const match = text.match(/^【(.+?)】(.+)$/);
-            if (match) {
-                if (prefixTypeMap[match[1]]) {
-                    type = prefixTypeMap[match[1]];
-                    cleanText = match[2];
-                } else {
-                    // 模块名前缀（如【菜单管理】），保留完整文本
-                    type = 'feature';
-                    cleanText = text;
-                }
-            }
-            return { type, text: cleanText };
-        })
-    }));
+function renderChangelogReleaseNode(release) {
+    const node = document.createElement('div');
+    node.className = 'changelog-release-node' + (release.index === 0 ? ' is-latest' : '');
+    node.dataset.index = String(release.index);
+    node.dataset.month = release.month || '';
 
-    // 生成HTML
-    const html = changelog.map(release => {
-        const changesHtml = release.changes.map(change => {
-            let icon, color;
-            switch (change.type) {
-                case 'feature':
-                    icon = 'bi-plus-circle-fill';
-                    color = '#28a745';
-                    break;
-                case 'optimize':
-                    icon = 'bi-arrow-up-circle-fill';
-                    color = '#17a2b8';
-                    break;
-                case 'fix':
-                    icon = 'bi-wrench';
-                    color = '#dc3545';
-                    break;
-                case 'docs':
-                    icon = 'bi-file-earmark-text-fill';
-                    color = '#6f42c1';
-                    break;
-                default:
-                    icon = 'bi-dot';
-                    color = '#6c757d';
-            }
-            return `
-                <div class="d-flex align-items-start mb-2">
-                    <i class="bi ${icon} me-2" style="color: ${color}; margin-top: 3px;"></i>
-                    <span>${escapeHtml(change.text)}</span>
-                </div>
-            `;
-        }).join('');
-
+    const changesHtml = (release.changes || []).map(change => {
+        const typeKey = ['feature', 'optimize', 'fix', 'security', 'docs'].includes(change.type)
+            ? change.type
+            : 'feature';
+        const label = change.label || '更新';
         return `
-            <div class="changelog-version mb-4">
-                <div class="d-flex align-items-center mb-2">
-                    <span class="badge bg-primary me-2">${escapeHtml(release.version)}</span>
-                    ${release.date ? `<small class="text-muted">${escapeHtml(release.date)}</small>` : ''}
-                </div>
-                <div class="ps-2 border-start border-2" style="border-color: var(--primary-color) !important;">
-                    ${changesHtml}
-                </div>
+            <div class="changelog-change-item">
+                <span class="changelog-change-tag changelog-tag-${typeKey}">${escapeHtml(label)}</span>
+                <span>${escapeHtml(change.text || '')}</span>
             </div>
         `;
-    }).join('') || `
-        <div class="text-center text-muted py-4">
-            <i class="bi bi-journal-x d-block mb-2" style="font-size: 28px;"></i>
-            暂无本地更新日志
+    }).join('');
+
+    node.innerHTML = `
+        <span class="changelog-release-dot"></span>
+        <div class="changelog-release-head">
+            <div class="d-flex align-items-center gap-2">
+                <span class="changelog-version-pill">${escapeHtml(release.version || '')}</span>
+                ${release.index === 0 ? '<span class="changelog-latest-pill">最新</span>' : ''}
+            </div>
+            ${release.date ? `<span class="changelog-release-date">${escapeHtml(release.date)}</span>` : ''}
         </div>
+        <div>${changesHtml}</div>
     `;
+    return node;
+}
 
-    changelogContent.innerHTML = html;
+function updateChangelogCounters() {
+    const loadedBadge = document.getElementById('changelogLoadedBadge');
+    const totalCountEl = document.getElementById('changelogTotalCount');
+    const sentinel = document.getElementById('changelogLoadSentinel');
 
-    // 显示模态框
-    const modal = new bootstrap.Modal(document.getElementById('changelogModal'));
+    if (loadedBadge) {
+        loadedBadge.textContent = changelogTimelineState.total > 0
+            ? `已加载 ${changelogTimelineState.loadedCount} / ${changelogTimelineState.total} 版`
+            : '暂无日志';
+    }
+    if (totalCountEl) {
+        totalCountEl.textContent = changelogTimelineState.total > 0
+            ? `共 ${changelogTimelineState.total} 版`
+            : '-';
+    }
+    if (sentinel && !changelogTimelineState.isLoading) {
+        if (changelogTimelineState.total === 0) {
+            sentinel.textContent = '暂无本地更新日志';
+        } else if (changelogTimelineState.hasMore) {
+            sentinel.textContent = '继续向下滚动加载更多历史版本...';
+        } else {
+            sentinel.textContent = `已展示全部 ${changelogTimelineState.total} 个版本`;
+        }
+    }
+}
+
+function renderChangelogTimelineRail() {
+    const ticksContainer = document.getElementById('changelogScrubberTicks');
+    const mobileMonthsEl = document.getElementById('changelogMobileMonths');
+    if (!ticksContainer) return;
+
+    ticksContainer.innerHTML = '';
+    if (mobileMonthsEl) mobileMonthsEl.innerHTML = '';
+
+    const indexList = changelogTimelineState.timelineIndex;
+    if (!indexList.length) return;
+
+    // 按月份去重建立锚点，避免右侧刻度过度拥挤
+    const monthAnchors = [];
+    const seenMonths = new Set();
+    for (const item of indexList) {
+        const key = item.month || item.version;
+        if (!seenMonths.has(key)) {
+            seenMonths.add(key);
+            monthAnchors.push({
+                key,
+                label: item.month ? item.month.slice(2) : item.version,
+                fullLabel: item.month || item.version,
+                index: item.index,
+                version: item.version
+            });
+        }
+    }
+
+    // 最多显示 12 个均匀分布的月份刻度
+    let visibleAnchors = monthAnchors;
+    if (monthAnchors.length > 12) {
+        visibleAnchors = [];
+        for (let i = 0; i < 12; i++) {
+            const pick = Math.round((i * (monthAnchors.length - 1)) / 11);
+            const anchor = monthAnchors[pick];
+            if (!visibleAnchors.includes(anchor)) {
+                visibleAnchors.push(anchor);
+            }
+        }
+    }
+
+    visibleAnchors.forEach((anchor, idx) => {
+        const tick = document.createElement('div');
+        tick.className = 'changelog-month-tick' + (idx === 0 ? ' active' : '');
+        tick.dataset.index = String(anchor.index);
+        tick.dataset.monthKey = anchor.key;
+        tick.textContent = anchor.label;
+        tick.title = `跳转到 ${anchor.fullLabel} (${anchor.version})`;
+        tick.addEventListener('click', (event) => {
+            event.stopPropagation();
+            jumpToChangelogIndex(anchor.index);
+        });
+        ticksContainer.appendChild(tick);
+
+        if (mobileMonthsEl) {
+            const chip = document.createElement('button');
+            chip.type = 'button';
+            chip.className = 'changelog-mobile-chip' + (idx === 0 ? ' active' : '');
+            chip.dataset.monthKey = anchor.key;
+            chip.textContent = anchor.fullLabel;
+            chip.addEventListener('click', () => jumpToChangelogIndex(anchor.index));
+            mobileMonthsEl.appendChild(chip);
+        }
+    });
+
+    syncChangelogScrubberToIndex(0);
+}
+
+function syncChangelogScrubberToIndex(index) {
+    const total = changelogTimelineState.timelineIndex.length;
+    if (!total) return;
+    const safeIdx = Math.min(total - 1, Math.max(0, index));
+    const entry = changelogTimelineState.timelineIndex[safeIdx];
+    const track = document.getElementById('changelogScrubberTrack');
+    const thumb = document.getElementById('changelogScrubberThumb');
+    const progress = document.getElementById('changelogScrubberProgress');
+    const currentVersionEl = document.getElementById('changelogCurrentVersion');
+
+    if (currentVersionEl && entry) {
+        currentVersionEl.textContent = entry.version;
+    }
+    if (track && thumb && progress) {
+        const trackHeight = Math.max(0, track.clientHeight - 16);
+        const ratio = total > 1 ? safeIdx / (total - 1) : 0;
+        const topPx = 8 + ratio * trackHeight;
+        thumb.style.top = `${topPx}px`;
+        progress.style.height = `${Math.max(0, topPx - 8)}px`;
+    }
+
+    const activeKey = entry ? (entry.month || entry.version) : '';
+    document.querySelectorAll('#changelogScrubberTicks .changelog-month-tick').forEach(el => {
+        el.classList.toggle('active', el.dataset.monthKey === activeKey);
+    });
+    document.querySelectorAll('#changelogMobileMonths .changelog-mobile-chip').forEach(el => {
+        el.classList.toggle('active', el.dataset.monthKey === activeKey);
+    });
+}
+
+function syncChangelogScrubberFromScroll() {
+    if (changelogTimelineState.scrubbing) return;
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const listEl = document.getElementById('changelogTimelineList');
+    if (!scrollArea || !listEl) return;
+
+    const nodes = listEl.querySelectorAll('.changelog-release-node');
+    if (!nodes.length) return;
+
+    const cursorY = scrollArea.scrollTop + 44;
+    let activeIdx = 0;
+    for (const node of nodes) {
+        if (node.offsetTop <= cursorY) {
+            activeIdx = Number(node.dataset.index || 0);
+        } else {
+            break;
+        }
+    }
+    syncChangelogScrubberToIndex(activeIdx);
+}
+
+async function fetchChangelogBatch(offset, limit, includeIndex = false) {
+    const params = new URLSearchParams({
+        offset: String(offset),
+        limit: String(limit),
+        include_index: includeIndex ? 'true' : 'false'
+    });
+    const response = await fetch(`/api/changelog?${params.toString()}`, { cache: 'no-store' });
+    if (!response.ok) {
+        throw new Error(`HTTP ${response.status}`);
+    }
+    return response.json();
+}
+
+function appendChangelogItemsToDOM(newItems) {
+    const listEl = document.getElementById('changelogTimelineList');
+    if (!listEl || !Array.isArray(newItems) || !newItems.length) return;
+
+    const fragment = document.createDocumentFragment();
+    newItems.forEach(item => {
+        changelogTimelineState.items.push(item);
+        fragment.appendChild(renderChangelogReleaseNode(item));
+    });
+    listEl.appendChild(fragment);
+    changelogTimelineState.loadedCount = changelogTimelineState.items.length;
+}
+
+async function loadNextChangelogBatch(batchSize = CHANGELOG_PAGE_SIZE, includeIndex = false) {
+    if (changelogTimelineState.isLoading) return;
+    if (!includeIndex && !changelogTimelineState.hasMore) return;
+
+    const sentinel = document.getElementById('changelogLoadSentinel');
+    changelogTimelineState.isLoading = true;
+    if (sentinel) {
+        sentinel.innerHTML = '<span class="spinner-border spinner-border-sm me-2" role="status"></span>正在加载历史版本...';
+    }
+
+    try {
+        const data = await fetchChangelogBatch(changelogTimelineState.loadedCount, batchSize, includeIndex);
+        changelogTimelineState.total = Number(data.total || 0);
+        changelogTimelineState.hasMore = Boolean(data.has_more);
+        if (includeIndex && Array.isArray(data.timeline_index)) {
+            changelogTimelineState.timelineIndex = data.timeline_index;
+            renderChangelogTimelineRail();
+        }
+        appendChangelogItemsToDOM(data.items || []);
+        changelogTimelineState.initialized = true;
+    } catch (error) {
+        console.error('加载更新日志失败:', error);
+        if (sentinel) {
+            sentinel.innerHTML = '<button type="button" class="btn btn-sm btn-outline-primary" onclick="loadNextChangelogBatch()">加载失败，点击重试</button>';
+        }
+        changelogTimelineState.isLoading = false;
+        return;
+    }
+
+    changelogTimelineState.isLoading = false;
+    updateChangelogCounters();
+    syncChangelogScrubberFromScroll();
+}
+
+async function jumpToChangelogIndex(targetIndex) {
+    const total = changelogTimelineState.timelineIndex.length;
+    if (!total) return;
+    const safeIdx = Math.min(total - 1, Math.max(0, targetIndex));
+
+    // 如目标版本尚未加载，按需分页补齐到目标版本（+2 缓冲）
+    const desiredCount = Math.min(total, safeIdx + 3);
+    while (changelogTimelineState.loadedCount < desiredCount && changelogTimelineState.hasMore) {
+        const remaining = desiredCount - changelogTimelineState.loadedCount;
+        await loadNextChangelogBatch(Math.min(50, Math.max(CHANGELOG_PAGE_SIZE, remaining)), false);
+        if (changelogTimelineState.loadedCount === 0) break;
+    }
+
+    const listEl = document.getElementById('changelogTimelineList');
+    const targetNode = listEl && listEl.querySelector(`.changelog-release-node[data-index="${safeIdx}"]`);
+    if (targetNode) {
+        targetNode.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        targetNode.classList.add('active-jump');
+        setTimeout(() => targetNode.classList.remove('active-jump'), 1100);
+    }
+    syncChangelogScrubberToIndex(safeIdx);
+}
+
+function bindChangelogTimelineInteractions() {
+    if (changelogTimelineState.listenersBound) return;
+    changelogTimelineState.listenersBound = true;
+
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const rail = document.getElementById('changelogScrubberRail');
+    const track = document.getElementById('changelogScrubberTrack');
+    const tooltip = document.getElementById('changelogScrubTooltip');
+    const modalEl = document.getElementById('changelogModal');
+
+    if (scrollArea) {
+        scrollArea.addEventListener('scroll', syncChangelogScrubberFromScroll, { passive: true });
+    }
+
+    const resolveIndexFromPointer = (clientY) => {
+        const total = changelogTimelineState.timelineIndex.length;
+        if (!track || !total) return 0;
+        const rect = track.getBoundingClientRect();
+        const usable = Math.max(1, rect.height - 16);
+        const ratio = Math.min(1, Math.max(0, (clientY - rect.top - 8) / usable));
+        return Math.round(ratio * (total - 1));
+    };
+
+    const showTooltipForPointer = (clientY, idx) => {
+        if (!tooltip || !rail) return;
+        const entry = changelogTimelineState.timelineIndex[idx];
+        if (!entry) return;
+        const railRect = rail.getBoundingClientRect();
+        const y = Math.min(railRect.height - 24, Math.max(28, clientY - railRect.top));
+        tooltip.textContent = entry.date ? `${entry.date} · ${entry.version}` : entry.version;
+        tooltip.style.top = `${y}px`;
+        tooltip.classList.add('show');
+    };
+
+    if (track) {
+        track.addEventListener('pointerdown', (event) => {
+            if (event.target.closest('.changelog-month-tick')) return;
+            changelogTimelineState.scrubbing = true;
+            if (track.setPointerCapture) track.setPointerCapture(event.pointerId);
+            const idx = resolveIndexFromPointer(event.clientY);
+            syncChangelogScrubberToIndex(idx);
+            showTooltipForPointer(event.clientY, idx);
+        });
+
+        track.addEventListener('pointermove', (event) => {
+            if (!changelogTimelineState.scrubbing) return;
+            const idx = resolveIndexFromPointer(event.clientY);
+            syncChangelogScrubberToIndex(idx);
+            showTooltipForPointer(event.clientY, idx);
+        });
+
+        const finishScrub = (event) => {
+            if (!changelogTimelineState.scrubbing) return;
+            changelogTimelineState.scrubbing = false;
+            const idx = resolveIndexFromPointer(event.clientY);
+            showTooltipForPointer(event.clientY, idx);
+            jumpToChangelogIndex(idx);
+            clearTimeout(changelogTimelineState.tooltipTimer);
+            changelogTimelineState.tooltipTimer = setTimeout(() => {
+                if (tooltip) tooltip.classList.remove('show');
+            }, 450);
+        };
+
+        track.addEventListener('pointerup', finishScrub);
+        track.addEventListener('pointercancel', finishScrub);
+    }
+
+    if (modalEl) {
+        modalEl.addEventListener('shown.bs.modal', () => {
+            setupChangelogIntersectionObserver();
+            syncChangelogScrubberFromScroll();
+        });
+        modalEl.addEventListener('hidden.bs.modal', () => {
+            if (changelogTimelineState.observer) {
+                changelogTimelineState.observer.disconnect();
+                changelogTimelineState.observer = null;
+            }
+            if (tooltip) tooltip.classList.remove('show');
+        });
+    }
+}
+
+function setupChangelogIntersectionObserver() {
+    const scrollArea = document.getElementById('changelogScrollArea');
+    const sentinel = document.getElementById('changelogLoadSentinel');
+    if (!scrollArea || !sentinel || typeof IntersectionObserver === 'undefined') return;
+
+    if (changelogTimelineState.observer) {
+        changelogTimelineState.observer.disconnect();
+    }
+    changelogTimelineState.observer = new IntersectionObserver((entries) => {
+        if (entries[0] && entries[0].isIntersecting && changelogTimelineState.hasMore && !changelogTimelineState.isLoading) {
+            loadNextChangelogBatch(CHANGELOG_PAGE_SIZE, false);
+        }
+    }, {
+        root: scrollArea,
+        rootMargin: '120px'
+    });
+    changelogTimelineState.observer.observe(sentinel);
+}
+
+/**
+ * 显示更新日志弹窗（首次仅加载前 6 个版本，滚动触底或拖动时间条按需加载）
+ */
+async function showChangelogModal() {
+    const modalEl = document.getElementById('changelogModal');
+    if (!modalEl) return;
+
+    bindChangelogTimelineInteractions();
+    const modal = bootstrap.Modal.getOrCreateInstance(modalEl);
     modal.show();
+
+    if (!changelogTimelineState.initialized) {
+        const listEl = document.getElementById('changelogTimelineList');
+        if (listEl) listEl.innerHTML = '';
+        changelogTimelineState.loadedCount = 0;
+        changelogTimelineState.items = [];
+        changelogTimelineState.hasMore = true;
+        await loadNextChangelogBatch(CHANGELOG_PAGE_SIZE, true);
+    } else {
+        updateChangelogCounters();
+        syncChangelogScrubberFromScroll();
+    }
 }
 
 /**
@@ -23084,14 +24430,14 @@ async function showBenefitsModal() {
         
         // 构建权益列表
         const benefitsList = benefitsData.benefits.map(benefit => `
-            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid #e8ecf0; transition: all 0.3s ease; box-shadow: 0 2px 8px rgba(0,0,0,0.04);">
+            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-color); background: var(--card-bg); transition: all 0.3s ease; box-shadow: var(--shadow-sm);">
                 <div style="background: linear-gradient(135deg, ${benefit.color || '#667eea'}20, ${benefit.color || '#667eea'}10); padding: 16px; display: flex; align-items: center; gap: 16px;">
                     <div style="width: 50px; height: 50px; border-radius: 12px; background: ${benefit.color || '#667eea'}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
                         <i class="bi ${benefit.icon || 'bi-gift'}" style="font-size: 24px; color: #fff;"></i>
                     </div>
                     <div style="flex: 1;">
-                        <div style="font-size: 16px; font-weight: 600; color: #333; margin-bottom: 4px;">${benefit.name}</div>
-                        <div style="font-size: 14px; color: #666;">${benefit.description || ''}</div>
+                        <div style="font-size: 16px; font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${benefit.name}</div>
+                        <div style="font-size: 14px; color: var(--text-secondary);">${benefit.description || ''}</div>
                     </div>
                     <i class="bi bi-arrow-right-circle" style="font-size: 20px; color: ${benefit.color || '#667eea'};"></i>
                 </div>
@@ -23110,9 +24456,9 @@ async function showBenefitsModal() {
                             <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                         </div>
                         <!-- 内容 -->
-                        <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #fef9f3 0%, #f8fafc 100%);">
+                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                             <!-- 提示区域 -->
-                            <div class="rounded-3 p-3 mb-4" style="background: linear-gradient(135deg, #fff8e1, #ffecb3); color: #e65100; font-size: 14px; line-height: 1.6; border: 1px dashed #ffcc80;">
+                            <div class="alert alert-warning rounded-3 p-3 mb-4" style="font-size: 14px; line-height: 1.6;">
                                 <i class="bi bi-lightbulb me-2"></i>
                                 <strong>温馨提示：</strong>以下是精选的优质权益资源，点击即可跳转查看详情。持续更新中~
                             </div>
@@ -23123,13 +24469,13 @@ async function showBenefitsModal() {
                             </div>
                             
                             <!-- 底部说明 -->
-                            <div class="text-center mt-3" style="color: #999; font-size: 13px;">
+                            <div class="text-center mt-3" style="color: var(--text-secondary); font-size: 13px;">
                                 <i class="bi bi-info-circle me-1"></i>
                                 以上权益由系统推荐，如有问题请联系管理员
                             </div>
                         </div>
                         <!-- 底部 -->
-                        <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
+                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
                             <button type="button" class="btn" style="background: linear-gradient(135deg, #667eea, #764ba2); color: #fff; border: none; font-size: 15px; padding: 10px 24px; border-radius: 8px;" data-bs-dismiss="modal">
                                 <i class="bi bi-x-lg me-1"></i>关闭
                             </button>
@@ -23446,26 +24792,42 @@ async function showVersionInfo(version) {
     // 构建项目介绍
     const intro = versionInfo?.intro || '此版本为本人利用业余时间开发，功能可能不完善，欢迎大家提出建议和bug，我会尽快修复。此版本纯粹免费，没有任何收费项目，请大家放心使用。如果大家觉得这个项目对你有帮助，可以请我喝杯咖啡，支持我继续开发。';
     
-    // 构建版本历史
-    let versionHistoryHtml = '';
+    // 构建版本历史（仅按需展示最近 6 个版本，完整历史走时间轴弹窗懒加载）
+    let recentReleases = [];
     if (versionInfo?.versionHistory && versionInfo.versionHistory.length > 0) {
-        versionHistoryHtml = versionInfo.versionHistory.map((item, index) => {
+        recentReleases = versionInfo.versionHistory.slice(0, 6);
+    } else {
+        try {
+            const pageData = await fetchChangelogBatch(0, 6, false);
+            recentReleases = (pageData.items || []).map(item => ({
+                version: item.version,
+                date: item.date,
+                updates: (item.changes || []).map(c => c.label ? `【${c.label}】${c.text}` : c.text)
+            }));
+        } catch (err) {
+            console.warn('获取最近更新日志失败:', err);
+        }
+    }
+
+    let versionHistoryHtml = '';
+    if (recentReleases.length > 0) {
+        versionHistoryHtml = recentReleases.map((item, index) => {
             const isLatest = index === 0;
-            const bgClass = isLatest ? 'background: linear-gradient(135deg, #e8f5e9, #c8e6c9);' : 'background: #f8f9fa;';
-            const borderColor = isLatest ? 'border-left: 4px solid #28a745;' : 'border-left: 4px solid #dee2e6;';
+            const bgClass = isLatest ? 'background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg));' : 'background: var(--surface-subtle);';
+            const borderColor = isLatest ? 'border-left: 4px solid var(--success-color);' : 'border-left: 4px solid var(--border-color);';
             const badgeStyle = isLatest ? 'background: linear-gradient(135deg, #28a745, #20c997); color: #fff;' : 'background: #6c757d; color: #fff;';
             
             return `
                 <div class="mb-3 p-3 rounded-3" style="${bgClass} ${borderColor}">
                     <div class="d-flex align-items-center justify-content-between mb-2">
                         <div>
-                            <span class="badge me-2" style="${badgeStyle} font-size: 14px; padding: 6px 12px;">${item.version}</span>
+                            <span class="badge me-2" style="${badgeStyle} font-size: 14px; padding: 6px 12px;">${escapeHtml(item.version)}</span>
                             ${isLatest ? '<span class="badge bg-success" style="font-size: 12px;">最新</span>' : ''}
                         </div>
-                        ${item.date ? `<small style="color: #888; font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${item.date}</small>` : ''}
+                        ${item.date ? `<small style="color: var(--text-secondary); font-size: 13px;"><i class="bi bi-calendar3 me-1"></i>${escapeHtml(item.date)}</small>` : ''}
                     </div>
-                    <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: #444;">
-                        ${item.updates.map(u => `<li>${u}</li>`).join('')}
+                    <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: var(--text-color);">
+                        ${item.updates.map(u => `<li>${escapeHtml(u)}</li>`).join('')}
                     </ul>
                 </div>
             `;
@@ -23473,14 +24835,14 @@ async function showVersionInfo(version) {
     } else {
         // 兜底：使用默认的版本历史
         versionHistoryHtml = `
-            <div class="mb-3 p-3 rounded-3" style="background: linear-gradient(135deg, #e8f5e9, #c8e6c9); border-left: 4px solid #28a745;">
+            <div class="mb-3 p-3 rounded-3" style="background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg)); border-left: 4px solid var(--success-color);">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                     <div>
                         <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${version}</span>
                         <span class="badge bg-success" style="font-size: 12px;">当前</span>
                     </div>
                 </div>
-                <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: #444;">
+                <ul class="mb-0 ps-3" style="font-size: 14px; line-height: 1.8; color: var(--text-color);">
                     <li>当前使用的版本</li>
                 </ul>
             </div>
@@ -23497,20 +24859,20 @@ async function showVersionInfo(version) {
                         </h5>
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
-                    <div class="modal-body py-4" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%); max-height: 70vh;">
+                    <div class="modal-body py-4" style="background: var(--bg-color); color: var(--text-color); max-height: 70vh;">
                         <!-- 当前版本 -->
                         <div class="mb-4">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
-                            <div class="p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                                <h4 class="mb-0" style="color: #5a67d8; font-size: 24px;">${version}</h4>
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
+                            <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${version}</h4>
                             </div>
                         </div>
                         
                         <!-- 版本介绍 -->
                         <div class="mb-4">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-star me-2"></i>版本介绍</h6>
-                            <div class="p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                                <div style="font-size: 15px; line-height: 1.7; color: #555;">
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-star me-2"></i>版本介绍</h6>
+                            <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                                <div style="font-size: 15px; line-height: 1.7; color: var(--text-color);">
                                     <i class="bi bi-check-circle-fill text-success me-2"></i>
                                     <strong>说明</strong>：${intro}
                                 </div>
@@ -23519,22 +24881,22 @@ async function showVersionInfo(version) {
                         
                         <!-- 更新日志 -->
                         <div class="mb-3">
-                            <h6 style="color: #444; font-size: 16px; font-weight: 600;"><i class="bi bi-clock-history me-2"></i>更新日志</h6>
-                            <div class="rounded-3 p-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06); max-height: 350px; overflow-y: auto;">
+                            <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-clock-history me-2"></i>更新日志</h6>
+                            <div class="rounded-3 p-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm); max-height: 350px; overflow-y: auto;">
                                 ${versionHistoryHtml}
                             </div>
                         </div>
                         
                         <!-- 页脚 -->
                         <div class="text-center mt-4">
-                            <small style="color: #888; font-size: 14px;">
+                            <small style="color: var(--text-secondary); font-size: 14px;">
                                 <i class="bi bi-github me-1"></i>
                                 闲鱼管理系统 | 让店铺管理更轻松
                             </small>
                         </div>
                     </div>
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #6c757d; color: #fff; font-size: 15px; padding: 8px 24px;" data-bs-dismiss="modal">关闭</button>
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn btn-secondary" style="font-size: 15px; padding: 8px 24px;" data-bs-dismiss="modal">关闭</button>
                     </div>
                 </div>
             </div>
@@ -23565,11 +24927,14 @@ async function showVersionInfo(version) {
 // 热更新功能
 // =============================================================================
 
+let lastHotUpdateCheckError = '';
+
 /**
  * 检查热更新
- * 调用后端API检查是否有可用的文件更新
+ * 调用后端API检查是否有可用的版本更新
  */
 async function checkHotUpdate() {
+    lastHotUpdateCheckError = '';
     try {
         const response = await fetch('/api/update/check', {
             method: 'GET',
@@ -23580,6 +24945,7 @@ async function checkHotUpdate() {
         });
         
         if (!response.ok) {
+            lastHotUpdateCheckError = `检查更新请求失败（HTTP ${response.status}）`;
             console.warn('热更新检查请求失败:', response.status);
             return null;
         }
@@ -23587,7 +24953,8 @@ async function checkHotUpdate() {
         const result = await response.json();
         
         if (!result.success) {
-            console.warn('热更新检查返回错误:', result.message);
+            lastHotUpdateCheckError = result.message || result.data?.message || '检查更新失败，请稍后重试';
+            console.warn('热更新检查返回错误:', lastHotUpdateCheckError);
             return null;
         }
 
@@ -23598,6 +24965,7 @@ async function checkHotUpdate() {
         return result.data;
         
     } catch (error) {
+        lastHotUpdateCheckError = `检查更新失败: ${error.message || '网络异常'}`;
         console.error('热更新检查失败:', error);
         return null;
     }
@@ -23615,13 +24983,17 @@ async function performHotUpdate() {
         const checkResult = await checkHotUpdate();
         
         if (!checkResult) {
-            showToast('检查更新失败，请稍后重试', 'danger');
+            showToast(lastHotUpdateCheckError || '检查更新失败，请稍后重试', 'danger');
             resetHotUpdateBtn();
             return;
         }
         
         if (!checkResult.has_update) {
-            showToast('已是最新版本，无需更新', 'info');
+            const commitSuffix = checkResult.git_commit ? ` (${checkResult.git_commit})` : '';
+            const infoMsg = checkResult.status === 'local_ahead'
+                ? `${checkResult.message}${commitSuffix}`
+                : `${checkResult.message || '已是最新版本'} (${checkResult.current_version || LOCAL_VERSION}${commitSuffix})`;
+            showToast(infoMsg, 'info');
             resetHotUpdateBtn();
             return;
         }
@@ -23739,10 +25111,10 @@ async function showHotUpdateConfirmDialog(updateInfo) {
         const deletedCount = updateInfo.deleted_files_count || 0;
         const deleteSection = deletedCount > 0 ? `
                             <div class="mb-3">
-                                <div style="color: #444; font-size: 14px; font-weight: 600; margin-bottom: 8px;">
+                                <div style="color: var(--text-color); font-size: 14px; font-weight: 600; margin-bottom: 8px;">
                                     <i class="bi bi-trash me-1"></i>将删除以下旧文件：
                                 </div>
-                                <div style="max-height: 120px; overflow-y: auto; background: #fff3f3; border-radius: 8px; padding: 12px; border: 1px solid #f5c2c7;">
+                                <div class="alert alert-danger mb-0" style="max-height: 120px; overflow-y: auto; border-radius: 8px; padding: 12px;">
                                     <ul class="list-unstyled mb-0" style="font-size: 13px;">
                                         ${deletedFilesInfo}
                                     </ul>
@@ -23760,56 +25132,56 @@ async function showHotUpdateConfirmDialog(updateInfo) {
                             </h5>
                             <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                         </div>
-                        <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #f0fff4 0%, #f8fafc 100%);">
-                            <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
+                            <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div>
-                                    <div style="color: #666; font-size: 14px;">当前版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: #6c757d;">${updateInfo.current_version}</div>
+                                    <div style="color: var(--text-secondary); font-size: 14px;">当前版本</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${updateInfo.current_version}</div>
                                 </div>
-                                <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
+                                <i class="bi bi-arrow-right" style="color: var(--success-color); font-size: 1.5rem;"></i>
                                 <div>
-                                    <div style="color: #28a745; font-size: 14px;">目标版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: #28a745;">${updateInfo.new_version}</div>
+                                    <div style="color: var(--success-color); font-size: 14px;">目标版本</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${updateInfo.new_version}</div>
                                 </div>
                             </div>
                             
-                            <div class="mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
+                            <div class="mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div class="d-flex justify-content-between align-items-center mb-2">
-                                    <span style="color: #666;"><i class="bi bi-files me-1"></i>更新文件数</span>
-                                    <span style="font-weight: 600; color: #333;">${updateInfo.files_count} 个</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-files me-1"></i>更新文件数</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${updateInfo.files_count} 个</span>
                                 </div>
                                 <div class="d-flex justify-content-between align-items-center mb-2">
-                                    <span style="color: #666;"><i class="bi bi-trash me-1"></i>删除旧文件数</span>
-                                    <span style="font-weight: 600; color: #333;">${deletedCount} 个</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-trash me-1"></i>删除旧文件数</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${deletedCount} 个</span>
                                 </div>
                                 <div class="d-flex justify-content-between align-items-center">
-                                    <span style="color: #666;"><i class="bi bi-hdd me-1"></i>下载大小</span>
-                                    <span style="font-weight: 600; color: #333;">${totalSizeKB} KB</span>
+                                    <span style="color: var(--text-secondary);"><i class="bi bi-hdd me-1"></i>下载大小</span>
+                                    <span style="font-weight: 600; color: var(--text-color);">${totalSizeKB} KB</span>
                                 </div>
                             </div>
                             
                             <div class="mb-3">
-                                <div style="color: #444; font-size: 14px; font-weight: 600; margin-bottom: 8px;">
+                                <div style="color: var(--text-color); font-size: 14px; font-weight: 600; margin-bottom: 8px;">
                                     <i class="bi bi-list-check me-1"></i>将更新以下文件：
                                 </div>
-                                <div style="max-height: 150px; overflow-y: auto; background: #f8f9fa; border-radius: 8px; padding: 12px;">
-                                    <ul class="list-unstyled mb-0" style="font-size: 13px;">
+                                <div style="max-height: 150px; overflow-y: auto; background: var(--surface-subtle); border: 1px solid var(--border-color); border-radius: 8px; padding: 12px;">
+                                    <ul class="list-unstyled mb-0" style="font-size: 13px; color: var(--text-color);">
                                         ${filesInfo}
                                     </ul>
                                 </div>
                             </div>
                             ${deleteSection}
                             
-                            <div class="rounded-3 p-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 14px;">
+                            <div class="alert alert-warning rounded-3 p-3 mb-0" style="font-size: 14px;">
                                 <i class="bi bi-exclamation-triangle me-2"></i>
                                 <strong>提示：</strong>更新和删除前都会自动备份原文件，如遇问题可恢复。
                             </div>
                         </div>
-                        <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                            <button type="button" class="btn btn-link text-decoration-none me-auto px-0" style="color: #6c757d;" id="hotUpdateIgnoreBtn">
+                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                            <button type="button" class="btn btn-link text-decoration-none me-auto px-0" style="color: var(--text-secondary);" id="hotUpdateIgnoreBtn">
                                 忽略此版本
                             </button>
-                            <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal" id="hotUpdateCancelBtn">
+                            <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal" id="hotUpdateCancelBtn">
                                 本次跳过
                             </button>
                             <button type="button" class="btn" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" id="hotUpdateConfirmBtn">
@@ -23873,12 +25245,12 @@ function showHotUpdateProgress() {
         <div class="modal fade" id="hotUpdateProgressModal" tabindex="-1" data-bs-backdrop="static" data-bs-keyboard="false">
             <div class="modal-dialog modal-dialog-centered modal-sm">
                 <div class="modal-content" style="border: none; border-radius: 14px; overflow: hidden; box-shadow: 0 8px 32px rgba(0,0,0,0.15);">
-                    <div class="modal-body py-4 px-4 text-center" style="background: linear-gradient(180deg, #f0f4ff 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4 text-center" style="background: var(--card-bg); color: var(--text-color);">
                         <div class="spinner-border text-primary mb-3" role="status" style="width: 3rem; height: 3rem;">
                             <span class="visually-hidden">Loading...</span>
                         </div>
-                        <h5 style="color: #333; font-weight: 600;">正在更新...</h5>
-                        <p id="hotUpdateProgressText" style="color: #666; font-size: 14px; margin-bottom: 0;">正在下载更新文件</p>
+                        <h5 style="color: var(--text-color); font-weight: 600;">正在更新...</h5>
+                        <p id="hotUpdateProgressText" style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">正在下载更新文件</p>
                     </div>
                 </div>
             </div>
@@ -23925,27 +25297,27 @@ function showHotUpdateRestartDialog(updateData) {
                         </h5>
                         <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
                     </div>
-                    <div class="modal-body py-4 px-4" style="background: linear-gradient(180deg, #fffbf0 0%, #f8fafc 100%);">
+                    <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
                         <div class="text-center mb-4">
-                            <i class="bi bi-check-circle-fill" style="font-size: 64px; color: #28a745;"></i>
+                            <i class="bi bi-check-circle-fill" style="font-size: 64px; color: var(--success-color);"></i>
                         </div>
                         
-                        <div class="mb-3 p-3 rounded-3" style="background: #fff; box-shadow: 0 2px 8px rgba(0,0,0,0.06);">
-                            <p style="color: #333; font-size: 16px; margin-bottom: 8px;">
+                        <div class="mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
+                            <p style="color: var(--text-color); font-size: 16px; margin-bottom: 8px;">
                                 <strong>更新成功！</strong>
                             </p>
-                            <p style="color: #666; font-size: 14px; margin-bottom: 0;">
+                            <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">
                                 共更新 <strong>${updateData.updated_files.length}</strong> 个文件到版本 <strong>${updateData.new_version}</strong>
                             </p>
                         </div>
                         
-                        <div class="rounded-3 p-3" style="background: linear-gradient(135deg, #fff3cd, #ffeeba); color: #856404; font-size: 14px;">
+                        <div class="alert alert-warning rounded-3 p-3 mb-0" style="font-size: 14px;">
                             <i class="bi bi-exclamation-triangle me-2"></i>
                             <strong>注意：</strong>部分更新的文件需要重启应用才能生效。
                         </div>
                     </div>
-                    <div class="modal-footer py-3" style="background: #fff; border-top: 1px solid #e8ecf0;">
-                        <button type="button" class="btn" style="background: #f0f0f0; color: #666; border: none; font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
+                    <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
+                        <button type="button" class="btn" style="background: var(--surface-subtle); color: var(--text-color); border: 1px solid var(--border-color); font-size: 15px; padding: 8px 20px;" data-bs-dismiss="modal">
                             稍后重启
                         </button>
                         <button type="button" class="btn" style="background: linear-gradient(135deg, #ffc107, #ff9800); color: #fff; border: none; font-size: 15px; padding: 8px 20px;" onclick="restartApplication()">

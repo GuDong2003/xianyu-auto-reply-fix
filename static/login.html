@@ -5,19 +5,39 @@
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
   <title>登录 - 闲鱼管理系统</title>
   <link rel="icon" type="image/png" href="/static/favicon.png">
-  <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
-  <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
+  <!-- __LOGIN_CONFIG_SCRIPT__ -->
   <script>
     (function() {
-      var c = localStorage.getItem('themeColor');
-      if (/^#[0-9A-Fa-f]{6}$/.test(c)) {
-        document.documentElement.style.setProperty('--primary-color', c);
+      var cachedColor = localStorage.getItem('themeColor');
+      if (/^#[0-9A-Fa-f]{6}$/.test(cachedColor)) {
+        document.documentElement.style.setProperty('--primary-color', cachedColor);
       }
-      if (localStorage.getItem('darkMode') === 'dark') {
+      var savedMode = localStorage.getItem('darkMode') || 'light';
+      var isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      var shouldBeDark = savedMode === 'dark' || (savedMode === 'auto' && isSystemDark);
+      if (shouldBeDark) {
         document.documentElement.setAttribute('data-theme', 'dark');
+        document.documentElement.setAttribute('data-bs-theme', 'dark');
+      } else {
+        document.documentElement.removeAttribute('data-theme');
+        document.documentElement.setAttribute('data-bs-theme', 'light');
+      }
+      var loginConfig = window.__LOGIN_CONFIG__;
+      if (loginConfig && typeof loginConfig === 'object') {
+        if (loginConfig.loginCaptchaEnabled === true) {
+          document.documentElement.classList.add('show-login-captcha');
+        }
+        if (loginConfig.showDefaultLoginInfo === true) {
+          document.documentElement.classList.add('show-default-login-info');
+        }
+        if (loginConfig.registrationEnabled === true) {
+          document.documentElement.classList.add('show-register-section');
+        }
       }
     })();
   </script>
+  <link rel="stylesheet" href="/static/lib/bootstrap/bootstrap.min.css">
+  <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
   <style>
     :root {
       --primary-color: #4f46e5;
@@ -25,167 +45,173 @@
       --secondary-color: #6b7280;
       --success-color: #10b981;
       --danger-color: #ef4444;
-      --bg-color: #f7f8fa;
+      --bg-color: #f6f7f9;
       --card-bg: #ffffff;
-      --surface-subtle: #f3f4f6;
-      --border-color: #e5e7eb;
-      --input-bg: #ffffff;
-      --input-border: #d1d5db;
+      --surface-subtle: #f8fafc;
       --text-color: #111827;
       --text-secondary: #6b7280;
+      --input-bg: #ffffff;
+      --input-border: #d1d5db;
+      --border-color: #e5e7eb;
     }
 
     [data-theme="dark"] {
-      --bg-color: #0b0f17;
+      color-scheme: dark;
+      --bg-color: #0c1017;
       --card-bg: #141a24;
-      --surface-subtle: #1c2432;
-      --border-color: #263042;
-      --input-bg: #18202c;
-      --input-border: #334155;
-      --text-color: #f3f4f6;
-      --text-secondary: #9ca3af;
+      --surface-subtle: #1a2230;
+      --text-color: #f1f5f9;
+      --text-secondary: #8b98ad;
+      --input-bg: #10151f;
+      --input-border: #2c384d;
+      --border-color: #242e3f;
     }
 
     body {
-      font-family: -apple-system, BlinkMacSystemFont, 'Inter', 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
-      background: var(--bg-color);
+      font-family: -apple-system, BlinkMacSystemFont, 'SF Pro Text', 'PingFang SC', 'Inter', 'Segoe UI', sans-serif;
+      background: radial-gradient(circle at top center, color-mix(in srgb, var(--primary-color) 9%, transparent), transparent 52%), var(--bg-color);
       color: var(--text-color);
       min-height: 100vh;
       display: flex;
       align-items: center;
       justify-content: center;
       padding: 16px;
-      margin: 0;
-      -webkit-font-smoothing: antialiased;
+      transition: background-color 0.25s ease, color 0.25s ease;
+    }
+
+    [data-theme="dark"] body {
+      background: radial-gradient(circle at top center, color-mix(in srgb, var(--primary-color) 14%, transparent), transparent 48%), var(--bg-color);
+    }
+
+    .auth-theme-toggle {
+      position: fixed;
+      top: 16px;
+      right: 16px;
+      width: 38px;
+      height: 38px;
+      border-radius: 10px;
+      border: 1px solid var(--border-color);
+      background: var(--card-bg);
+      color: var(--text-secondary);
+      display: inline-flex;
+      align-items: center;
+      justify-content: center;
+      cursor: pointer;
+      box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+      transition: background-color 0.2s ease, color 0.2s ease, border-color 0.2s ease;
+      z-index: 20;
+    }
+
+    .auth-theme-toggle:hover {
+      color: var(--text-color);
+      border-color: var(--primary-color);
     }
 
     .login-container {
       background: var(--card-bg);
       border: 1px solid var(--border-color);
-      border-radius: 12px;
-      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+      border-radius: 18px;
+      box-shadow: 0 12px 32px rgba(15, 23, 42, 0.08);
       overflow: hidden;
       width: 100%;
-      max-width: 400px;
+      max-width: 420px;
+    }
+
+    [data-theme="dark"] .login-container {
+      box-shadow: 0 24px 48px rgba(0, 0, 0, 0.45);
     }
 
     .login-header {
       background: var(--card-bg);
       color: var(--text-color);
-      padding: 28px 28px 16px;
+      padding: 28px 28px 18px;
       text-align: center;
       border-bottom: 1px solid var(--border-color);
     }
 
-    .login-header img {
-      height: 44px;
-      margin-bottom: 12px !important;
-    }
-
     .login-header h2 {
       margin: 0;
-      font-size: 1.25rem;
-      font-weight: 600;
-      letter-spacing: -0.01em;
+      font-size: 1.35rem;
+      font-weight: 700;
+      letter-spacing: -0.02em;
+    }
+
+    .login-header img {
+      max-width: 96px;
+      height: 64px;
+      object-fit: contain;
     }
 
     .login-header p {
-      margin: 4px 0 0;
-      font-size: 0.85rem;
+      margin: 6px 0 0 0;
+      font-size: 0.875rem;
       color: var(--text-secondary);
     }
 
     .login-body {
-      padding: 24px 28px 28px;
-    }
-
-    .login-tabs .btn-outline-primary {
-      border-color: var(--border-color);
-      color: var(--text-secondary);
-      font-size: 0.82rem;
-      font-weight: 500;
-      padding: 7px 8px;
-    }
-
-    .login-tabs .btn-check:checked + .btn-outline-primary {
-      background-color: var(--primary-color);
-      border-color: var(--primary-color);
-      color: #ffffff;
+      padding: 26px 28px 28px;
     }
 
     .form-control {
-      border-radius: 8px;
+      border-radius: 9px;
       border: 1px solid var(--input-border);
       background-color: var(--input-bg);
       color: var(--text-color);
-      padding: 10px 12px;
-      font-size: 0.9rem;
-      transition: border-color 0.15s ease, box-shadow 0.15s ease;
-    }
-
-    .form-control:focus {
-      background-color: var(--input-bg);
-      color: var(--text-color);
-      border-color: var(--primary-color);
-      box-shadow: 0 0 0 3px rgba(79, 70, 229, 0.15);
+      padding: 10px 14px;
+      font-size: 14.5px;
+      min-height: 42px;
+      transition: border-color 0.2s ease, box-shadow 0.2s ease;
     }
 
     .form-control::placeholder {
       color: var(--text-secondary);
-      opacity: 0.75;
+    }
+
+    .form-control:focus {
+      border-color: var(--primary-color);
+      background-color: var(--input-bg);
+      color: var(--text-color);
+      box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
     }
 
     .btn-login {
-      background-color: var(--primary-color);
-      border-color: var(--primary-color);
-      border-radius: 8px;
-      padding: 10px 14px;
-      font-size: 0.95rem;
+      background: var(--primary-color);
+      border: 1px solid var(--primary-color);
+      border-radius: 9px;
+      padding: 10px;
+      font-size: 15px;
       font-weight: 600;
       width: 100%;
-      transition: background-color 0.15s ease;
+      transition: filter 0.18s ease, background-color 0.18s ease;
     }
 
-    .btn-login:hover,
-    .btn-login:focus {
-      background-color: var(--primary-hover);
-      border-color: var(--primary-hover);
+    .btn-login:hover {
+      background: var(--primary-color);
+      border-color: var(--primary-color);
+      filter: brightness(0.92);
     }
 
     .input-group {
       position: relative;
-      margin-bottom: 14px;
+      margin-bottom: 16px;
     }
 
     .input-group > i {
       position: absolute;
-      left: 13px;
+      left: 14px;
       top: 50%;
       transform: translateY(-50%);
       color: var(--text-secondary);
       z-index: 10;
-      pointer-events: none;
     }
 
     .input-group > i + .form-control {
-      padding-left: 38px;
-      border-radius: 8px !important;
-    }
-
-    .form-label {
-      font-size: 0.84rem;
-      font-weight: 500;
-      color: var(--text-color);
-    }
-
-    .form-text,
-    .text-muted {
-      color: var(--text-secondary) !important;
+      padding-left: 40px;
     }
 
     .alert {
-      border-radius: 8px;
-      font-size: 0.85rem;
+      border-radius: 10px;
+      border: none;
     }
 
     .loading {
@@ -196,18 +222,96 @@
       display: inline-block;
     }
 
-    [data-theme="dark"] #defaultLoginInfo {
+    [data-theme="dark"] .text-muted,
+    [data-theme="dark"] .form-text {
+      color: var(--text-secondary) !important;
+    }
+
+    #defaultLoginInfo {
       background-color: var(--surface-subtle) !important;
       border: 1px solid var(--border-color);
     }
 
     [data-theme="dark"] #defaultLoginInfo code {
-      background-color: var(--card-bg) !important;
-      color: var(--text-color);
+      background-color: var(--input-bg) !important;
+      color: #c7d2fe;
+    }
+
+    .login-tabs .btn-outline-primary,
+    #defaultLoginInfo .btn-outline-primary {
+      color: var(--primary-color);
+      border-color: var(--border-color);
+      background: var(--surface-subtle);
+      font-size: 13.5px;
+      font-weight: 500;
+    }
+
+    .login-tabs .btn-outline-primary:hover,
+    .login-tabs .btn-check:checked + .btn-outline-primary,
+    #defaultLoginInfo .btn-outline-primary:hover {
+      background-color: var(--primary-color);
+      border-color: var(--primary-color);
+      color: #ffffff;
+    }
+
+    .captcha-container {
+      height: 42px !important;
+    }
+
+    .captcha-container img {
+      height: 42px !important;
+    }
+
+    [data-theme="dark"] .captcha-container img {
+      border-color: var(--input-border) !important;
+      background: #e2e8f0 !important;
+    }
+
+    [data-theme="dark"] .login-tabs .btn-outline-primary {
+      color: #cbd5e1;
+      border-color: var(--border-color);
+      background: var(--surface-subtle);
+    }
+
+    [data-theme="dark"] .login-tabs .btn-check:checked + .btn-outline-primary {
+      background-color: var(--primary-color);
+      border-color: var(--primary-color);
+      color: #ffffff;
+    }
+
+    a {
+      color: var(--primary-color);
+    }
+
+    [data-theme="dark"] a {
+      color: color-mix(in srgb, var(--primary-color) 55%, #ffffff);
+    }
+
+    #securityCaptchaSection,
+    #emailSecurityCaptchaSection,
+    #registerSection,
+    #defaultLoginInfo {
+      display: none;
+    }
+
+    html.show-login-captcha #securityCaptchaSection,
+    html.show-login-captcha #emailSecurityCaptchaSection {
+      display: block;
+    }
+
+    html.show-register-section #registerSection {
+      display: block;
+    }
+
+    html.show-default-login-info #defaultLoginInfo {
+      display: block;
     }
   </style>
 </head>
 <body>
+  <button type="button" class="auth-theme-toggle" id="authThemeToggle" onclick="toggleAuthDarkMode()" title="切换亮色/暗色模式" aria-label="切换亮色或暗色模式">
+    <i class="bi bi-moon-fill" id="authThemeIcon"></i>
+  </button>
   <div class="login-container">
     <div class="login-header">
       <img src="/static/favicon.png" alt="Logo" height="64" class="mb-3">
@@ -252,7 +356,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative; height: 38px;">
-                  <img id="securityCaptchaImage" src="" alt="安全验证码"
+                  <img id="securityCaptchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="安全验证码"
                        style="width: 100%; height: 100%; border: 1px solid #ddd; border-radius: 5px; cursor: pointer; object-fit: contain; background: #f8f9fa;"
                        onclick="refreshSecurityCaptcha()" title="点击刷新验证码">
                   <div id="securityCaptchaLoading" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -288,7 +392,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative; height: 38px;">
-                  <img id="emailSecurityCaptchaImage" src="" alt="安全验证码"
+                  <img id="emailSecurityCaptchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="安全验证码"
                        style="width: 100%; height: 100%; border: 1px solid #ddd; border-radius: 5px; cursor: pointer; object-fit: contain; background: #f8f9fa;"
                        onclick="refreshEmailSecurityCaptcha()" title="点击刷新验证码">
                   <div id="emailSecurityCaptchaLoading" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -319,7 +423,7 @@
               </div>
               <div class="col-5">
                 <div class="captcha-container" style="position: relative;">
-                  <img id="captchaImage" src="" alt="图形验证码"
+                  <img id="captchaImage" src="data:image/gif;base64,R0lGODlhAQABAIAAAAAAAP///yH5BAEAAAAALAAAAAABAAEAAAIBRAA7" alt="图形验证码"
                        style="width: 100%; height: 38px; border: 1px solid #ddd; border-radius: 5px; cursor: pointer;"
                        onclick="refreshCaptcha()">
                   <div id="captchaLoading" class="text-center" style="display: none; position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%);">
@@ -364,28 +468,28 @@
         </a>
       </div>
 
-      <!-- 默认账号提示 -->
+      <!-- 默认账号提示（默认隐藏，仅在后台显式开启后展示用户名提示，不暴露硬编码密码） -->
       <div id="defaultLoginInfo" class="mt-4 p-3 bg-light rounded-3">
         <div class="text-center">
           <small class="text-muted">
             <i class="bi bi-info-circle me-1"></i>
-            默认登录账号
+            首次初始化登录提示
           </small>
         </div>
         <div class="mt-2">
           <div class="d-flex justify-content-between align-items-center mb-1">
-            <small class="text-muted">用户名：</small>
+            <small class="text-muted">管理员用户名：</small>
             <code class="bg-white px-2 py-1 rounded">admin</code>
           </div>
-          <div class="d-flex justify-content-between align-items-center">
-            <small class="text-muted">密码：</small>
-            <code class="bg-white px-2 py-1 rounded">admin123</code>
+          <div class="d-flex justify-content-between align-items-center gap-2">
+            <small class="text-muted flex-shrink-0">初始密码：</small>
+            <small class="text-muted text-end">请查看启动控制台 / <code>docker logs</code> 或环境变量 <code>ADMIN_PASSWORD</code></small>
           </div>
         </div>
         <div class="text-center mt-2">
           <button type="button" class="btn btn-sm btn-outline-primary" onclick="fillDefaultCredentials()">
             <i class="bi bi-arrow-down-circle me-1"></i>
-            使用默认账号
+            填入管理员用户名
           </button>
         </div>
       </div>
@@ -402,39 +506,40 @@
     const loginText = document.getElementById('loginText');
 
     // 安全验证码相关变量
+    const preloadedLoginConfig = (window.__LOGIN_CONFIG__ && typeof window.__LOGIN_CONFIG__ === 'object')
+      ? window.__LOGIN_CONFIG__
+      : null;
     let securityCaptchaId = null;
     let emailSecurityCaptchaId = null;
-    let securityCaptchaRequired = true;  // 默认需要验证码，会通过API检查
-    let loginCaptchaEnabled = true;  // 登录验证码是否启用
+    let securityCaptchaRequired = preloadedLoginConfig ? Boolean(preloadedLoginConfig.loginCaptchaEnabled) : false;
+    let loginCaptchaEnabled = preloadedLoginConfig ? Boolean(preloadedLoginConfig.loginCaptchaEnabled) : false;
+
+    function applyLoginCaptchaVisibility(enabled) {
+      document.documentElement.classList.toggle('show-login-captcha', Boolean(enabled));
+    }
+
+    function applyRegistrationVisibility(enabled) {
+      document.documentElement.classList.toggle('show-register-section', Boolean(enabled));
+    }
+
+    function applyDefaultLoginInfoVisibility(enabled) {
+      document.documentElement.classList.toggle('show-default-login-info', Boolean(enabled));
+    }
 
     // 检查登录验证码是否启用
     async function checkLoginCaptchaEnabled() {
       try {
         const response = await fetch('/api/login-captcha-enabled');
         const result = await response.json();
-        loginCaptchaEnabled = result.enabled;
-        securityCaptchaRequired = result.enabled;
-
-        // 根据设置显示或隐藏验证码区域
-        const securityCaptchaSection = document.getElementById('securityCaptchaSection');
-        const emailSecurityCaptchaSection = document.getElementById('emailSecurityCaptchaSection');
-
-        if (!loginCaptchaEnabled) {
-          if (securityCaptchaSection) securityCaptchaSection.style.display = 'none';
-          if (emailSecurityCaptchaSection) emailSecurityCaptchaSection.style.display = 'none';
-        } else {
-          // 根据当前登录方式显示验证码
-          const loginType = document.querySelector('input[name="loginType"]:checked')?.value;
-          if (loginType === 'username' && securityCaptchaSection) {
-            securityCaptchaSection.style.display = 'block';
-          } else if (loginType === 'email-password' && emailSecurityCaptchaSection) {
-            emailSecurityCaptchaSection.style.display = 'block';
-          }
-        }
-
+        loginCaptchaEnabled = Boolean(result.enabled);
+        securityCaptchaRequired = loginCaptchaEnabled;
+        applyLoginCaptchaVisibility(loginCaptchaEnabled);
         return loginCaptchaEnabled;
       } catch (error) {
         console.error('检查登录验证码状态失败:', error);
+        loginCaptchaEnabled = true;
+        securityCaptchaRequired = true;
+        applyLoginCaptchaVisibility(true);
         return true; // 出错时默认需要验证码
       }
     }
@@ -481,15 +586,14 @@
     // 显示安全验证码
     function showSecurityCaptcha() {
       const loginType = document.querySelector('input[name="loginType"]:checked').value;
-      
+      applyLoginCaptchaVisibility(true);
+
       if (loginType === 'username') {
-        document.getElementById('securityCaptchaSection').style.display = 'block';
         loadSecurityCaptcha();
       } else if (loginType === 'email-password') {
-        document.getElementById('emailSecurityCaptchaSection').style.display = 'block';
         loadEmailSecurityCaptcha();
       }
-      
+
       securityCaptchaRequired = true;
     }
     
@@ -563,22 +667,20 @@
       loadEmailSecurityCaptcha();
     }
 
-    // 填充默认登录凭据
+    // 填充管理员用户名（不再硬编码填充默认密码）
     function fillDefaultCredentials() {
-      document.getElementById('username').value = 'admin';
-      document.getElementById('password').value = 'admin123';
-      hideError();
-
-      // 添加一个小动画效果
       const usernameInput = document.getElementById('username');
       const passwordInput = document.getElementById('password');
+      usernameInput.value = 'admin';
+      hideError();
 
       usernameInput.style.backgroundColor = '#e3f2fd';
-      passwordInput.style.backgroundColor = '#e3f2fd';
+      if (passwordInput) {
+        passwordInput.focus();
+      }
 
       setTimeout(() => {
         usernameInput.style.backgroundColor = '';
-        passwordInput.style.backgroundColor = '';
       }, 1000);
     }
     
@@ -761,25 +863,16 @@
       });
 
       // 显示对应表单并加载验证码（仅在验证码启用时）
+      applyLoginCaptchaVisibility(loginCaptchaEnabled);
       if (loginType === 'username') {
         document.getElementById('usernameLoginForm').style.display = 'block';
-        // 根据验证码设置显示/隐藏验证码区域
-        const securityCaptchaSection = document.getElementById('securityCaptchaSection');
         if (loginCaptchaEnabled) {
-          securityCaptchaSection.style.display = 'block';
           loadSecurityCaptcha();
-        } else {
-          securityCaptchaSection.style.display = 'none';
         }
       } else if (loginType === 'email-password') {
         document.getElementById('emailPasswordLoginForm').style.display = 'block';
-        // 根据验证码设置显示/隐藏验证码区域
-        const emailSecurityCaptchaSection = document.getElementById('emailSecurityCaptchaSection');
         if (loginCaptchaEnabled) {
-          emailSecurityCaptchaSection.style.display = 'block';
           loadEmailSecurityCaptcha();
-        } else {
-          emailSecurityCaptchaSection.style.display = 'none';
         }
       } else if (loginType === 'email-code') {
         document.getElementById('emailCodeLoginForm').style.display = 'block';
@@ -977,14 +1070,10 @@
         const response = await fetch('/registration-status');
         if (response.ok) {
           const data = await response.json();
-          const registerSection = document.getElementById('registerSection');
-          if (registerSection) {
-            registerSection.style.display = data.enabled ? 'block' : 'none';
-          }
+          applyRegistrationVisibility(data.enabled);
         }
       } catch (error) {
         console.error('检查注册状态失败:', error);
-        // 出错时默认显示注册链接
       }
     }
 
@@ -993,30 +1082,59 @@
       try {
         const response = await fetch('/login-info-status');
         const result = await response.json();
-
-        const defaultLoginInfo = document.getElementById('defaultLoginInfo');
-        if (result.enabled) {
-          defaultLoginInfo.style.display = 'block';
-        } else {
-          defaultLoginInfo.style.display = 'none';
-        }
+        applyDefaultLoginInfoVisibility(result.enabled);
       } catch (error) {
         console.error('检查登录信息显示状态失败:', error);
-        // 出错时默认显示
-        document.getElementById('defaultLoginInfo').style.display = 'block';
+        applyDefaultLoginInfoVisibility(false);
       }
     }
 
     // 事件监听器
+    function applyAuthDarkMode(mode) {
+      const html = document.documentElement;
+      const isSystemDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+      const shouldBeDark = mode === 'dark' || (mode === 'auto' && isSystemDark);
+      if (shouldBeDark) {
+        html.setAttribute('data-theme', 'dark');
+        html.setAttribute('data-bs-theme', 'dark');
+      } else {
+        html.removeAttribute('data-theme');
+        html.setAttribute('data-bs-theme', 'light');
+      }
+      const icon = document.getElementById('authThemeIcon');
+      if (icon) {
+        icon.classList.remove('bi-moon-fill', 'bi-sun-fill', 'bi-circle-half');
+        icon.classList.add(mode === 'auto' ? 'bi-circle-half' : (mode === 'dark' ? 'bi-sun-fill' : 'bi-moon-fill'));
+      }
+    }
+
+    function toggleAuthDarkMode() {
+      const current = localStorage.getItem('darkMode') || 'light';
+      const next = current === 'light' ? 'dark' : (current === 'dark' ? 'auto' : 'light');
+      localStorage.setItem('darkMode', next);
+      applyAuthDarkMode(next);
+    }
+
     document.addEventListener('DOMContentLoaded', async function() {
-      // 检查注册状态
-      checkRegistrationStatus();
+      applyAuthDarkMode(localStorage.getItem('darkMode') || 'light');
+      if (window.matchMedia) {
+        window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', () => {
+          if ((localStorage.getItem('darkMode') || 'light') === 'auto') {
+            applyAuthDarkMode('auto');
+          }
+        });
+      }
 
-      // 检查默认登录信息显示状态
-      checkLoginInfoStatus();
-
-      // 检查登录验证码是否启用
-      await checkLoginCaptchaEnabled();
+      if (preloadedLoginConfig) {
+        applyRegistrationVisibility(preloadedLoginConfig.registrationEnabled);
+        applyDefaultLoginInfoVisibility(preloadedLoginConfig.showDefaultLoginInfo);
+        applyLoginCaptchaVisibility(preloadedLoginConfig.loginCaptchaEnabled);
+      } else {
+        // 直接访问静态文件路径时回退到异步查询
+        checkRegistrationStatus();
+        checkLoginInfoStatus();
+        await checkLoginCaptchaEnabled();
+      }
 
       // 如果验证码启用，加载登录验证码（用户名登录是默认选中的）
       if (loginCaptchaEnabled) {

@@ -103,7 +103,6 @@ KEYWORDS_FILE = Path(__file__).parent / "回复关键字.txt"
 
 # 简单的用户认证配置
 ADMIN_USERNAME = "admin"
-DEFAULT_ADMIN_PASSWORD = "admin123"  # 系统初始化时的默认密码
 SESSION_TOKENS = {}  # 存储会话token: {token: {'user_id': int, 'username': str, 'timestamp': float}}
 TOKEN_EXPIRE_TIME = 24 * 60 * 60  # token过期时间：24小时
 
@@ -1640,15 +1639,213 @@ async def health_check():
         }
 
 
+def _get_login_page_public_config() -> Dict[str, bool]:
+    """获取登录页首屏公开开关配置，供服务端直出避免刷新闪现。"""
+    from db_manager import db_manager
+
+    try:
+        reg_str = db_manager.get_system_setting('registration_enabled')
+        registration_enabled = is_registration_enabled(reg_str)
+    except Exception as e:
+        logger.error(f"获取注册状态失败: {e}")
+        registration_enabled = not is_registration_forced_disabled()
+
+    try:
+        info_str = db_manager.get_system_setting('show_default_login_info')
+        show_default_login_info = is_show_login_info_enabled(info_str)
+    except Exception as e:
+        logger.error(f"获取登录信息显示状态失败: {e}")
+        show_default_login_info = False
+
+    try:
+        captcha_str = db_manager.get_system_setting('login_captcha_enabled')
+        login_captcha_enabled = captcha_str == 'true' if captcha_str is not None else True
+    except Exception as e:
+        logger.error(f"获取登录验证码设置失败: {e}")
+        login_captcha_enabled = True
+
+    return {
+        'loginCaptchaEnabled': bool(login_captcha_enabled),
+        'showDefaultLoginInfo': bool(show_default_login_info),
+        'registrationEnabled': bool(registration_enabled),
+    }
+
+
+def _render_login_page_response() -> HTMLResponse:
+    from db_manager import db_manager
+    from utils.site_branding import apply_branding_to_html, get_public_site_branding
+
+    login_path = os.path.join(static_dir, 'login.html')
+    if not os.path.exists(login_path):
+        return HTMLResponse('<h3>Login page not found</h3>')
+
+    with open(login_path, 'r', encoding='utf-8') as f:
+        html = f.read()
+
+    config_payload = json.dumps(_get_login_page_public_config(), ensure_ascii=False)
+    config_script = f'<script>window.__LOGIN_CONFIG__ = {config_payload};</script>'
+    placeholder = '<!-- __LOGIN_CONFIG_SCRIPT__ -->'
+    if placeholder in html:
+        html = html.replace(placeholder, config_script, 1)
+
+    html = apply_branding_to_html(html, get_public_site_branding(db_manager), page='login')
+
+    return HTMLResponse(
+        html,
+        headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+    )
+
+
+@app.get('/favicon.ico')
+async def site_favicon_ico():
+    from db_manager import db_manager
+    from fastapi.responses import FileResponse
+    from utils.site_branding import resolve_branding_asset_path
+
+    asset_path, media_type, _is_custom = resolve_branding_asset_path(db_manager, static_dir, 'favicon')
+    if not asset_path.is_file():
+        raise HTTPException(status_code=404, detail='图标文件不存在')
+    return FileResponse(
+        str(asset_path),
+        media_type=media_type,
+        headers={
+            'Cache-Control': 'no-cache',
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
+@app.get('/api/branding')
+def get_site_branding_config():
+    """公开接口：获取当前站点名称、Logo 与 Favicon 配置。"""
+    from db_manager import db_manager
+    from utils.site_branding import get_public_site_branding
+
+    return JSONResponse(
+        content=get_public_site_branding(db_manager),
+        headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+    )
+
+
+@app.get('/api/changelog')
+def get_paginated_changelog_api(
+    offset: int = Query(0, ge=0),
+    limit: int = Query(6, ge=1, le=50),
+    include_index: bool = Query(False),
+):
+    """公开接口：分页返回本地更新日志明细及轻量时间轴索引，供弹窗按需懒加载。"""
+    from utils.changelog_loader import get_paginated_changelog
+
+    payload = get_paginated_changelog(
+        static_dir,
+        offset=offset,
+        limit=limit,
+        include_index=include_index,
+    )
+    return JSONResponse(
+        content=payload,
+        headers={'Cache-Control': 'no-cache'},
+    )
+
+
+@app.get('/api/branding/{slot}')
+def get_site_branding_asset(slot: str, v: Optional[str] = None):
+    """公开接口：读取站点自定义 Logo 或 Favicon，缺失时自动回退默认图标。"""
+    from db_manager import db_manager
+    from fastapi.responses import FileResponse
+    from utils.site_branding import resolve_branding_asset_path
+
+    try:
+        asset_path, media_type, _is_custom = resolve_branding_asset_path(db_manager, static_dir, slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc))
+
+    if not asset_path.is_file():
+        raise HTTPException(status_code=404, detail='图标文件不存在')
+
+    cache_control = 'public, max-age=31536000, immutable' if v else 'no-cache'
+    return FileResponse(
+        str(asset_path),
+        media_type=media_type,
+        headers={
+            'Cache-Control': cache_control,
+            'X-Content-Type-Options': 'nosniff',
+        },
+    )
+
+
+class SiteBrandingNameUpdate(BaseModel):
+    site_name: str = ''
+
+
+@app.put('/api/admin/branding/name')
+def update_site_branding_name(
+    payload: SiteBrandingNameUpdate,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：更新或重置站点名称。"""
+    from db_manager import db_manager
+    from utils.site_branding import save_site_name
+
+    try:
+        branding = save_site_name(db_manager, payload.site_name)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"更新站点名称: {branding['site_name']}", admin_user)
+    return {'success': True, 'branding': branding}
+
+
+@app.post('/api/admin/branding/{slot}')
+async def upload_site_branding_asset(
+    slot: str,
+    file: UploadFile = File(...),
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：上传自定义 Logo 或 Favicon。"""
+    from db_manager import db_manager
+    from utils.site_branding import MAX_BRANDING_IMAGE_BYTES, validate_and_save_branding_image
+
+    raw_bytes = await file.read(MAX_BRANDING_IMAGE_BYTES + 1)
+    if len(raw_bytes) > MAX_BRANDING_IMAGE_BYTES:
+        raise HTTPException(status_code=400, detail='图片大小不能超过 2MB')
+
+    try:
+        branding = validate_and_save_branding_image(
+            db_manager,
+            slot,
+            raw_bytes,
+            filename=file.filename,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"上传自定义站点图标成功: slot={slot}, filename={file.filename}", admin_user)
+    return {'success': True, 'branding': branding}
+
+
+@app.delete('/api/admin/branding/{slot}')
+def delete_site_branding_asset(
+    slot: str,
+    admin_user: Dict[str, Any] = Depends(require_admin),
+):
+    """管理员接口：重置自定义 Logo 或 Favicon 为默认图标。"""
+    from db_manager import db_manager
+    from utils.site_branding import reset_branding_image
+
+    try:
+        branding = reset_branding_image(db_manager, slot)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+    log_with_user('info', f"重置站点图标为默认: slot={slot}", admin_user)
+    return {'success': True, 'branding': branding}
+
+
 # 重定向根路径到登录页面
 @app.get('/', response_class=HTMLResponse)
 async def root():
-    login_path = os.path.join(static_dir, 'login.html')
-    if os.path.exists(login_path):
-        with open(login_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
-    else:
-        return HTMLResponse('<h3>Login page not found</h3>')
+    return _render_login_page_response()
 
 
 # ========================= 验证码API =========================
@@ -1727,12 +1924,7 @@ async def check_captcha_required(request: Request):
 # 登录页面路由
 @app.get('/login.html', response_class=HTMLResponse)
 async def login_page():
-    login_path = os.path.join(static_dir, 'login.html')
-    if os.path.exists(login_path):
-        with open(login_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
-    else:
-        return HTMLResponse('<h3>Login page not found</h3>')
+    return _render_login_page_response()
 
 
 # 注册页面路由
@@ -1767,8 +1959,17 @@ async def register_page():
 
     register_path = os.path.join(static_dir, 'register.html')
     if os.path.exists(register_path):
+        from utils.site_branding import apply_branding_to_html, get_public_site_branding
         with open(register_path, 'r', encoding='utf-8') as f:
-            return HTMLResponse(f.read())
+            rendered_html = apply_branding_to_html(
+                f.read(),
+                get_public_site_branding(db_manager),
+                page='register',
+            )
+            return HTMLResponse(
+                rendered_html,
+                headers={'Cache-Control': 'no-cache, no-store, must-revalidate'},
+            )
     else:
         return HTMLResponse('<h3>Register page not found</h3>')
 
@@ -1776,6 +1977,9 @@ async def register_page():
 # 管理页面（不需要服务器端认证，由前端JavaScript处理）
 @app.get('/admin', response_class=HTMLResponse)
 async def admin_page():
+    from db_manager import db_manager
+    from utils.site_branding import apply_branding_to_html, get_public_site_branding
+
     index_path = os.path.join(static_dir, 'index.html')
     if not os.path.exists(index_path):
         return HTMLResponse('<h3>No front-end found</h3>')
@@ -1783,6 +1987,11 @@ async def admin_page():
     try:
         with open(index_path, 'r', encoding='utf-8') as f:
             html_content = inject_admin_asset_versions(f.read(), static_dir)
+            html_content = apply_branding_to_html(
+                html_content,
+                get_public_site_branding(db_manager),
+                page='admin',
+            )
             return HTMLResponse(
                 html_content,
                 headers={'Cache-Control': 'no-cache'},
@@ -4269,7 +4478,11 @@ def _build_chat_sessions_from_recent_orders(cookie_id: str, limit: int = 50) -> 
     """当本地 chat_messages 为空时，基于最近订单构造可点击会话入口。"""
     sessions: List[Dict[str, Any]] = []
     seen_chat_ids = set()
-    orders = db_manager.get_orders_by_cookie(cookie_id, limit=max(limit * 4, 100))
+    orders = db_manager.get_orders_by_cookie(
+        cookie_id,
+        limit=max(limit * 4, 100),
+        require_sid=True,
+    )
 
     for order in orders:
         sid = str(order.get('sid') or '').strip()
@@ -8977,7 +9190,7 @@ def get_login_info_status():
         return {"enabled": enabled_bool}
     except Exception as e:
         logger.error(f"获取登录信息显示状态失败: {e}")
-        return {"enabled": not is_show_login_info_forced_disabled()}
+        return {"enabled": False}
 
 
 class RegistrationSettingUpdate(BaseModel):
@@ -10776,6 +10989,89 @@ def _normalize_delivery_item_ids(value):
     return '\n'.join(result) if result else None
 
 
+@app.get("/delivery-rules/item-specs")
+def get_delivery_rule_item_specs(
+    item_ids: str = "",
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:read')),
+):
+    """批量获取已同步商品的可用 SKU 规格列表（优先本地缓存，自动合并历史订单规格）"""
+    try:
+        from db_manager import db_manager
+        from utils.delivery_spec import split_bound_item_ids
+
+        user_id = current_user['user_id']
+        clean_ids = split_bound_item_ids(item_ids)
+        return {"items": db_manager.get_items_sku_specs_batch(clean_ids, user_id=user_id)}
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=str(e))
+
+
+@app.post("/delivery-rules/item-specs/{item_id}/refresh")
+async def refresh_delivery_rule_item_specs(
+    item_id: str,
+    current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write')),
+):
+    """按需通过详情浏览器拉取单个商品的最新闲鱼 SKU 规格并写入本地缓存"""
+    try:
+        from db_manager import db_manager
+        from XianyuAutoAsync import XianyuLive
+
+        user_id = current_user['user_id']
+        clean_item_id = str(item_id or '').strip()
+        if not clean_item_id:
+            raise HTTPException(status_code=400, detail="商品ID不能为空")
+
+        item_spec_info = db_manager.get_item_sku_specs(clean_item_id, user_id=user_id)
+        cookie_id = str(item_spec_info.get('cookie_id') or '').strip()
+        if not cookie_id:
+            raise HTTPException(status_code=404, detail="未找到该商品对应的账号记录，请先在商品管理同步商品")
+
+        cookie_id = _ensure_cookie_access(cookie_id, current_user)
+        live_instance = XianyuLive.get_instance(cookie_id)
+
+        if live_instance is not None:
+            manager = getattr(cookie_manager, 'manager', None)
+            target_loop = getattr(manager, 'loop', None)
+            if target_loop and not target_loop.is_closed() and target_loop.is_running():
+                fetch_res = await _run_live_instance_on_manager_loop(
+                    cookie_id,
+                    lambda: live_instance.fetch_item_sku_specs(clean_item_id),
+                    timeout=35,
+                )
+            else:
+                fetch_res = await live_instance.fetch_item_sku_specs(clean_item_id)
+        else:
+            cookie_info = db_manager.get_cookie_by_id(cookie_id)
+            cookies_str = (cookie_info or {}).get('cookies_str') or ''
+            if not cookies_str:
+                raise HTTPException(status_code=400, detail="对应账号未运行且 Cookie 为空，无法拉取商品规格")
+            temp_live = XianyuLive(cookies_str, cookie_id=cookie_id, user_id=user_id, register_instance=False)
+            try:
+                fetch_res = await temp_live.fetch_item_sku_specs(clean_item_id)
+            finally:
+                try:
+                    await temp_live._close_detail_browser()
+                except Exception:
+                    pass
+
+        latest = db_manager.get_item_sku_specs(clean_item_id, user_id=user_id, cookie_id=cookie_id)
+        if not (fetch_res or {}).get('success'):
+            raise HTTPException(
+                status_code=400,
+                detail=(fetch_res or {}).get('error') or "拉取商品规格失败，请稍后重试或手动输入",
+            )
+        return {
+            "success": True,
+            "message": (fetch_res or {}).get('message') or "商品规格已刷新",
+            "item": latest,
+        }
+    except HTTPException:
+        raise
+    except Exception as e:
+        logger.error(f"刷新商品SKU规格失败 (item_id={item_id}): {e}")
+        raise HTTPException(status_code=500, detail=f"刷新商品规格失败: {str(e)}")
+
+
 @app.post("/delivery-rules")
 def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends(require_user_or_external_scope('delivery:write'))):
     """创建新发货规则"""
@@ -10785,6 +11081,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
         card_id = rule_data.get('card_id')
         keyword = str(rule_data.get('keyword') or '').strip()
         item_id = _normalize_delivery_item_ids(rule_data.get('item_id'))
+        spec_rules = rule_data.get('spec_rules') if 'spec_rules' in rule_data else None
 
         if not keyword and not item_id:
             raise HTTPException(status_code=400, detail="商品关键字和绑定商品至少填写一个")
@@ -10803,6 +11100,7 @@ def create_delivery_rule(rule_data: dict, current_user: Dict[str, Any] = Depends
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode', 'auto'),
             item_id=item_id,
+            spec_rules=spec_rules,
         )
         return {"id": rule_id, "message": "发货规则创建成功"}
     except ValueError as e:
@@ -10873,6 +11171,7 @@ def update_delivery_rule(rule_id: int, rule_data: dict, current_user: Dict[str, 
             user_id=user_id,
             trigger_mode=rule_data.get('trigger_mode') if 'trigger_mode' in rule_data else None,
             item_id=item_id_param,
+            spec_rules=rule_data.get('spec_rules') if 'spec_rules' in rule_data else None,
         )
         if success:
             return {"message": "发货规则更新成功"}
@@ -12734,6 +13033,27 @@ def _is_ollama_like_settings(settings: dict) -> bool:
     if not base_url:
         return False
     return bool(re.search(r'(?:^https?://(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:[/]|$)|\bollama\b)', base_url))
+
+
+@app.post("/ai-reply-models")
+def list_ai_reply_models(payload: dict, current_user: Dict[str, Any] = Depends(get_current_user)):
+    """根据当前填写的 API 地址与密钥代理拉取上游可用模型列表（只读，不落库）"""
+    if not isinstance(payload, dict):
+        raise HTTPException(status_code=400, detail='请求参数格式无效')
+
+    settings = {
+        'base_url': str(payload.get('base_url') or '').strip(),
+        'api_key': str(payload.get('api_key') or '').strip(),
+        'api_type': str(payload.get('api_type') or '').strip(),
+    }
+    try:
+        return ai_reply_engine.list_models(settings)
+    except AIReplyGenerationError as e:
+        raise HTTPException(status_code=400, detail=e.user_message)
+    except Exception as e:
+        safe_err = ai_reply_engine._sanitize_error_text(e, settings)
+        logger.error(f"拉取AI模型列表异常: {safe_err}")
+        raise HTTPException(status_code=500, detail=f"拉取模型列表失败: {safe_err}")
 
 
 @app.post("/ai-reply-test/{cookie_id}")
@@ -14830,7 +15150,8 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
         # 获取所有订单数据
         all_orders = []
         for cookie_id in user_cookies.keys():
-            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000)  # 增加限制数量
+            # 截取前先按下单时间排序，避免补录的历史订单挤掉近期订单。
+            orders = db_manager.get_orders_by_cookie(cookie_id, limit=1000, by_platform_time=True)
             # 为每个订单添加cookie_id信息
             for order in orders:
                 order['cookie_id'] = cookie_id
@@ -14854,8 +15175,11 @@ def get_user_orders(current_user: Dict[str, Any] = Depends(get_current_user)):
 
         # 历史订单补录后优先按平台下单时间展示，回退到本地入库时间
         all_orders.sort(
-            key=lambda x: x.get('platform_created_at') or x.get('created_at') or '',
-            reverse=True
+            key=lambda x: (
+                str(x.get('platform_created_at') or '').strip() or str(x.get('created_at') or '').strip(),
+                str(x.get('created_at') or '').strip(),
+            ),
+            reverse=True,
         )
 
         log_with_user('info', f"用户订单查询成功，共 {len(all_orders)} 条记录", current_user)
@@ -18280,13 +18604,45 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
     try:
         updater = get_updater()
         manifest = await updater.check_for_updates()
+        git_commit = updater.get_local_git_commit()
         
         if manifest is None:
+            if updater.last_version_relation == "check_failed":
+                err_msg = updater.last_check_error or "检查更新失败，请稍后重试"
+                return {
+                    "success": False,
+                    "message": err_msg,
+                    "data": {
+                        "has_update": False,
+                        "status": "check_failed",
+                        "current_version": updater.current_version,
+                        "git_commit": git_commit,
+                        "message": err_msg,
+                    }
+                }
+            if updater.last_version_relation == "local_ahead":
+                ahead_msg = (
+                    f"当前版本 {updater.current_version} 领先于最新发布 {updater.last_remote_version}"
+                )
+                return {
+                    "success": True,
+                    "data": {
+                        "has_update": False,
+                        "status": "local_ahead",
+                        "current_version": updater.current_version,
+                        "latest_version": updater.last_remote_version,
+                        "git_commit": git_commit,
+                        "message": ahead_msg,
+                    }
+                }
             return {
                 "success": True,
                 "data": {
                     "has_update": False,
+                    "status": "up_to_date",
                     "current_version": updater.current_version,
+                    "latest_version": updater.last_remote_version or updater.current_version,
+                    "git_commit": git_commit,
                     "message": "已是最新版本"
                 }
             }
@@ -18301,7 +18657,10 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
                 "success": True,
                 "data": {
                     "has_update": False,
+                    "status": "up_to_date",
                     "current_version": updater.current_version,
+                    "latest_version": manifest.version,
+                    "git_commit": git_commit,
                     "message": "已是最新版本"
                 }
             }
@@ -18310,8 +18669,11 @@ async def check_for_updates(current_user: Dict[str, Any] = Depends(get_current_u
             "success": True,
             "data": {
                 "has_update": True,
+                "status": "update_available",
                 "current_version": updater.current_version,
+                "latest_version": manifest.version,
                 "new_version": manifest.version,
+                "git_commit": git_commit,
                 "description": manifest.description,
                 "changelog": manifest.changelog or [],
                 "files_count": len(files_to_update),

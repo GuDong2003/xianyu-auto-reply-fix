@@ -45,11 +45,34 @@ class StructuredOrderStatusTests(unittest.TestCase):
         self.assertEqual(self.parse(), 'unknown')
 
     def test_unpaid_shipped_refund_cancelled(self):
-        for title, status in [('等待买家付款', 'pending_payment'), ('等待买家收货', 'shipped'),
-                              ('交易成功', 'completed'), ('退款中', 'refunding'), ('交易关闭', 'cancelled')]:
+        for title, status in [
+            ('等待买家付款', 'pending_payment'),
+            ('等待买家收货', 'shipped'),
+            ('已发货，待买家确认收货', 'shipped'),
+            ('待买家确认收货', 'shipped'),
+            ('等待买家确认收货', 'shipped'),
+            ('你已发货，请等待买家确认收货', 'shipped'),
+            ('买家已确认收货', 'completed'),
+            ('买家确认收货，交易成功', 'completed'),
+            ('已确认收货，交易成功', 'completed'),
+            ('交易成功', 'completed'),
+            ('退款中', 'refunding'),
+            ('交易关闭', 'cancelled'),
+        ]:
             with self.subTest(title=title):
                 self.payload['data']['components'][0]['data']['orderStatusInfo']['title'] = title
                 self.assertEqual(self.parse(), status)
+
+    def test_waiting_buyer_receipt_never_misclassified_as_completed(self):
+        for source in ('selector', 'generic', 'body'):
+            for text in (
+                '已发货，待买家确认收货',
+                '待买家确认收货',
+                '等待买家确认收货',
+                '你已发货，请等待买家确认收货',
+            ):
+                with self.subTest(source=source, text=text):
+                    self.assertEqual(self.parser._extract_status_from_text(text, source=source), 'shipped')
 
     def test_conflicting_components_rejected(self):
         other = copy.deepcopy(self.payload['data']['components'][0])

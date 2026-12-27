@@ -1,170 +1,303 @@
 /* ================================
-   管理员功能样式 - 用户管理与数据管理（极简风格）
+   管理员功能样式 - 用户管理和数据管理
    ================================ */
+
+/* 用户管理样式 */
 .user-card {
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-lg);
-  transition: border-color 0.15s ease;
+    transition: transform 0.2s ease, box-shadow 0.2s ease;
+    border: 1px solid var(--border-color);
+    border-radius: 12px;
 }
 
 .user-card:hover {
-  border-color: var(--input-border);
+    transform: translateY(-2px);
+    box-shadow: var(--shadow-md);
 }
 
 .user-card .card-body {
-  padding: 1.15rem;
+    padding: 1.25rem;
 }
 
 .user-card .badge {
-  font-size: 0.75rem;
-  padding: 0.3rem 0.65rem;
+    font-size: 0.75rem;
+    padding: 0.375rem 0.75rem;
 }
 
-/* 数据管理表格容器 */
+/* 数据管理样式 */
 .table-container {
-  max-height: 600px;
-  overflow-y: auto;
-  border: 1px solid var(--border-color);
-  border-radius: var(--radius-md);
+    max-height: 600px;
+    overflow-y: auto;
+    border: 1px solid var(--border-color);
+    border-radius: 8px;
 }
 
-.table-container .table th {
-  position: sticky;
-  top: 0;
-  background: var(--surface-subtle);
-  color: var(--text-secondary);
-  z-index: 10;
-  border-bottom: 1px solid var(--border-color);
-  font-weight: 600;
-  font-size: 0.82rem;
-  padding: 0.7rem 0.85rem;
+.table th {
+    position: sticky;
+    top: 0;
+    background: var(--table-header-bg);
+    color: var(--table-header-color);
+    z-index: 2;
+    border-top: none;
+    border-bottom: 1px solid var(--border-color);
+    font-weight: 600;
+    font-size: 0.8rem;
+    padding: 0.72rem 0.85rem;
 }
 
-.table-container .table td {
-  padding: 0.7rem 0.85rem;
-  font-size: 0.85rem;
-  border-bottom: 1px solid var(--border-subtle);
-  vertical-align: middle;
+.table td {
+    padding: 0.75rem 0.85rem;
+    font-size: 0.875rem;
+    border-bottom: 1px solid var(--border-subtle, var(--border-color));
+    vertical-align: middle;
+}
+
+.table tbody tr:hover {
+    background-color: var(--table-hover-bg);
 }
 
 /* 数据统计卡片 */
 .data-stats {
-  background: var(--surface-subtle);
-  color: var(--text-color);
-  border: 1px solid var(--border-color);
+    background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
+    color: white;
+    border: none;
 }
 
 .data-stats .card-body {
-  padding: 0.75rem;
+    padding: 0.75rem;
 }
 
+/* 表格状态样式 */
 #loadingTable,
 #noTableSelected,
 #noTableData {
-  padding: 3rem 1rem;
+    padding: 3rem 1rem;
 }
 
 #loadingTable .spinner-border {
-  width: 2.5rem;
-  height: 2.5rem;
+    width: 3rem;
+    height: 3rem;
+    border-width: 0.3em;
 }
 
 #noTableSelected i,
 #noTableData i {
-  font-size: 3rem;
-  color: var(--text-secondary);
-  opacity: 0.45;
+    font-size: 4rem;
+    color: var(--secondary-color);
+    opacity: 0.5;
 }
 
+/* 按钮组样式交由 Bootstrap 与 components.css 统一维护，避免与独立表格操作按钮冲突 */
+
+/* 表格选择器样式（复用全局 38px 控件标尺） */
 #tableSelect {
-  border: 1px solid var(--input-border);
-  border-radius: var(--radius-md);
-  padding: 0.6rem 0.75rem;
-  font-size: 0.875rem;
+    transition: border-color 0.2s ease, box-shadow 0.2s ease;
 }
 
 #tableSelect:focus {
-  border-color: var(--primary-color);
-  box-shadow: 0 0 0 3px var(--primary-ring);
+    border-color: var(--primary-color);
+    box-shadow: 0 0 0 3px color-mix(in srgb, var(--primary-color) 18%, transparent);
 }
 
+/* 记录计数样式 */
 #recordCount {
-  font-size: 1.35rem;
-  font-weight: 700;
-  font-variant-numeric: tabular-nums;
-  color: var(--primary-color);
+    font-size: 1.05rem;
+    font-weight: 700;
+    color: var(--primary-color);
 }
 
+/* 响应式调整 */
 @media (max-width: 768px) {
-  .user-card {
-    margin-bottom: 1rem;
-  }
-
-  .table-container {
-    max-height: 400px;
-  }
-
-  .table-container .table th,
-  .table-container .table td {
-    padding: 0.5rem;
-    font-size: 0.8rem;
-  }
+    .user-card {
+        margin-bottom: 1rem;
+    }
+    
+    .table-container {
+        max-height: 400px;
+    }
+    
+    .table th,
+    .table td {
+        padding: 0.5rem;
+        font-size: 0.8rem;
+    }
 }
 
+/* 加载状态动画 */
+@keyframes fadeIn {
+    from {
+        opacity: 0;
+        transform: translateY(10px);
+    }
+    to {
+        opacity: 1;
+        transform: translateY(0);
+    }
+}
+
+.user-card,
+.table-container {
+    animation: fadeIn 0.3s ease-out;
+}
+
+/* 表格滚动条样式 */
 .table-container::-webkit-scrollbar {
-  width: 7px;
+    width: 8px;
 }
 
 .table-container::-webkit-scrollbar-track {
-  background: var(--surface-subtle);
+    background: var(--surface-subtle);
+    border-radius: 4px;
 }
 
 .table-container::-webkit-scrollbar-thumb {
-  background: var(--input-border);
-  border-radius: 4px;
+    background: var(--secondary-color);
+    border-radius: 4px;
 }
 
+.table-container::-webkit-scrollbar-thumb:hover {
+    background: var(--primary-color);
+}
+
+/* 文本截断样式 */
 .text-truncate-custom {
-  max-width: 200px;
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  display: inline-block;
+    max-width: 200px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    display: inline-block;
 }
 
+/* 状态徽章样式 */
+.status-badge {
+    font-size: 0.75rem;
+    padding: 0.25rem 0.5rem;
+    border-radius: 12px;
+}
+
+/* 工具提示样式增强 */
+[title] {
+    cursor: help;
+}
+
+/* 空状态图标样式 */
 .empty-state-icon {
-  font-size: 3rem;
-  color: var(--text-secondary);
-  opacity: 0.35;
-  margin-bottom: 0.75rem;
+    font-size: 4rem;
+    color: var(--secondary-color);
+    opacity: 0.3;
+    margin-bottom: 1rem;
 }
 
+/* 操作按钮样式 */
 .action-buttons .btn {
-  margin: 0 0.125rem;
-  padding: 0.35rem 0.7rem;
+    margin: 0 0.125rem;
+    padding: 0.375rem 0.75rem;
 }
 
 .action-buttons .btn-sm {
-  padding: 0.25rem 0.5rem;
-  font-size: 0.75rem;
+    padding: 0.25rem 0.5rem;
+    font-size: 0.75rem;
 }
 
+/* 站点品牌与图标设置 */
+.site-branding-name-input {
+    max-width: 320px;
+}
+
+.site-branding-slot {
+    display: flex;
+    flex-direction: column;
+    padding: 1rem;
+    border-radius: 12px;
+    border: 1px solid var(--border-color);
+    background: var(--surface-subtle);
+}
+
+.site-branding-preview-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 12px;
+}
+
+.site-branding-mock-sidebar {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 8px 12px;
+    border-radius: 9px;
+    border: 1px solid var(--border-color);
+    background: var(--card-bg);
+    color: var(--text-color);
+    font-size: 0.9rem;
+    font-weight: 600;
+    max-width: 100%;
+}
+
+.site-branding-mock-sidebar img {
+    width: 24px;
+    height: 24px;
+    object-fit: contain;
+    border-radius: 4px;
+    flex-shrink: 0;
+}
+
+.site-branding-mock-login {
+    display: inline-flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 4px;
+    padding: 8px 14px;
+    border-radius: 9px;
+    border: 1px solid var(--border-color);
+    background: var(--card-bg);
+}
+
+.site-branding-mock-login img {
+    width: 44px;
+    height: 44px;
+    object-fit: contain;
+    border-radius: 8px;
+}
+
+.site-branding-mock-tab {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 190px;
+    max-width: 260px;
+    padding: 7px 12px;
+    border-radius: 9px 9px 0 0;
+    border: 1px solid var(--border-color);
+    border-bottom-width: 2px;
+    border-bottom-color: var(--primary-color);
+    background: var(--card-bg);
+    color: var(--text-color);
+    font-size: 0.82rem;
+    font-weight: 500;
+}
+
+.site-branding-mock-tab img {
+    width: 16px;
+    height: 16px;
+    object-fit: contain;
+    border-radius: 3px;
+    flex-shrink: 0;
+}
+
+
+/* 统计卡片渐变背景 */
 .stats-card-primary {
-  background: var(--primary-color);
-  color: #ffffff;
+    background: linear-gradient(135deg, var(--primary-color) 0%, var(--primary-hover) 100%);
 }
 
 .stats-card-info {
-  background: var(--info-color);
-  color: #ffffff;
+    background: linear-gradient(135deg, #17a2b8 0%, #138496 100%);
 }
 
 .stats-card-success {
-  background: var(--success-color);
-  color: #ffffff;
+    background: linear-gradient(135deg, var(--success-color) 0%, #0d9488 100%);
 }
 
 .stats-card-warning {
-  background: var(--warning-color);
-  color: #ffffff;
+    background: linear-gradient(135deg, var(--warning-color) 0%, #d97706 100%);
 }

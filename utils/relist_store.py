@@ -250,11 +250,11 @@ class RelistStore:
             if not old_item:
                 raise ValueError('原商品资料不存在，无法迁移')
             self.db.conn.execute('''INSERT OR IGNORE INTO item_info
-                (cookie_id,item_id,item_title,item_description,item_category,item_price,item_detail,ai_prompt,is_multi_spec,multi_quantity_delivery,is_listed)
-                VALUES (?,?,?,?,?,?,?,?,?,?,1)''', (account,new,old_item['item_title'],old_item['item_description'],old_item['item_category'],
-                    old_item['item_price'],old_item['item_detail'],old_item['ai_prompt'],old_item['is_multi_spec'],old_item['multi_quantity_delivery']))
-            self.db.conn.execute("UPDATE item_info SET ai_prompt=CASE WHEN ai_prompt='' THEN ? ELSE ai_prompt END,is_multi_spec=?,multi_quantity_delivery=? WHERE cookie_id=? AND item_id=?",
-                                 (old_item['ai_prompt'],old_item['is_multi_spec'],old_item['multi_quantity_delivery'],account,new))
+                (cookie_id,item_id,item_title,item_description,item_category,item_price,item_detail,ai_prompt,is_multi_spec,sku_specs_json,multi_quantity_delivery,is_listed)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,1)''', (account,new,old_item['item_title'],old_item['item_description'],old_item['item_category'],
+                    old_item['item_price'],old_item['item_detail'],old_item['ai_prompt'],old_item['is_multi_spec'],old_item.get('sku_specs_json'),old_item['multi_quantity_delivery']))
+            self.db.conn.execute("UPDATE item_info SET ai_prompt=CASE WHEN ai_prompt='' THEN ? ELSE ai_prompt END,is_multi_spec=?,sku_specs_json=COALESCE(sku_specs_json, ?),multi_quantity_delivery=? WHERE cookie_id=? AND item_id=?",
+                                 (old_item['ai_prompt'],old_item['is_multi_spec'],old_item.get('sku_specs_json'),old_item['multi_quantity_delivery'],account,new))
             for table in ('keywords','item_replay','xy_personal_blacklist','xy_message_filter_rules'):
                 columns = [r[1] for r in self.db.conn.execute(f'PRAGMA table_info({table})') if r[1] not in {'id','created_at','updated_at'}]
                 where = 'item_id=? AND cookie_id=?'
@@ -283,15 +283,26 @@ class RelistStore:
             existing_target_cards = {row['card_id'] for row in target} | {row['card_id'] for row in bound_targets}
             if any(card_id not in expected_cards for card_id in existing_target_cards):
                 raise ValueError('新商品已有冲突发货规则，请人工核对')
-            # 续售新商品ID：把显式绑定到旧商品ID的发货规则也追加关联到新商品ID。
+            # 续售新商品ID：把显式绑定到旧商品ID的发货规则也追加关联到新商品ID，并同步追加规格条目。
             # 只做显式追加（old→new 映射来自续售流程本身，不按标题猜测），保留旧绑定与原触发模式/状态。
+            from utils.delivery_spec import migrate_spec_rules_item_id
             for bound in bound_sources:
                 ids = self._split_bound_item_ids(bound.get('item_id'))
+                updated_spec_json = migrate_spec_rules_item_id(bound.get('spec_rules_json'), old, new)
                 if new not in ids:
                     ids.append(new)
+                    if updated_spec_json is not None:
+                        self.db.conn.execute(
+                            "UPDATE delivery_rules SET item_id=?, spec_rules_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            ('\n'.join(ids), updated_spec_json, bound['id']))
+                    else:
+                        self.db.conn.execute(
+                            "UPDATE delivery_rules SET item_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                            ('\n'.join(ids), bound['id']))
+                elif updated_spec_json is not None:
                     self.db.conn.execute(
-                        "UPDATE delivery_rules SET item_id=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
-                        ('\n'.join(ids), bound['id']))
+                        "UPDATE delivery_rules SET spec_rules_json=?, updated_at=CURRENT_TIMESTAMP WHERE id=?",
+                        (updated_spec_json, bound['id']))
             # 仅复制未通过 item_id 显式绑定的旧式 keyword=old 规则；
             # 若旧商品已命中显式 item_id 规则，不再额外插入默认 keyword=new 的冗余自动规则。
             keyword_only_sources = [row for row in sources if row['id'] not in bound_source_ids]
@@ -307,8 +318,8 @@ class RelistStore:
             for source in to_insert:
                 if source['card_id'] in covered_cards:
                     continue
-                self.db.conn.execute('''INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,trigger_mode,description,user_id)
-                    VALUES (?,?,?,?,?,?,?)''', (
+                self.db.conn.execute('''INSERT INTO delivery_rules (keyword,card_id,delivery_count,enabled,trigger_mode,description,user_id,spec_rules_json)
+                    VALUES (?,?,?,?,?,?,?,?)''', (
                     new,
                     source['card_id'],
                     source['delivery_count'],
@@ -316,6 +327,7 @@ class RelistStore:
                     source.get('trigger_mode') or 'auto',
                     source['description'],
                     rule['user_id'],
+                    source.get('spec_rules_json'),
                 ))
                 covered_cards.add(source['card_id'])
             self.db.conn.execute('UPDATE item_info SET is_listed=0 WHERE cookie_id=? AND item_id=?', (account,old))

@@ -1,15 +1,17 @@
-"""废弃刮刮乐远程控制下线、ADMIN_PASSWORD 生效与登录验证码限流回归测试。
+"""废弃刮刮乐远程控制下线、随机管理员初始密码与验证码限流回归测试。
 
 覆盖：
 - GHSA-6hfh-73fq-cmq8：移除废弃刮刮乐远程控制（HTTP/WebSocket）与无入口商品搜索路由，保留 /api/captcha/slider-solve
-- GHSA-777v-r3mp-v557 配套修补：首次初始化支持 ADMIN_PASSWORD 环境变量（未配置保持默认 admin123），
+- GHSA-777v-r3mp-v557：消除硬编码默认密码 admin123，首次初始化优先读取 ADMIN_PASSWORD，未配置时生成随机强密码并仅输出到 stderr，
   以及 GET /captcha/generate 按 IP 滑窗限流与内存容量上限保护
 """
 
 from contextlib import ExitStack, chdir
 import importlib
+import io
 import os
 from pathlib import Path
+import re
 import secrets
 import sys
 import tempfile
@@ -160,29 +162,92 @@ class CaptchaAndAdminBootstrapSecurityTests(unittest.TestCase):
         self.assertNotIn('id="item-search-section"', index_html)
         self.assertNotIn('id="captchaVerifyModal"', index_html)
 
-    # ---------- ADMIN_PASSWORD 环境变量首次初始化生效 ----------
+    # ---------- ADMIN_PASSWORD 环境变量与首次随机强密码初始化（GHSA-777v-r3mp-v557） ----------
 
-    def test_admin_bootstrap_honors_env_password_and_preserves_default_when_unset(self):
-        default_db_path = str(Path(self.temp_dir) / f'default-admin-{secrets.token_hex(4)}.db')
-        with mock.patch.dict(os.environ, {'ADMIN_PASSWORD': '   '}, clear=False):
-            db_default = self.db_module.DBManager(default_db_path)
-            self.addCleanup(db_default.close)
-            self.assertTrue(db_default.verify_user_password('admin', 'admin123'))
+    def test_admin_bootstrap_generates_random_password_when_unset_and_honors_env(self):
+        def init_fresh_db_without_env(tag: str):
+            db_path = str(Path(self.temp_dir) / f'{tag}-{secrets.token_hex(4)}.db')
+            stderr_buf = io.StringIO()
+            captured_logs = []
+
+            def capture_log(level, _from_decorator, _options, message, *args, **kwargs):
+                text = str(message)
+                if args:
+                    try:
+                        text = text.format(*args, **kwargs)
+                    except Exception:
+                        pass
+                captured_logs.append(text)
+
+            with (
+                mock.patch.dict(os.environ, {'ADMIN_PASSWORD': '   ', 'SHOW_DEFAULT_LOGIN_INFO': ''}, clear=False),
+                mock.patch.object(sys, 'stderr', stderr_buf),
+                mock.patch.object(self.db_module.logger, '_log', side_effect=capture_log),
+            ):
+                db_inst = self.db_module.DBManager(db_path)
+            self.addCleanup(db_inst.close)
+            stderr_text = stderr_buf.getvalue()
+            match = re.search(r'初始登录密码:\s*(\S+)', stderr_text)
+            self.assertIsNotNone(match, f'stderr 应打印自动生成的初始密码，实际输出: {stderr_text!r}')
+            generated = match.group(1)
+            return db_inst, generated, '\n'.join(captured_logs)
+
+        db_first, pass_first, logs_first = init_fresh_db_without_env('random-admin-a')
+        self.assertGreaterEqual(len(pass_first), 16)
+        self.assertFalse(db_first.verify_user_password('admin', 'admin123'))
+        self.assertTrue(db_first.verify_user_password('admin', pass_first))
+        self.assertNotIn(pass_first, logs_first, '自动生成的初始密码不得写入 loguru 日志文件')
+        self.assertEqual(db_first.get_system_setting('show_default_login_info'), 'false')
+
+        db_second, pass_second, _ = init_fresh_db_without_env('random-admin-b')
+        self.assertNotEqual(pass_first, pass_second)
+        self.assertTrue(db_second.verify_user_password('admin', pass_second))
+        self.assertFalse(db_second.verify_user_password('admin', 'admin123'))
 
         custom_pass = 'CustomAdminEnv!2026'
         custom_db_path = str(Path(self.temp_dir) / f'custom-admin-{secrets.token_hex(4)}.db')
-        with mock.patch.dict(os.environ, {'ADMIN_PASSWORD': f'  {custom_pass}  '}, clear=False):
+        env_stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {'ADMIN_PASSWORD': f'  {custom_pass}  '}, clear=False),
+            mock.patch.object(sys, 'stderr', env_stderr),
+        ):
             db_custom = self.db_module.DBManager(custom_db_path)
             self.assertTrue(db_custom.verify_user_password('admin', custom_pass))
             self.assertFalse(db_custom.verify_user_password('admin', 'admin123'))
             db_custom.close()
+        self.assertNotIn('初始登录密码:', env_stderr.getvalue())
 
-        # 已存在的数据库再次启动时，不应被新的环境变量覆盖已有管理员密码
-        with mock.patch.dict(os.environ, {'ADMIN_PASSWORD': 'DifferentLaterPass!999'}, clear=False):
+        # 已存在的数据库再次启动时，不应被新的环境变量或随机密码覆盖已有管理员密码
+        reopen_stderr = io.StringIO()
+        with (
+            mock.patch.dict(os.environ, {'ADMIN_PASSWORD': ''}, clear=False),
+            mock.patch.object(sys, 'stderr', reopen_stderr),
+        ):
             db_reopened = self.db_module.DBManager(custom_db_path)
             self.addCleanup(db_reopened.close)
             self.assertTrue(db_reopened.verify_user_password('admin', custom_pass))
-            self.assertFalse(db_reopened.verify_user_password('admin', 'DifferentLaterPass!999'))
+            self.assertFalse(db_reopened.verify_user_password('admin', 'admin123'))
+        self.assertNotIn('初始登录密码:', reopen_stderr.getvalue())
+
+    def test_no_hardcoded_admin123_remains_in_runtime_or_compose_files(self):
+        for rel_path in (
+            'db_manager.py',
+            'reply_server.py',
+            'static/login.html',
+            'docker-compose.yml',
+            'docker-compose-cn.yml',
+        ):
+            content = (self.repo_root / rel_path).read_text(encoding='utf-8')
+            self.assertNotIn('admin123', content, f'{rel_path} 不应再包含硬编码默认密码 admin123')
+
+    def test_login_info_panel_uses_css_class_toggle_and_fails_closed(self):
+        login_html = (self.repo_root / 'static/login.html').read_text(encoding='utf-8')
+        self.assertIn('<div id="defaultLoginInfo" class="mt-4 p-3 bg-light rounded-3">', login_html)
+        self.assertNotIn('id="defaultLoginInfo" class="mt-4 p-3 bg-light rounded-3" style="display: none;"', login_html)
+
+        with mock.patch.object(self.db_module.db_manager, 'get_system_setting', side_effect=RuntimeError('db down')):
+            cfg = self.server._get_login_page_public_config()
+            self.assertFalse(cfg['showDefaultLoginInfo'])
 
     # ---------- GET /captcha/generate 限流与内存容量上限 ----------
 

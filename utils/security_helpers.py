@@ -80,8 +80,8 @@ def is_show_login_info_forced_disabled() -> bool:
 
 
 def get_default_show_login_info_str() -> str:
-    """获取数据库初始化时的默认登录信息显示开关值。"""
-    return "false" if is_show_login_info_forced_disabled() else "true"
+    """获取数据库初始化时的默认登录信息显示开关值（默认关闭，仅显式开启时显示）。"""
+    return "true" if parse_env_bool("SHOW_DEFAULT_LOGIN_INFO") is True else "false"
 
 
 def is_show_login_info_enabled(db_value: Optional[str]) -> bool:
@@ -89,8 +89,34 @@ def is_show_login_info_enabled(db_value: Optional[str]) -> bool:
     if is_show_login_info_forced_disabled():
         return False
     if db_value is None:
-        return True
+        return False
     return str(db_value).strip().lower() == "true"
+
+
+_INITIAL_ADMIN_PASSWORD_UPPER = "ABCDEFGHJKLMNPQRSTUVWXYZ"
+_INITIAL_ADMIN_PASSWORD_LOWER = "abcdefghijkmnopqrstuvwxyz"
+_INITIAL_ADMIN_PASSWORD_DIGITS = "23456789"
+_INITIAL_ADMIN_PASSWORD_ALPHABET = (
+    _INITIAL_ADMIN_PASSWORD_UPPER
+    + _INITIAL_ADMIN_PASSWORD_LOWER
+    + _INITIAL_ADMIN_PASSWORD_DIGITS
+)
+
+
+def generate_initial_admin_password(length: int = 16) -> str:
+    """生成首次部署用的随机强初始管理员密码（排除易混淆字符）。"""
+    target_len = max(12, int(length))
+    chars = [
+        secrets.choice(_INITIAL_ADMIN_PASSWORD_UPPER),
+        secrets.choice(_INITIAL_ADMIN_PASSWORD_LOWER),
+        secrets.choice(_INITIAL_ADMIN_PASSWORD_DIGITS),
+    ]
+    chars.extend(
+        secrets.choice(_INITIAL_ADMIN_PASSWORD_ALPHABET)
+        for _ in range(target_len - len(chars))
+    )
+    secrets.SystemRandom().shuffle(chars)
+    return "".join(chars)
 
 
 def is_docker_hot_update_blocked() -> bool:

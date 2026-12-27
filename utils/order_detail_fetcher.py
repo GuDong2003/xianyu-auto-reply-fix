@@ -1410,10 +1410,16 @@ class OrderDetailFetcher:
             title = info.get('title') if isinstance(info, dict) else None
             if not isinstance(title, str):
                 continue
-            if title.strip() == '买家已付款，请尽快发货':
+            title_stripped = title.strip()
+            if title_stripped == '买家已付款，请尽快发货':
                 status = 'pending_ship'
+            elif any(
+                marker in title_stripped
+                for marker in ('待买家确认收货', '等待买家确认收货', '请等待买家确认收货')
+            ):
+                status = 'shipped'
             else:
-                status = self._extract_status_from_text(title, source='selector')
+                status = self._extract_status_from_text(title_stripped, source='selector')
             if status != 'unknown':
                 statuses.add(status)
         return statuses.pop() if len(statuses) == 1 else 'unknown'
@@ -2101,8 +2107,8 @@ class OrderDetailFetcher:
         status_patterns = [
             ('cancelled', ['交易关闭', '已关闭', '钱款已原路退返', '订单关闭']),
             ('refunding', ['退款中', '退货退款', '退款关闭']),
-            ('completed', ['买家确认收货', '已确认收货，交易成功', '交易成功', '已完成']),
-            ('shipped', ['等待买家收货', '待收货', '已发货', '查看物流', '确认收货']),
+            ('completed', ['买家已确认收货', '买家确认收货，交易成功', '已确认收货，交易成功', '交易成功', '已完成']),
+            ('shipped', ['已发货，待买家确认收货', '待买家确认收货', '等待买家确认收货', '请等待买家确认收货', '等待买家收货', '待收货', '已发货', '查看物流', '确认收货']),
             ('pending_ship', ['待发货', '等待你发货', '等待卖家发货', '去发货', '付款完成待发货', '记得及时发货']),
             ('pending_payment', ['待付款', '等待买家付款']),
         ]
@@ -2122,7 +2128,7 @@ class OrderDetailFetcher:
                 ('cancelled', ['交易关闭', '已关闭', '钱款已原路退返', '订单关闭']),
                 ('refunding', ['退款中', '退货退款', '退款关闭']),
                 ('completed', ['买家已确认收货', '买家确认收货，交易成功', '已确认收货，交易成功']),
-                ('shipped', ['等待买家收货', '提醒收货', '延长收货']),
+                ('shipped', ['已发货，待买家确认收货', '待买家确认收货', '等待买家确认收货', '请等待买家确认收货', '等待买家收货', '提醒收货', '延长收货']),
                 ('pending_ship', ['待发货', '等待你发货', '等待卖家发货', '去发货', '付款完成待发货', '记得及时发货']),
                 ('pending_payment', ['待付款', '等待买家付款']),
             ]

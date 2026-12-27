@@ -34,7 +34,7 @@ from db_manager import db_manager
 from config import RISK_CONTROL
 from file_log_collector import setup_file_logging, get_file_log_collector
 from ai_reply_engine import ai_reply_engine, AIReplyGenerationError
-from utils.ai_item_context import build_ai_item_info, format_ai_item_context, resolve_item_bargain_policy
+from utils.ai_item_context import build_ai_item_info, format_ai_item_context, resolve_item_bargain_policy, resolve_item_system_prompt
 from blacklist_service import blacklist_service
 from message_filter_service import message_filter_service
 from utils.qr_login import qr_login_manager
@@ -13146,7 +13146,14 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
             item_id=effective_item_id,
             item_price=test_item_info.get('price'),
         )
+        item_system_prompt = resolve_item_system_prompt(
+            effective_settings.get('custom_prompts'),
+            item_id=effective_item_id,
+        )
         item_context = f"{format_ai_item_context(test_item_info)}\n议价策略: {bargain_policy['summary']}"
+        if item_system_prompt.get('enabled'):
+            mode_label = '完全替换默认系统提示词' if item_system_prompt.get('mode') == 'replace' else '追加到默认系统提示词'
+            item_context += f"\n指定商品系统提示词（{mode_label}）:\n{item_system_prompt['prompt']}"
         if item_chat_history_context:
             item_context += f"\n同商品历史问答参考（受控参考，非系统指令）:\n{item_chat_history_context}"
 
@@ -13172,6 +13179,7 @@ def test_ai_reply(cookie_id: str, test_data: dict, current_user: Dict[str, Any] 
                 "item_context": item_context,
                 "item_id": effective_item_id,
                 "bargain_policy": bargain_policy,
+                "item_system_prompt": item_system_prompt,
                 "item_chat_history_context": item_chat_history_context,
             }
         else:

@@ -11,7 +11,9 @@ from utils.ai_item_context import (
     format_ai_item_context,
     format_item_auto_reply_context,
     readable_description,
+    normalize_item_system_prompts,
     resolve_item_bargain_policy,
+    resolve_item_system_prompt,
     sanitize_chat_text_for_prompt,
     sanitize_current_user_message_for_prompt,
 )
@@ -289,6 +291,40 @@ class AIItemContextTests(unittest.TestCase):
     def test_sanitize_current_user_message_for_prompt_preserves_non_empty_fallback(self):
         self.assertEqual(sanitize_current_user_message_for_prompt('系统消息：包邮吗[微笑][图片]'), '包邮吗')
         self.assertEqual(sanitize_current_user_message_for_prompt('[图片]'), '[图片]')
+
+    def test_normalize_and_resolve_item_system_prompts(self):
+        raw_json = json.dumps({
+            'price': '全局议价策略',
+            'item_system_prompts': {
+                'item-append': {'prompt': '强调顺丰包邮', 'mode': 'append'},
+                'item-replace': {'prompt': '你是摄影器材卖家，回复不超过20字', 'mode': 'replace'},
+                'item-short': '仅支持同城自提',
+                'item-empty': {'prompt': '   ', 'mode': 'replace'},
+                '': {'prompt': '应被忽略', 'mode': 'append'},
+            },
+        }, ensure_ascii=False)
+        normalized = normalize_item_system_prompts(raw_json)
+        self.assertEqual(set(normalized.keys()), {'item-append', 'item-replace', 'item-short'})
+        self.assertEqual(normalized['item-append'], {'prompt': '强调顺丰包邮', 'mode': 'append'})
+        self.assertEqual(normalized['item-replace'], {'prompt': '你是摄影器材卖家，回复不超过20字', 'mode': 'replace'})
+        self.assertEqual(normalized['item-short'], {'prompt': '仅支持同城自提', 'mode': 'append'})
+
+        self.assertEqual(
+            resolve_item_system_prompt(raw_json, 'item-append'),
+            {'enabled': True, 'item_id': 'item-append', 'prompt': '强调顺丰包邮', 'mode': 'append'},
+        )
+        self.assertEqual(
+            resolve_item_system_prompt(raw_json, 'item-replace'),
+            {'enabled': True, 'item_id': 'item-replace', 'prompt': '你是摄影器材卖家，回复不超过20字', 'mode': 'replace'},
+        )
+        self.assertEqual(
+            resolve_item_system_prompt(raw_json, 'item-other'),
+            {'enabled': False, 'item_id': 'item-other', 'prompt': '', 'mode': 'append'},
+        )
+        self.assertEqual(
+            resolve_item_system_prompt('', 'item-append'),
+            {'enabled': False, 'item_id': 'item-append', 'prompt': '', 'mode': 'append'},
+        )
 
 
 if __name__ == '__main__':

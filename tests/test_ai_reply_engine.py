@@ -465,6 +465,59 @@ class AIReplyEngineUnitTests(unittest.TestCase):
             '在的，全新未拆',
         )
 
+    def test_build_messages_applies_per_item_system_prompt_append_and_replace(self):
+        custom_prompts = {
+            'item_system_prompts': {
+                'item-append': {'prompt': '本商品只发顺丰到付，不讲价。', 'mode': 'append'},
+                'item-replace': {'prompt': '你只回复一句：该相机支持当面验货。', 'mode': 'replace'},
+            },
+        }
+        settings = {
+            'max_discount_percent': 10,
+            'max_discount_amount': 20,
+            'max_bargain_rounds': 3,
+            'custom_prompts': json.dumps(custom_prompts, ensure_ascii=False),
+            'use_item_chat_history_as_prompt': False,
+        }
+        append_msgs = self.engine._build_messages(
+            message='怎么发货',
+            item_info={'title': '镜头', 'price': 1000, 'desc': '成色好'},
+            settings=settings,
+            item_id='item-append',
+            context=[],
+            conversation_rounds=1,
+            cookie_id='acc-sys',
+            chat_id='chat-sys-1',
+        )
+        self.assertIn('真实个人卖家', append_msgs[0]['content'])
+        self.assertIn('当前指定商品专属系统指令（优先遵循）', append_msgs[0]['content'])
+        self.assertIn('本商品只发顺丰到付，不讲价。', append_msgs[0]['content'])
+
+        replace_msgs = self.engine._build_messages(
+            message='可以验货吗',
+            item_info={'title': '相机', 'price': 2000, 'desc': '成色好'},
+            settings=settings,
+            item_id='item-replace',
+            context=[],
+            conversation_rounds=1,
+            cookie_id='acc-sys',
+            chat_id='chat-sys-2',
+        )
+        self.assertEqual(replace_msgs[0]['content'], '你只回复一句：该相机支持当面验货。')
+
+        other_msgs = self.engine._build_messages(
+            message='你好',
+            item_info={'title': '三脚架', 'price': 200, 'desc': '全新'},
+            settings=settings,
+            item_id='item-other',
+            context=[],
+            conversation_rounds=1,
+            cookie_id='acc-sys',
+            chat_id='chat-sys-3',
+        )
+        self.assertNotIn('当前指定商品专属系统指令', other_msgs[0]['content'])
+        self.assertNotIn('本商品只发顺丰到付', other_msgs[0]['content'])
+
     def test_list_models_openai_responses_and_url_normalization(self):
         cases = [
             ('https://api.gudong226.com/v1', 'openai_responses', 'https://api.gudong226.com/v1/models'),
@@ -780,6 +833,50 @@ class AIReplyTestEndpointTests(unittest.TestCase):
             'settings': 'invalid',
         })
         self.assertEqual(resp_bad.status_code, 400)
+
+    def test_endpoint_surfaces_item_system_prompt_for_selected_item(self):
+        self.db.conn.execute(
+            "DELETE FROM item_info WHERE cookie_id = 'acc-test' AND item_id = 'item-sys-1'"
+        )
+        self.db.conn.execute(
+            "INSERT INTO item_info (cookie_id, item_id, item_title, item_description, item_price, item_detail) "
+            "VALUES ('acc-test', 'item-sys-1', '测试镜头', '成色好', '880', '成色好')",
+        )
+        self.db.conn.commit()
+        ok_resp = _mock_response(200, {
+            'choices': [{'finish_reason': 'stop', 'message': {'content': '只发顺丰到付哈'}}],
+        })
+        with mock.patch('ai_reply_engine.requests.post', return_value=ok_resp) as post_mock:
+            resp = self.client.post(
+                '/ai-reply-test/acc-test',
+                headers=self.headers(),
+                json={
+                    'message': '怎么发货',
+                    'item_id': 'item-sys-1',
+                    'draft_settings': {
+                        'ai_enabled': True,
+                        'model_name': 'demo-model',
+                        'api_key': 'sk-test-sys',
+                        'base_url': 'https://openrouter.ai/api/v1',
+                        'api_type': 'openai',
+                        'custom_prompts': {
+                            'item_system_prompts': {
+                                'item-sys-1': {'prompt': '本商品只发顺丰到付', 'mode': 'append'},
+                            },
+                        },
+                    },
+                },
+            )
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body['item_system_prompt'], {
+            'enabled': True,
+            'item_id': 'item-sys-1',
+            'prompt': '本商品只发顺丰到付',
+            'mode': 'append',
+        })
+        self.assertIn('指定商品系统提示词（追加到默认系统提示词）', body['item_context'])
+        self.assertIn('本商品只发顺丰到付', post_mock.call_args.kwargs['json']['messages'][0]['content'])
 
     def test_models_endpoint_success_auth_and_sanitized_errors(self):
         # 1) 未登录拒绝访问

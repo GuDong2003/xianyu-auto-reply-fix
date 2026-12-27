@@ -7138,6 +7138,7 @@ let aiConfigLoadVersion = 0;
 let _aiConfigInitialSnapshot = '';
 let aiTestItemsMap = new Map();
 let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+let aiItemSystemPromptsState = {};
 let _aiModelsFetchTimer = null;
 let _aiModelsFetchToken = 0;
 let _aiModelsFetchController = null;
@@ -7379,6 +7380,247 @@ function renderAIBargainItems() {
     });
 }
 
+function parseItemSystemPromptsState(rawPromptsObj) {
+    const result = {};
+    const source = rawPromptsObj && typeof rawPromptsObj === 'object' ? rawPromptsObj.item_system_prompts : null;
+    if (!source || typeof source !== 'object') return result;
+    Object.entries(source).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId) return;
+        if (typeof entry === 'string') {
+            const prompt = entry.trim().slice(0, 4000);
+            if (prompt) result[itemId] = { prompt, mode: 'append' };
+        } else if (entry && typeof entry === 'object') {
+            const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+            const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+            if (prompt) result[itemId] = { prompt, mode };
+        }
+    });
+    return result;
+}
+
+function _getNormalizedItemSystemPrompts() {
+    const normalized = {};
+    Object.entries(aiItemSystemPromptsState || {}).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId || !entry || typeof entry !== 'object') return;
+        const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+        if (!prompt) return;
+        const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+        normalized[itemId] = { prompt, mode };
+    });
+    return normalized;
+}
+
+function onItemSystemPromptSelectChange() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    const hasItem = Boolean(itemId);
+    textarea.disabled = !hasItem;
+    modeSelect.disabled = !hasItem;
+    const entry = hasItem ? aiItemSystemPromptsState[itemId] : null;
+    modeSelect.value = entry && entry.mode === 'replace' ? 'replace' : 'append';
+    textarea.value = entry && typeof entry.prompt === 'string' ? entry.prompt : '';
+    if (clearBtn) clearBtn.disabled = !hasItem || !entry;
+}
+
+function syncCurrentItemSystemPromptDraft() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    const prompt = String(textarea.value || '').trim().slice(0, 4000);
+    const mode = modeSelect.value === 'replace' ? 'replace' : 'append';
+    if (prompt) {
+        aiItemSystemPromptsState[itemId] = { prompt, mode };
+    } else {
+        delete aiItemSystemPromptsState[itemId];
+    }
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (clearBtn) clearBtn.disabled = !aiItemSystemPromptsState[itemId];
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function clearSelectedItemSystemPrompt() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (!select) return;
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    delete aiItemSystemPromptsState[itemId];
+    onItemSystemPromptSelectChange();
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function removeItemSystemPrompt(itemId) {
+    const normalizedId = String(itemId || '').trim();
+    if (!normalizedId) return;
+    delete aiItemSystemPromptsState[normalizedId];
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (select && String(select.value || '').trim() === normalizedId) {
+        onItemSystemPromptSelectChange();
+    }
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function renderAIItemSystemPrompts({ skipSelectRebuild = false } = {}) {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const countEl = document.getElementById('aiItemSystemPromptCount');
+    const listEl = document.getElementById('aiItemSystemPromptList');
+    const searchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (!listEl) return;
+
+    const normalized = _getNormalizedItemSystemPrompts();
+    aiItemSystemPromptsState = normalized;
+    const configuredIds = Object.keys(normalized);
+    if (countEl) {
+        countEl.textContent = configuredIds.length > 0 ? `已配置 ${configuredIds.length} 个商品` : '尚未配置';
+    }
+
+    const query = String(searchInput?.value || '').trim().toLowerCase();
+    const itemEntries = [];
+    const seenIds = new Set();
+    aiTestItemsMap.forEach((item, id) => {
+        seenIds.add(id);
+        itemEntries.push({ item_id: id, item_title: item.item_title || '未命名商品', item_price: item.item_price });
+    });
+    configuredIds.forEach(id => {
+        if (!seenIds.has(id)) {
+            itemEntries.push({ item_id: id, item_title: `商品 ${id}（未在当前列表）`, item_price: '' });
+        }
+    });
+
+    if (select && !skipSelectRebuild) {
+        const previous = String(select.value || '').trim();
+        select.innerHTML = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = itemEntries.length > 0 ? '-- 选择要配置的商品 --' : '当前账号暂无可选商品';
+        select.appendChild(placeholder);
+
+        itemEntries.forEach(entry => {
+            const option = document.createElement('option');
+            option.value = entry.item_id;
+            const mark = normalized[entry.item_id] ? '[已配] ' : '';
+            option.textContent = `${mark}${entry.item_title} (${entry.item_id})`;
+            select.appendChild(option);
+        });
+
+        if (previous && itemEntries.some(e => e.item_id === previous)) {
+            select.value = previous;
+        } else if (configuredIds.length > 0) {
+            select.value = configuredIds[0];
+        } else if (itemEntries.length > 0) {
+            select.value = itemEntries[0].item_id;
+        } else {
+            select.value = '';
+        }
+        onItemSystemPromptSelectChange();
+    } else if (select) {
+        Array.from(select.options).forEach(opt => {
+            if (!opt.value) return;
+            const matched = itemEntries.find(e => e.item_id === opt.value);
+            if (!matched) return;
+            const mark = normalized[opt.value] ? '[已配] ' : '';
+            opt.textContent = `${mark}${matched.item_title} (${opt.value})`;
+        });
+    }
+
+    listEl.innerHTML = '';
+    const filteredIds = configuredIds.filter(id => {
+        if (!query) return true;
+        const item = aiTestItemsMap.get(id);
+        const title = String((item && item.item_title) || '').toLowerCase();
+        return id.toLowerCase().includes(query) || title.includes(query);
+    });
+
+    if (filteredIds.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'text-muted small py-1';
+        empty.textContent = configuredIds.length === 0
+            ? '暂未为任何商品配置专属系统提示词；可在上方下拉框选择商品后填写。'
+            : '没有匹配筛选条件的已配置商品。';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    filteredIds.forEach(id => {
+        const cfg = normalized[id];
+        const item = aiTestItemsMap.get(id);
+        const title = (item && item.item_title) || `商品 ${id}`;
+
+        const card = document.createElement('div');
+        card.className = 'ai-item-prompt-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = title;
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        metaEl.textContent = `ID: ${id} · `;
+
+        const badge = document.createElement('span');
+        badge.className = cfg.mode === 'replace' ? 'badge bg-warning text-dark' : 'badge bg-primary';
+        badge.textContent = cfg.mode === 'replace' ? '完全替换' : '追加模式';
+        metaEl.appendChild(badge);
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'd-flex gap-1';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'btn btn-outline-primary btn-sm';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+            if (!select) return;
+            select.value = id;
+            onItemSystemPromptSelectChange();
+            const textarea = document.getElementById('aiItemSystemPromptText');
+            if (textarea) textarea.focus();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-outline-danger btn-sm';
+        delBtn.textContent = '移除';
+        delBtn.addEventListener('click', () => removeItemSystemPrompt(id));
+
+        actions.appendChild(editBtn);
+        actions.appendChild(delBtn);
+
+        header.appendChild(info);
+        header.appendChild(actions);
+
+        const snippet = document.createElement('div');
+        snippet.className = 'ai-item-prompt-snippet mt-1';
+        snippet.textContent = cfg.prompt.length > 160 ? `${cfg.prompt.slice(0, 160)}...` : cfg.prompt;
+
+        card.appendChild(header);
+        card.appendChild(snippet);
+        listEl.appendChild(card);
+    });
+}
+
 function extractReadableItemDescForPreview(item) {
     if (!item || typeof item !== 'object') return '';
     const explicitDesc = typeof item.item_description === 'string' ? item.item_description.trim() : '';
@@ -7459,6 +7701,10 @@ function onTestItemSelectChange() {
     if (item.has_item_reply) {
         html += `<span class="badge bg-info text-dark">已设商品自动回复</span>`;
     }
+    const itemSysPrompt = aiItemSystemPromptsState && aiItemSystemPromptsState[selectedId];
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        html += `<span class="badge bg-primary">已设专属系统提示词</span>`;
+    }
     if (chatHistoryCount > 0) {
         html += `<span class="badge bg-light text-dark border">历史聊天 ${chatHistoryCount} 条</span>`;
     }
@@ -7474,6 +7720,11 @@ function onTestItemSelectChange() {
     if (aiPrompt) {
         const shortPrompt = aiPrompt.length > 250 ? `${aiPrompt.slice(0, 250)}...` : aiPrompt;
         html += `<div class="ai-test-context-preview-body mt-1">AI专属说明：${escapeHtml(shortPrompt)}</div>`;
+    }
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        const modeText = itemSysPrompt.mode === 'replace' ? '替换' : '追加';
+        const shortSys = itemSysPrompt.prompt.length > 220 ? `${itemSysPrompt.prompt.slice(0, 220)}...` : itemSysPrompt.prompt;
+        html += `<div class="ai-test-context-preview-body mt-1">指定商品系统提示词（${modeText}）：${escapeHtml(shortSys)}</div>`;
     }
 
     html += `<div class="ai-test-context-preview-body mt-1">议价策略：${escapeHtml(bargainSummary)}</div>`;
@@ -7528,6 +7779,7 @@ async function loadAITestItems(accountId, loadVersion) {
 
     select.value = items.length > 0 && items[0] && items[0].item_id ? String(items[0].item_id) : '__custom__';
     renderAIBargainItems();
+    renderAIItemSystemPrompts();
     onTestItemSelectChange();
 }
 
@@ -7894,6 +8146,10 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     if (priceVal) promptsObj.price = priceVal;
     if (techVal) promptsObj.tech = techVal;
     if (defaultVal) promptsObj.default = defaultVal;
+    const itemSystemPromptsObj = _getNormalizedItemSystemPrompts();
+    if (Object.keys(itemSystemPromptsObj).length > 0) {
+        promptsObj.item_system_prompts = itemSystemPromptsObj;
+    }
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
 
     return {
@@ -7956,7 +8212,7 @@ async function configAIReply(accountId) {
     const itemChatHistoryCheck = document.getElementById('aiUseItemChatHistoryAsPrompt');
     if (itemChatHistoryCheck) itemChatHistoryCheck.checked = Boolean(settings.use_item_chat_history_as_prompt);
 
-    // 解析自定义提示词 JSON，填入三个独立文本框
+    // 解析自定义提示词 JSON，填入三个独立文本框与指定商品系统提示词状态
     let prompts = {};
     if (settings.custom_prompts) {
         try { prompts = JSON.parse(settings.custom_prompts); } catch (e) { prompts = {}; }
@@ -7964,6 +8220,9 @@ async function configAIReply(accountId) {
     document.getElementById('promptPrice').value = prompts.price || '';
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
+    aiItemSystemPromptsState = parseItemSystemPromptsState(prompts);
+    const itemSysSearchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (itemSysSearchInput) itemSysSearchInput.value = '';
 
     // 重置测试结果区域，避免串号显示
     const testResult = document.getElementById('testResult');

@@ -6013,6 +6013,39 @@
                               placeholder="【一般咨询】&#10;基于商品信息回答物流、售后等问题。&#10;如果问题超出商品信息范围，回复：&quot;等等，这个我需要看一看&quot;&#10;如果客户明确询问退款，回复：&quot;虚拟产品，一旦发出是不可以退款的&quot;"></textarea>
                   </div>
                 </div>
+
+                <div id="aiItemSystemPromptsSection" class="ai-item-system-prompts-section mt-3">
+                  <div class="ai-bargain-toolbar">
+                    <div class="ai-bargain-toolbar-left">
+                      <label class="form-label fw-semibold mb-0 text-nowrap">指定商品系统提示词</label>
+                      <span id="aiItemSystemPromptCount" class="text-muted small text-nowrap"></span>
+                    </div>
+                    <div class="ai-bargain-toolbar-actions">
+                      <input type="text" class="form-control form-control-sm" id="aiItemSystemPromptSearch"
+                             placeholder="搜索商品标题或ID..." oninput="renderAIItemSystemPrompts()">
+                    </div>
+                  </div>
+                  <div class="ai-item-prompt-editor">
+                    <div class="ai-item-prompt-editor-row">
+                      <select class="form-select form-select-sm" id="aiItemSystemPromptSelect" onchange="onItemSystemPromptSelectChange()">
+                        <option value="">-- 选择商品 --</option>
+                      </select>
+                      <select class="form-select form-select-sm" id="aiItemSystemPromptMode" onchange="syncCurrentItemSystemPromptDraft()">
+                        <option value="append">追加到默认系统提示词（推荐）</option>
+                        <option value="replace">完全替换默认系统提示词</option>
+                      </select>
+                    </div>
+                    <textarea class="form-control mt-2" id="aiItemSystemPromptText" rows="3" maxlength="4000"
+                              placeholder="给当前选中商品单独配置系统提示词（留空则沿用账号默认系统提示词）。例如：本商品为二手设备，强调已检测正常，不支持大刀，回复控制在2句话内。"
+                              oninput="syncCurrentItemSystemPromptDraft()"></textarea>
+                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2">
+                      <small class="form-text text-muted mb-0">修改后可直接点击底部「测试AI回复」预览，点击右下角「保存配置」后线上生效。</small>
+                      <button type="button" class="btn btn-outline-danger btn-sm" id="aiItemSystemPromptClearBtn"
+                              onclick="clearSelectedItemSystemPrompt()">清除该商品提示词</button>
+                    </div>
+                  </div>
+                  <div id="aiItemSystemPromptList" class="ai-item-prompt-list mt-2"></div>
+                </div>
               </div>
             </div>
 

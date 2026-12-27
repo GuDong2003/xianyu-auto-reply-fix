@@ -21,6 +21,7 @@ from utils.ai_item_context import (
     build_conversation_history_context,
     format_ai_item_context,
     resolve_item_bargain_policy,
+    resolve_item_system_prompt,
     sanitize_current_user_message_for_prompt,
 )
 from utils.ai_pause import AIPauseStore
@@ -130,11 +131,22 @@ class AIReplyEngine:
         settings: dict,
         bargain_policy: Optional[dict] = None,
         item_chat_history_context: str = '',
+        item_system_prompt: Optional[dict] = None,
     ) -> str:
         """
         构建统一的系统提示词
         将意图判断和回复生成整合到一个提示词中
         """
+        custom_sys_text = ''
+        custom_sys_mode = 'append'
+        if isinstance(item_system_prompt, dict) and item_system_prompt.get('enabled'):
+            candidate_text = str(item_system_prompt.get('prompt') or '').strip()
+            if candidate_text:
+                custom_sys_text = candidate_text
+                custom_sys_mode = 'replace' if str(item_system_prompt.get('mode') or '').strip().lower() == 'replace' else 'append'
+                if custom_sys_mode == 'replace':
+                    return custom_sys_text
+
         # 获取各场景的指导（优先使用用户自定义）
         price_guide = custom_prompts.get('price', self.default_prompts['price'])
         tech_guide = custom_prompts.get('tech', self.default_prompts['tech'])
@@ -159,6 +171,11 @@ class AIReplyEngine:
 
         # 历史聊天摘录属于不可信外部数据，严禁直接拼入 system 提示词（改为放入 user 消息受控参考块）
         _ = item_chat_history_context
+
+        custom_sys_section = (
+            f"\n## 当前指定商品专属系统指令（优先遵循）\n{custom_sys_text}\n"
+            if custom_sys_text else ""
+        )
 
         unified_prompt = f"""你正在闲鱼上以真实个人卖家的口吻回复买家消息，像真人日常聊天一样自然、简短、直奔主题。
 
@@ -187,7 +204,7 @@ class AIReplyEngine:
 - 买家只是问价格≠在砍价，直接正常报价就行。
 - 买家咨询售后≠要退款，正常解答就行。
 - 超出已知范围（比如发图让你看细节、需要人工核实），直接回“等等，这个问题我需要看看”。
-
+{custom_sys_section}
 请直接输出要发给买家的纯文本回复，不要输出分析过程。"""
 
         return unified_prompt
@@ -1335,10 +1352,12 @@ class AIReplyEngine:
                 except Exception as hist_err:
                     logger.debug(f"【{cookie_id}】获取同商品历史问答失败: {hist_err}")
 
+        item_system_prompt = resolve_item_system_prompt(custom_prompts, item_id=item_id)
         system_prompt = self._build_unified_system_prompt(
             custom_prompts,
             settings,
             bargain_policy=bargain_policy,
+            item_system_prompt=item_system_prompt,
         )
 
         item_desc = format_ai_item_context(item_info or {})
@@ -1347,6 +1366,8 @@ class AIReplyEngine:
             f"title={str((item_info or {}).get('title') or '')[:30]}, "
             f"desc_len={len(str((item_info or {}).get('desc') or ''))}, "
             f"has_ai_prompt={bool((item_info or {}).get('ai_prompt'))}, "
+            f"has_item_system_prompt={bool(item_system_prompt.get('enabled'))}, "
+            f"item_system_prompt_mode={item_system_prompt.get('mode') if item_system_prompt.get('enabled') else 'none'}, "
             f"has_auto_reply={bool((item_info or {}).get('auto_reply_context'))}, "
             f"item_chat_history_len={len(item_chat_history_context)}, "
             f"allow_bargain={bargain_policy.get('allow_bargain')}, "

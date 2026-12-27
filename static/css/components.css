@@ -1711,9 +1711,51 @@ textarea.form-control {
   margin-bottom: 3px;
 }
 
+#aiReplyConfigModal .ai-item-system-prompts-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-editor {
+  padding: 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-item-prompt-editor-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr);
+  gap: 8px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-card {
+  padding: 10px 12px;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+}
+
+#aiReplyConfigModal .ai-item-prompt-snippet {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
 @media (max-width: 768px) {
   #aiReplyConfigModal .ai-test-custom-grid,
-  #aiReplyConfigModal .ai-bargain-item-range-grid {
+  #aiReplyConfigModal .ai-bargain-item-range-grid,
+  #aiReplyConfigModal .ai-item-prompt-editor-row {
     grid-template-columns: 1fr;
   }
 }

@@ -762,3 +762,53 @@ def format_ai_item_context(info):
         lines.append('规格报价规则：买家未明确规格时先询问；只使用对应规格的已知价格，不能把参考价用于所有规格。')
         lines.append('缺少规格价格或库存时说明尚需确认，不编造信息；库存为0的规格不要推荐下单。')
     return '\n'.join(lines)
+
+
+def normalize_item_system_prompts(raw_custom_prompts) -> dict:
+    """规范化 custom_prompts JSON 中的指定商品系统提示词映射。"""
+    parsed = _mapping(raw_custom_prompts)
+    if not parsed:
+        return {}
+    source = parsed.get('item_system_prompts')
+    if isinstance(source, dict):
+        raw_items = source
+    elif 'price' not in parsed and 'tech' not in parsed and 'default' not in parsed and 'item_system_prompts' not in parsed:
+        raw_items = parsed
+    else:
+        return {}
+
+    normalized = {}
+    for raw_id, raw_entry in raw_items.items():
+        item_id = str(raw_id or '').strip()
+        if not item_id:
+            continue
+        if isinstance(raw_entry, str):
+            prompt = raw_entry.strip()[:4000]
+            mode = 'append'
+        elif isinstance(raw_entry, dict):
+            prompt = str(raw_entry.get('prompt') or '').strip()[:4000]
+            raw_mode = str(raw_entry.get('mode') or '').strip().lower()
+            mode = 'replace' if raw_mode == 'replace' else 'append'
+        else:
+            continue
+        if not prompt:
+            continue
+        normalized[item_id] = {'prompt': prompt, 'mode': mode}
+    return normalized
+
+
+def resolve_item_system_prompt(raw_custom_prompts, item_id: str = '') -> dict:
+    """解析指定商品最终生效的专属系统提示词配置。"""
+    normalized_item_id = str(item_id or '').strip()
+    if not normalized_item_id:
+        return {'enabled': False, 'item_id': '', 'prompt': '', 'mode': 'append'}
+    mapping = normalize_item_system_prompts(raw_custom_prompts)
+    entry = mapping.get(normalized_item_id)
+    if not entry:
+        return {'enabled': False, 'item_id': normalized_item_id, 'prompt': '', 'mode': 'append'}
+    return {
+        'enabled': True,
+        'item_id': normalized_item_id,
+        'prompt': entry['prompt'],
+        'mode': entry['mode'],
+    }

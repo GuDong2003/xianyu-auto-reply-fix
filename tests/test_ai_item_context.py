@@ -3,7 +3,9 @@ import unittest
 
 from utils.ai_item_context import (
     build_ai_item_info,
+    build_conversation_history_context,
     build_item_chat_history_context,
+    denoise_item_text,
     extract_item_fields_from_pc_detail,
     extract_sku_rows,
     format_ai_item_context,
@@ -11,6 +13,7 @@ from utils.ai_item_context import (
     readable_description,
     resolve_item_bargain_policy,
     sanitize_chat_text_for_prompt,
+    sanitize_current_user_message_for_prompt,
 )
 
 
@@ -221,6 +224,71 @@ class AIItemContextTests(unittest.TestCase):
         # 人工答复排序应靠前
         self.assertLess(summary.index('电池续航大概多久'), summary.index('这个耳机支持蓝牙5.3吗'))
         self.assertEqual(sanitize_chat_text_for_prompt('好的谢谢！'), '')
+
+    def test_denoise_item_text_removes_html_urls_hashtags_boilerplate_and_duplicates(self):
+        raw = (
+            '<b>成色99新</b>，带原装盒！！！\n'
+            '成色99新，带原装盒！\n'
+            '========\n'
+            '详情见 https://example.invalid/item/123\n'
+            '感兴趣的话点“我想要”和我私聊吧\n'
+            '本交易仅支持邮寄。\n'
+            '芝麻信用极好\n'
+            '#蓝牙耳机 #无线耳机 #降噪耳机\n'
+            '支持验货'
+        )
+        cleaned = denoise_item_text(raw, max_len=800)
+        self.assertIn('成色99新', cleaned)
+        self.assertIn('支持验货', cleaned)
+        self.assertNotIn('<b>', cleaned)
+        self.assertNotIn('https://', cleaned)
+        self.assertNotIn('我想要', cleaned)
+        self.assertNotIn('仅支持邮寄', cleaned)
+        self.assertNotIn('芝麻信用', cleaned)
+        self.assertNotIn('#蓝牙耳机', cleaned)
+        self.assertNotIn('========', cleaned)
+        self.assertEqual(cleaned.count('支持验货'), 1)
+        self.assertEqual(cleaned.count('成色99新'), 1)
+
+    def test_sanitize_chat_text_filters_composite_greetings_and_inline_placeholders(self):
+        for greeting in ('你好，在吗？', '老板在吗', '请问在吗', '亲，还在吗', '嗯嗯好的谢谢', '你好呀[微笑]'):
+            self.assertEqual(sanitize_chat_text_for_prompt(greeting), '', greeting)
+        self.assertEqual(sanitize_chat_text_for_prompt('在吗，这个包邮吗[表情]'), '在吗，这个包邮吗')
+        self.assertEqual(sanitize_chat_text_for_prompt('150行吗'), '150行吗')
+        self.assertEqual(sanitize_chat_text_for_prompt('[图片] 这个颜色还有货吗'), '这个颜色还有货吗')
+
+    def test_build_conversation_history_context_denoises_redacts_and_uses_natural_labels(self):
+        history = [
+            {'role': 'user', 'content': '[我已拍下，待付款]'},
+            {'role': 'user', 'content': '[图片]'},
+            {'role': 'user', 'content': '包邮吗[微笑]'},
+            {'role': 'user', 'content': '包邮吗'},
+            {'role': 'assistant', 'content': '### 包邮说明\n- **默认包邮**\n- 联系方式 13800138000 邮箱 a@b.com 订单 202612270001'},
+            {'role': 'user', 'content': '广东省深圳市南山区科技园路88号'},
+            {'role': 'user', 'content': '150行吗' + '哦' * 200},
+            {'role': 'assistant', 'content': '最低160包邮哈'},
+        ]
+        rendered = build_conversation_history_context(history, max_messages=8, max_msg_chars=160, max_total_chars=800)
+        self.assertIn('买家: 包邮吗', rendered)
+        self.assertIn('我: 包邮说明 默认包邮', rendered)
+        self.assertIn('[手机号]', rendered)
+        self.assertIn('[邮箱]', rendered)
+        self.assertIn('[编号]', rendered)
+        self.assertIn('我: 最低160包邮哈', rendered)
+        self.assertNotIn('客户:', rendered)
+        self.assertNotIn('客服:', rendered)
+        self.assertNotIn('我已拍下', rendered)
+        self.assertNotIn('[图片]', rendered)
+        self.assertNotIn('[微笑]', rendered)
+        self.assertNotIn('**', rendered)
+        self.assertNotIn('###', rendered)
+        self.assertNotIn('13800138000', rendered)
+        self.assertNotIn('科技园路88号', rendered)
+        self.assertEqual(rendered.count('买家: 包邮吗'), 1)
+
+    def test_sanitize_current_user_message_for_prompt_preserves_non_empty_fallback(self):
+        self.assertEqual(sanitize_current_user_message_for_prompt('系统消息：包邮吗[微笑][图片]'), '包邮吗')
+        self.assertEqual(sanitize_current_user_message_for_prompt('[图片]'), '[图片]')
 
 
 if __name__ == '__main__':

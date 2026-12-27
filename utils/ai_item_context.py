@@ -318,12 +318,121 @@ def resolve_item_bargain_policy(settings: dict, item_id: str = '', item_price=No
     }
 
 
+_HTML_TAG_RE = re.compile(r'<[^>]+>')
+_URL_RE = re.compile(r'(?:https?://\S+|www\.\S+)', re.IGNORECASE)
+_HASHTAG_RE = re.compile(r'#[\u4e00-\u9fffA-Za-z0-9_]{2,20}#?')
+_DECORATIVE_LINE_RE = re.compile(r'^[=\-*~_·•…\s]{4,}$')
+_MARKDOWN_INLINE_RE = re.compile(r'(\*\*|__|~~|`)')
+_MARKDOWN_LINE_PREFIX_RE = re.compile(r'^\s*(?:#{1,6}\s+|[-*•]\s+|\d+[.、)]\s+)')
+_KNOWN_MEDIA_PLACEHOLDER_RE = re.compile(
+    r'\[(?:图片|表情|语音|视频|卡片消息|商品卡片|链接|位置|文件|动画表情|'
+    r'微笑|呲牙|偷笑|捂脸|玫瑰|点赞|握手|抱拳|OK|ok|好的|比心|哭笑|大笑|汗|害羞|得意|拜拜|加油|谢谢)[^\]]{0,20}\]'
+)
+_INLINE_PLACEHOLDER_RE = _KNOWN_MEDIA_PLACEHOLDER_RE
+_BOILERPLATE_PATTERNS = (
+    re.compile(r'感兴趣的话点[“"\']?我想要[”"\']?(?:和我私聊吧?)?', re.IGNORECASE),
+    re.compile(r'本交易仅支持(?:自提|邮寄|当面交易)[。！!]*'),
+    re.compile(r'(?:闲鱼)?信用极好[。！!]*'),
+    re.compile(r'实人认证[。！!]*'),
+    re.compile(r'芝麻信用[^\n。！!]{0,12}'),
+)
+
+_GREETING_FILLER_TOKENS = (
+    '你好呀', '你好啊', '你好', '您好', '哈喽', '老板你好', '谢谢老板', '好的老板',
+    '老板', '亲亲', '亲', '请问', '在不在', '还在吗', '在吗', '在么', '在的',
+    '好的谢谢', '好的', '好哒', '好滴', '嗯嗯', '哦哦', '谢谢', '感谢', '多谢',
+    '收到', '知道了', '明白', '了解', '麻烦了', '辛苦了', '稍等', '等一下',
+    'hello', 'hi', 'ok', '好', '嗯', '哦', '行', '呀', '啊', '呢', '哈', '啦', '呗', '吗', '么',
+)
+_GREETING_FILLER_RE = re.compile(
+    '|'.join(re.escape(tok) for tok in sorted(_GREETING_FILLER_TOKENS, key=len, reverse=True)),
+    re.IGNORECASE,
+)
+
+
+def _strip_markdown_artifacts(text: str) -> str:
+    lines = []
+    for line in str(text or '').splitlines():
+        cleaned = _MARKDOWN_LINE_PREFIX_RE.sub('', line)
+        cleaned = _MARKDOWN_INLINE_RE.sub('', cleaned)
+        lines.append(cleaned)
+    return '\n'.join(lines)
+
+
+def _is_address_like(text: str) -> bool:
+    return (
+        any(p in text for p in ('省', '市'))
+        and any(a in text for a in ('区', '县', '镇', '街', '路', '号'))
+        and len(text) >= 10
+    )
+
+
+def _redact_private_info(text: str) -> str:
+    redacted = re.sub(r'(?<!\d)1[3-9]\d{9}(?!\d)', '[手机号]', text)
+    redacted = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[邮箱]', redacted)
+    redacted = re.sub(r'(?<!\d)\d{10,}(?!\d)', '[编号]', redacted)
+    return redacted
+
+
+def _is_pure_greeting_or_chitchat(text: str) -> bool:
+    dedup_key = _normalize_for_dedup(text)
+    if not dedup_key:
+        return True
+    if dedup_key in _NOISE_EXACT_MESSAGES:
+        return True
+    remainder = _GREETING_FILLER_RE.sub('', dedup_key)
+    return not remainder
+
+
+def denoise_item_text(text: str, *, max_len: int = 800) -> str:
+    """清洗商品描述/说明中的 HTML、链接、平台套话、标签云、装饰线与重复行。"""
+    raw = str(text or '')
+    if not raw.strip():
+        return ''
+    cleaned = _HTML_TAG_RE.sub(' ', raw)
+    cleaned = _URL_RE.sub(' ', cleaned)
+    for pattern in _BOILERPLATE_PATTERNS:
+        cleaned = pattern.sub('', cleaned)
+
+    seen_lines = set()
+    kept_lines = []
+    for line in cleaned.splitlines():
+        cur = line.strip()
+        if not cur:
+            continue
+        if _DECORATIVE_LINE_RE.match(cur):
+            continue
+        tags = _HASHTAG_RE.findall(cur)
+        if tags:
+            without_tags = _HASHTAG_RE.sub('', cur).strip()
+            if not without_tags or len(tags) >= 2:
+                cur = without_tags
+                if not cur:
+                    continue
+        cur = _MARKDOWN_INLINE_RE.sub('', cur)
+        cur = re.sub(r'([！!？?。.,，~～])\1{2,}', r'\1', cur)
+        cur = re.sub(r'[ \t]{2,}', ' ', cur).strip()
+        if not cur or _DECORATIVE_LINE_RE.match(cur):
+            continue
+        dedup_key = _normalize_for_dedup(cur)
+        if dedup_key and dedup_key in seen_lines:
+            continue
+        if dedup_key:
+            seen_lines.add(dedup_key)
+        kept_lines.append(cur)
+
+    result = '\n'.join(kept_lines).strip()
+    if max_len > 0 and len(result) > max_len:
+        result = result[:max_len].rstrip()
+    return result
+
+
 def format_item_auto_reply_context(item_reply_content: str = '', item_keywords=None) -> str:
-    """将指定商品回复内容与商品专用文本关键词整理为 AI 参考上下文。"""
+    """将指定商品回复内容与商品专用文本关键词整理为去噪后的 AI 参考上下文。"""
     sections = []
-    reply_text = str(item_reply_content or '').strip()
+    reply_text = denoise_item_text(str(item_reply_content or '').strip(), max_len=800)
     if reply_text:
-        sections.append(f'指定商品自动回复内容：\n{reply_text[:1500]}')
+        sections.append(f'指定商品自动回复内容：\n{reply_text}')
 
     kw_lines = []
     if isinstance(item_keywords, list):
@@ -333,16 +442,19 @@ def format_item_auto_reply_context(item_reply_content: str = '', item_keywords=N
             kw_type = str(kw.get('type') or 'text').strip().lower()
             if kw_type == 'image':
                 continue
-            word = str(kw.get('keyword') or '').strip()
-            reply = str(kw.get('reply') or '').strip()
-            if word and reply:
-                kw_lines.append(f'- 买家问「{word[:100]}」可参考回复：{reply[:400]}')
-            if len(kw_lines) >= 20:
+            word = re.sub(r'\s+', ' ', _URL_RE.sub(' ', _HTML_TAG_RE.sub(' ', str(kw.get('keyword') or '')))).strip()
+            reply = re.sub(r'\s+', ' ', _URL_RE.sub(' ', _HTML_TAG_RE.sub(' ', str(kw.get('reply') or '')))).strip()
+            if not word or not reply:
+                continue
+            if _is_pure_greeting_or_chitchat(reply):
+                continue
+            kw_lines.append(f'- 买家问「{word[:80]}」可参考回复：{reply[:200]}')
+            if len(kw_lines) >= 15:
                 break
     if kw_lines:
         sections.append('商品专属关键词参考问答：\n' + '\n'.join(kw_lines))
 
-    return '\n\n'.join(sections)[:2500]
+    return '\n\n'.join(sections)[:1200]
 
 
 _NOISE_EXACT_MESSAGES = {
@@ -358,6 +470,10 @@ _NOISE_SUBSTRINGS = (
     '交易关闭', '快给ta一个评价', '不想宝贝被砍价', 'ai正在帮你回复',
     '小心假客服骗钱', '蚂蚁森林能量', '曝光卡', '商品信息近期有过变更',
     '工作台通知', '钱款已原路退返', '我已小刀', '已成功小刀',
+    '发来一条消息', '发来一条新消息', '我已付款', '快去发货', '卖家已发货',
+    '买家已签收', '申请退款', '发起退款', '订单编号', '已改价',
+    '自动回复', '系统消息', '温馨提示', '欢迎光临', '点击下方',
+    '卡片消息', '语音通话', '视频通话',
     '等等，这个我需要看一看', '等等，这个问题我需要看看',
     '卡密', '兑换码', '激活码', '提取码', 'pan.baidu.com', 'quark.cn',
     'alipan.com', 'aliyundrive.com', '运单号', '快递单号', '收货地址',
@@ -373,35 +489,123 @@ def _normalize_for_dedup(text: str) -> str:
 
 def sanitize_chat_text_for_prompt(text: str) -> str:
     """清洗并脱敏单条历史聊天文本；若为噪音、系统消息或敏感发货内容则返回空串。"""
-    cleaned = re.sub(r'\s+', ' ', str(text or '')).strip()
-    if not cleaned:
+    raw = str(text or '').strip()
+    if not raw:
         return ''
-    if re.fullmatch(r'\[[^\]]{1,40}\]', cleaned):
+    raw_lower = raw.lower()
+    if any(token in raw_lower for token in _NOISE_SUBSTRINGS):
+        return ''
+    if re.fullmatch(r'\[[^\]]{1,40}\]', raw):
+        return ''
+
+    cleaned = _KNOWN_MEDIA_PLACEHOLDER_RE.sub(' ', raw)
+    cleaned = _INLINE_PLACEHOLDER_RE.sub(' ', cleaned)
+    cleaned = _URL_RE.sub(' ', cleaned)
+    cleaned = _strip_markdown_artifacts(cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if not cleaned:
         return ''
     if re.fullmatch(r'[\W\d_]+', cleaned):
         return ''
     if len(cleaned) < 2:
         return ''
-
-    lowered = cleaned.lower()
-    if any(token in lowered for token in _NOISE_SUBSTRINGS):
+    if _is_address_like(cleaned):
         return ''
-    if any(p in cleaned for p in ('省', '市')) and any(a in cleaned for a in ('区', '县', '镇', '街', '路', '号')):
-        if len(cleaned) >= 10:
-            return ''
-
-    dedup_key = _normalize_for_dedup(cleaned)
-    if not dedup_key or dedup_key in _NOISE_EXACT_MESSAGES:
+    if _is_pure_greeting_or_chitchat(cleaned):
         return ''
 
-    # 隐私脱敏：手机号、邮箱、10位及以上数字编号
-    redacted = re.sub(r'(?<!\d)1[3-9]\d{9}(?!\d)', '[手机号]', cleaned)
-    redacted = re.sub(r'[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}', '[邮箱]', redacted)
-    redacted = re.sub(r'(?<!\d)\d{10,}(?!\d)', '[编号]', redacted)
+    redacted = _redact_private_info(cleaned)
     return redacted[:220]
 
 
-def build_item_chat_history_context(messages: list, *, max_pairs: int = 8, max_chars: int = 1200) -> str:
+def sanitize_conversation_message_for_prompt(text: str, role: str = 'user', *, max_len: int = 160) -> str:
+    """清洗当前会话上下文消息：过滤系统噪音/卡片/地址、去占位符与 Markdown、隐私脱敏。"""
+    _ = role
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+    raw_lower = raw.lower()
+    if any(token in raw_lower for token in _NOISE_SUBSTRINGS):
+        return ''
+    if re.fullmatch(r'\[[^\]]{1,40}\]', raw):
+        return ''
+    if _is_address_like(raw):
+        return ''
+
+    cleaned = _KNOWN_MEDIA_PLACEHOLDER_RE.sub(' ', raw)
+    cleaned = _INLINE_PLACEHOLDER_RE.sub(' ', cleaned)
+    cleaned = _URL_RE.sub(' ', cleaned)
+    cleaned = _strip_markdown_artifacts(cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    if not cleaned:
+        return ''
+    redacted = _redact_private_info(cleaned)
+    if max_len > 0 and len(redacted) > max_len:
+        redacted = redacted[:max_len].rstrip()
+    return redacted
+
+
+def build_conversation_history_context(
+    history_messages: list,
+    *,
+    max_messages: int = 8,
+    max_msg_chars: int = 160,
+    max_total_chars: int = 800,
+) -> str:
+    """构建去噪后的当前会话历史上下文（保留最近有效轮次，避免长回复滚雪球）。"""
+    if not isinstance(history_messages, list) or not history_messages:
+        return ''
+
+    cleaned_entries = []
+    last_key = None
+    for msg in history_messages:
+        if not isinstance(msg, dict):
+            continue
+        role = str(msg.get('role') or '').strip().lower()
+        if role not in ('user', 'assistant'):
+            continue
+        text = sanitize_conversation_message_for_prompt(msg.get('content', ''), role=role, max_len=max_msg_chars)
+        if not text:
+            continue
+        norm_key = (role, _normalize_for_dedup(text))
+        if norm_key == last_key:
+            continue
+        last_key = norm_key
+        label = '买家' if role == 'user' else '我'
+        cleaned_entries.append(f'{label}: {text}')
+
+    if not cleaned_entries:
+        return ''
+
+    recent = cleaned_entries[-max_messages:] if max_messages > 0 else cleaned_entries
+    selected = []
+    total_chars = 0
+    for line in reversed(recent):
+        extra = len(line) + (1 if selected else 0)
+        if selected and max_total_chars > 0 and total_chars + extra > max_total_chars:
+            break
+        selected.append(line)
+        total_chars += extra
+    selected.reverse()
+    return '\n'.join(selected)
+
+
+def sanitize_current_user_message_for_prompt(text: str, *, max_len: int = 500) -> str:
+    """清洗当前买家消息中的表情/图片占位符与多余空白；若洗空则回退原文本。"""
+    raw = str(text or '').strip()
+    if not raw:
+        return ''
+    cleaned = re.sub(r'^(?:系统提示|系统消息)\s*[:：]\s*', '', raw)
+    cleaned = _KNOWN_MEDIA_PLACEHOLDER_RE.sub(' ', cleaned)
+    cleaned = _INLINE_PLACEHOLDER_RE.sub(' ', cleaned)
+    cleaned = re.sub(r'\s+', ' ', cleaned).strip()
+    final = cleaned if cleaned else raw
+    if max_len > 0 and len(final) > max_len:
+        final = final[:max_len].rstrip()
+    return final
+
+
+def build_item_chat_history_context(messages: list, *, max_pairs: int = 6, max_chars: int = 900) -> str:
     """从按时间正序排列的同商品历史消息列表中提取去噪、脱敏且人工优先的问答摘要。"""
     if not isinstance(messages, list) or not messages:
         return ''
@@ -451,8 +655,8 @@ def build_item_chat_history_context(messages: list, *, max_pairs: int = 8, max_c
 
         def flush_pair():
             if buyer_parts and seller_parts:
-                q_text = '；'.join(buyer_parts)[:240]
-                a_text = '；'.join(seller_parts)[:280]
+                q_text = '；'.join(buyer_parts)[:120]
+                a_text = '；'.join(seller_parts)[:160]
                 qa_pairs.append({
                     'q': q_text,
                     'a': a_text,
@@ -533,19 +737,24 @@ def build_ai_item_info(raw, auto_reply_context='', item_chat_history_context='')
 
 
 def format_ai_item_context(info):
+    desc_text = denoise_item_text(readable_description(info.get('desc')), max_len=800) or '暂无商品描述'
     lines = [
         f"商品标题: {str(info.get('title') or '未知')[:200]}",
         f"商品参考价格: {info.get('price', '未知')}",
-        f"商品描述: {readable_description(info.get('desc'))}",
+        f"商品描述: {desc_text}",
     ]
     if info.get('ai_prompt'):
-        lines.append(f"商品专属说明: {str(info['ai_prompt'])[:4000]}")
+        prompt_text = denoise_item_text(str(info['ai_prompt']), max_len=1500)
+        if prompt_text:
+            lines.append(f"商品专属说明: {prompt_text}")
     if info.get('auto_reply_context'):
-        lines.append(f"商品自动回复参考内容（请结合买家问题自然表达，无需生硬照搬）：\n{str(info['auto_reply_context'])[:2500]}")
+        auto_text = denoise_item_text(str(info['auto_reply_context']), max_len=1200)
+        if auto_text:
+            lines.append(f"商品自动回复参考（仅供事实参考，请用自己简短口吻表达）：\n{auto_text}")
     rows = info.get('sku_rows') or []
     if rows:
         lines.append('已知规格资料（最近一次记录，不代表实时库存）：')
-        for row in rows[:50]:
+        for row in rows[:30]:
             price = f"{row['price']}元" if row.get('price') is not None else '价格未知'
             quantity = f"库存{row['quantity']}" if row.get('quantity') is not None else '库存未知'
             lines.append(f"- {row['spec']}：{price}，{quantity}")

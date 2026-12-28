@@ -6526,11 +6526,15 @@ Cookie数量: {cookie_count}
                 cursor = self.conn.cursor()
                 safe_limit = max(1, min(int(limit), 200))
                 cursor.execute('''
-                SELECT id, user_id, cookie_id, order_id, item_id, buyer_id, buyer_nick,
-                       rule_id, rule_keyword, card_type, match_mode, channel, status, reason, created_at
-                FROM delivery_logs
-                WHERE user_id = ?
-                ORDER BY datetime(created_at) DESC, id DESC
+                SELECT dl.id, dl.user_id, dl.cookie_id, dl.order_id, dl.item_id, dl.buyer_id, dl.buyer_nick,
+                       dl.rule_id, dl.rule_keyword, dl.card_type, dl.match_mode, dl.channel, dl.status,
+                       dl.reason, dl.created_at,
+                       c.name AS card_name, dr.description AS rule_description, dr.item_id AS rule_item_id
+                FROM delivery_logs dl
+                LEFT JOIN delivery_rules dr ON dl.rule_id = dr.id AND dr.user_id = dl.user_id
+                LEFT JOIN cards c ON dr.card_id = c.id AND c.user_id = dl.user_id
+                WHERE dl.user_id = ?
+                ORDER BY datetime(dl.created_at) DESC, dl.id DESC
                 LIMIT ?
                 ''', (user_id, safe_limit))
 
@@ -6551,7 +6555,10 @@ Cookie数量: {cookie_count}
                         'channel': row[11],
                         'status': row[12],
                         'reason': row[13],
-                        'created_at': row[14]
+                        'created_at': row[14],
+                        'card_name': row[15],
+                        'rule_description': row[16],
+                        'rule_item_id': row[17],
                     })
                 return logs
             except Exception as e:

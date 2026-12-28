@@ -2310,8 +2310,35 @@ function renderDashboardDeliveryLogs(logs) {
             specSummary = `<span title="${escapeHtml(specModeTitle || '未开规格')}">${buildBadge('未开规格', 'bg-secondary')}</span>`;
         }
 
-        const ruleText = log.rule_keyword
-            ? `<div class="dashboard-delivery-rule" title="${escapeHtml(log.rule_keyword)}">${escapeHtml(log.rule_keyword)}</div>`
+        const ruleKeyword = String(log.rule_keyword || '').trim();
+        const ruleDescription = String(log.rule_description || '').trim();
+        const cardName = String(log.card_name || '').trim();
+        const ruleItemId = String(log.rule_item_id || '').trim();
+        const hasRuleId = log.rule_id !== null && log.rule_id !== undefined && String(log.rule_id).trim() !== '';
+
+        let ruleDisplay = '';
+        if (ruleKeyword) {
+            ruleDisplay = ruleKeyword;
+        } else if (hasRuleId) {
+            if (ruleDescription) {
+                ruleDisplay = ruleDescription;
+            } else if (cardName) {
+                ruleDisplay = `规则 #${log.rule_id} · ${cardName}`;
+            } else {
+                ruleDisplay = `规则 #${log.rule_id}`;
+            }
+        }
+
+        const ruleTitleParts = [];
+        if (ruleKeyword) ruleTitleParts.push(`关键词：${ruleKeyword}`);
+        if (hasRuleId) ruleTitleParts.push(`规则 #${log.rule_id}`);
+        if (ruleDescription) ruleTitleParts.push(`备注：${ruleDescription}`);
+        if (cardName) ruleTitleParts.push(`卡券：${cardName}`);
+        if (ruleItemId) ruleTitleParts.push(`商品ID：${ruleItemId}`);
+        const ruleTitle = ruleTitleParts.join(' | ');
+
+        const ruleText = ruleDisplay
+            ? `<div class="dashboard-delivery-rule" title="${escapeHtml(ruleTitle)}">${escapeHtml(ruleDisplay)}</div>`
             : '<span class="text-muted">未命中规则</span>';
 
         const channelText = log.channel === 'manual'

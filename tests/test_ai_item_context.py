@@ -65,6 +65,46 @@ class AIItemContextTests(unittest.TestCase):
     def test_zero_reference_price_is_preserved(self):
         self.assertEqual(build_ai_item_info({'item_price': 0})['price'], 0)
 
+    def test_sku_specs_json_fallback_when_item_detail_is_plain_text(self):
+        sku_specs = [
+            {'spec_name': '款式', 'spec_value': 'win 版', 'spec_name_2': '远程', 'spec_value_2': '自行安装', 'price': '9.90', 'quantity': 10},
+            {'spec_name': '款式', 'spec_value': 'mac 版', 'spec_name_2': '远程', 'spec_value_2': '需要远程', 'price': '35.80', 'quantity': 0},
+            {'spec_name': '款式', 'spec_value': '单维', 'spec_name_2': '', 'spec_value_2': '', 'price': '15.80', 'quantity': 5},
+            {'spec_name': '款式', 'spec_value': '残缺', 'spec_name_2': '远程', 'spec_value_2': '', 'price': '1.00', 'quantity': 1},
+            {'spec_name': '', 'spec_value': '缺名', 'price': '1.00', 'quantity': 1},
+        ]
+        info = build_ai_item_info({
+            'item_title': 'Replay',
+            'item_price': '¥9.90',
+            'item_detail': '纯文本商品描述',
+            'is_multi_spec': 1,
+            'sku_specs_json': json.dumps(sku_specs, ensure_ascii=False),
+        })
+        self.assertEqual(len(info['sku_rows']), 3)
+        self.assertEqual(info['sku_rows'][0], {'spec': '款式: win 版 / 远程: 自行安装', 'price': '9.90', 'quantity': 10})
+        self.assertEqual(info['sku_rows'][1], {'spec': '款式: mac 版 / 远程: 需要远程', 'price': '35.80', 'quantity': 0})
+        self.assertEqual(info['sku_rows'][2], {'spec': '款式: 单维', 'price': '15.80', 'quantity': 5})
+        prompt = format_ai_item_context(info)
+        self.assertIn('款式: mac 版 / 远程: 需要远程：35.80元，库存0', prompt)
+        self.assertNotIn('残缺', prompt)
+        self.assertNotIn('缺名', prompt)
+
+    def test_sku_config_takes_priority_over_sku_specs_json(self):
+        config = {'sku_config': {'enabled': True, 'properties': [{'name': '版本'}], 'items': [
+            {'values': ['标准'], 'price': '12.30', 'quantity': 2},
+        ]}}
+        fallback = [{'spec_name': '版本', 'spec_value': '旧缓存', 'price': '99.00', 'quantity': 1}]
+        info = build_ai_item_info({
+            'item_detail': json.dumps(config),
+            'sku_specs_json': json.dumps(fallback),
+        })
+        self.assertEqual(info['sku_rows'], [{'spec': '版本: 标准', 'price': '12.30', 'quantity': 2}])
+
+    def test_malformed_sku_specs_json_is_ignored(self):
+        for raw_specs in ('{bad json', json.dumps({'not': 'a list'}), None, ''):
+            info = build_ai_item_info({'item_detail': '纯文本', 'sku_specs_json': raw_specs})
+            self.assertEqual(info['sku_rows'], [])
+
 
 if __name__ == '__main__':
     unittest.main()

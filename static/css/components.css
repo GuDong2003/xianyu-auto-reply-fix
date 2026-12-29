@@ -707,7 +707,10 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-enable-panel {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 6px;
 }
 
 #aiReplyConfigModal .ai-enable-switch {
@@ -1563,14 +1566,14 @@ textarea.form-control {
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
   padding: 12px;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border: 1px dashed var(--border-color);
   background: var(--surface-subtle, var(--card-bg));
 }
 
 #aiReplyConfigModal .ai-test-context-preview {
   padding: 10px 12px;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border: 1px solid var(--border-color);
   background: var(--surface-subtle, var(--card-bg));
   font-size: 0.84rem;
@@ -1601,10 +1604,10 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-test-context-details pre {
   padding: 8px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   border: 1px solid var(--border-color);
   background: var(--card-bg);
-  font-family: var(--font-mono);
+  font-family: var(--bs-font-monospace, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
   font-size: 0.78rem;
   line-height: 1.45;
   white-space: pre-wrap;
@@ -1617,7 +1620,7 @@ textarea.form-control {
   font-size: 0.8rem;
   line-height: 1.4;
   padding: 6px 10px;
-  border-radius: var(--radius-sm);
+  border-radius: 8px;
   border: 1px solid var(--border-color);
   background: var(--surface-subtle, var(--card-bg));
   color: var(--text-secondary);
@@ -1665,7 +1668,7 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-bargain-item-card {
   padding: 10px 12px;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border: 1px solid var(--border-color);
   background: var(--surface-subtle, var(--card-bg));
 }
@@ -1718,7 +1721,7 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-item-prompt-editor {
   padding: 12px;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border: 1px solid var(--border-color);
   background: var(--surface-subtle, var(--card-bg));
 }
@@ -1740,7 +1743,7 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-item-prompt-card {
   padding: 10px 12px;
-  border-radius: var(--radius-md);
+  border-radius: 10px;
   border: 1px solid var(--border-color);
   background: var(--card-bg);
 }

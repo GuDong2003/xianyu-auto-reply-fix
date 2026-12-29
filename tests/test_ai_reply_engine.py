@@ -438,6 +438,7 @@ class AIReplyEngineUnitTests(unittest.TestCase):
         user_prompt = messages[1]['content']
         self.assertIn('真实个人卖家', system_prompt)
         self.assertIn('15～60字', system_prompt)
+        self.assertIn('涉及规格报价、条件说明或规则边界时把关键点说清楚', system_prompt)
         self.assertIn('严禁使用Markdown', system_prompt)
         self.assertNotIn('专业', system_prompt)
         self.assertNotIn('我想要', user_prompt)
@@ -504,6 +505,8 @@ class AIReplyEngineUnitTests(unittest.TestCase):
             chat_id='chat-sys-2',
         )
         self.assertEqual(replace_msgs[0]['content'], '你只回复一句：该相机支持当面验货。')
+        self.assertNotIn('1-2句话', replace_msgs[1]['content'])
+        self.assertIn('严格按照系统提示词', replace_msgs[1]['content'])
 
         other_msgs = self.engine._build_messages(
             message='你好',

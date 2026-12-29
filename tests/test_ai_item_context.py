@@ -178,7 +178,8 @@ class AIItemContextTests(unittest.TestCase):
         self.assertNotIn('实拍图', ctx)
         info = build_ai_item_info({'item_title': '测试卡密', 'item_detail': '秒发'}, auto_reply_context=ctx)
         prompt = format_ai_item_context(info)
-        self.assertIn('商品自动回复参考内容', prompt)
+        self.assertIn('商品自动回复参考', prompt)
+        self.assertIn('指定商品自动回复内容', prompt)
         self.assertIn('24小时自动发货', prompt)
 
     def test_build_item_chat_history_context_denoises_redacts_and_prioritizes_manual(self):
@@ -241,16 +242,32 @@ class AIItemContextTests(unittest.TestCase):
         )
         cleaned = denoise_item_text(raw, max_len=800)
         self.assertIn('成色99新', cleaned)
+        self.assertIn('本交易仅支持邮寄', cleaned)
         self.assertIn('支持验货', cleaned)
         self.assertNotIn('<b>', cleaned)
         self.assertNotIn('https://', cleaned)
         self.assertNotIn('我想要', cleaned)
-        self.assertNotIn('仅支持邮寄', cleaned)
         self.assertNotIn('芝麻信用', cleaned)
         self.assertNotIn('#蓝牙耳机', cleaned)
         self.assertNotIn('========', cleaned)
         self.assertEqual(cleaned.count('支持验货'), 1)
         self.assertEqual(cleaned.count('成色99新'), 1)
+
+        # 卖家手写 ai_prompt 与自动回复上下文需保留教程/说明链接
+        kept_url = denoise_item_text('安装教程见 https://example.invalid/docs', max_len=800, strip_urls=False)
+        self.assertIn('https://example.invalid/docs', kept_url)
+        auto_ctx = format_item_auto_reply_context(
+            '教程地址 https://example.invalid/guide',
+            [{'keyword': '教程', 'reply': '请看 https://example.invalid/faq', 'type': 'text'}],
+        )
+        info_with_urls = build_ai_item_info(
+            {'item_title': '软件', 'item_detail': '纯文本', 'ai_prompt': '官网 https://example.invalid/home'},
+            auto_reply_context=auto_ctx,
+        )
+        rendered_ctx = format_ai_item_context(info_with_urls)
+        self.assertIn('https://example.invalid/home', rendered_ctx)
+        self.assertIn('https://example.invalid/guide', rendered_ctx)
+        self.assertIn('https://example.invalid/faq', rendered_ctx)
 
     def test_sanitize_chat_text_filters_composite_greetings_and_inline_placeholders(self):
         for greeting in ('你好，在吗？', '老板在吗', '请问在吗', '亲，还在吗', '嗯嗯好的谢谢', '你好呀[微笑]'):
@@ -288,6 +305,21 @@ class AIItemContextTests(unittest.TestCase):
         self.assertNotIn('科技园路88号', rendered)
         self.assertEqual(rendered.count('买家: 包邮吗'), 1)
 
+    def test_build_conversation_history_context_preserves_after_sales_and_card_questions(self):
+        history = [
+            {'role': 'user', 'content': '激活码怎么用？'},
+            {'role': 'assistant', 'content': '在设置页点兑换输入即可'},
+            {'role': 'user', 'content': '能发一下快递单号吗，或者怎么申请退款'},
+            {'role': 'user', 'content': '[我已拍下，待付款]'},
+            {'role': 'user', 'content': '广东省深圳市南山区科技园路88号'},
+        ]
+        rendered = build_conversation_history_context(history)
+        self.assertIn('买家: 激活码怎么用？', rendered)
+        self.assertIn('我: 在设置页点兑换输入即可', rendered)
+        self.assertIn('能发一下快递单号吗，或者怎么申请退款', rendered)
+        self.assertNotIn('我已拍下', rendered)
+        self.assertNotIn('科技园路88号', rendered)
+
     def test_sanitize_current_user_message_for_prompt_preserves_non_empty_fallback(self):
         self.assertEqual(sanitize_current_user_message_for_prompt('系统消息：包邮吗[微笑][图片]'), '包邮吗')
         self.assertEqual(sanitize_current_user_message_for_prompt('[图片]'), '[图片]')
@@ -308,6 +340,8 @@ class AIItemContextTests(unittest.TestCase):
         self.assertEqual(normalized['item-append'], {'prompt': '强调顺丰包邮', 'mode': 'append'})
         self.assertEqual(normalized['item-replace'], {'prompt': '你是摄影器材卖家，回复不超过20字', 'mode': 'replace'})
         self.assertEqual(normalized['item-short'], {'prompt': '仅支持同城自提', 'mode': 'append'})
+        # 不含 item_system_prompts 键的顶层自定义字段不应误识别为商品系统提示词
+        self.assertEqual(normalize_item_system_prompts({'refund': '自定义售后策略'}), {})
 
         self.assertEqual(
             resolve_item_system_prompt(raw_json, 'item-append'),
@@ -325,6 +359,46 @@ class AIItemContextTests(unittest.TestCase):
             resolve_item_system_prompt('', 'item-append'),
             {'enabled': False, 'item_id': 'item-append', 'prompt': '', 'mode': 'append'},
         )
+
+    def test_sku_specs_json_fallback_when_item_detail_is_plain_text(self):
+        sku_specs = [
+            {'spec_name': '款式', 'spec_value': 'win 版', 'spec_name_2': '远程', 'spec_value_2': '自行安装', 'price': '9.90', 'quantity': 10},
+            {'spec_name': '款式', 'spec_value': 'mac 版', 'spec_name_2': '远程', 'spec_value_2': '需要远程', 'price': '35.80', 'quantity': 0},
+            {'spec_name': '款式', 'spec_value': '单维', 'spec_name_2': '', 'spec_value_2': '', 'price': '15.80', 'quantity': 5},
+            {'spec_name': '款式', 'spec_value': '残缺', 'spec_name_2': '远程', 'spec_value_2': '', 'price': '1.00', 'quantity': 1},
+            {'spec_name': '', 'spec_value': '缺名', 'price': '1.00', 'quantity': 1},
+        ]
+        info = build_ai_item_info({
+            'item_title': 'Replay',
+            'item_price': '¥9.90',
+            'item_detail': '纯文本商品描述',
+            'is_multi_spec': 1,
+            'sku_specs_json': json.dumps(sku_specs, ensure_ascii=False),
+        })
+        self.assertEqual(len(info['sku_rows']), 3)
+        self.assertEqual(info['sku_rows'][0], {'spec': '款式: win 版 / 远程: 自行安装', 'price': '9.90', 'quantity': 10})
+        self.assertEqual(info['sku_rows'][1], {'spec': '款式: mac 版 / 远程: 需要远程', 'price': '35.80', 'quantity': 0})
+        self.assertEqual(info['sku_rows'][2], {'spec': '款式: 单维', 'price': '15.80', 'quantity': 5})
+        prompt = format_ai_item_context(info)
+        self.assertIn('款式: mac 版 / 远程: 需要远程：35.80元，库存0', prompt)
+        self.assertNotIn('残缺', prompt)
+        self.assertNotIn('缺名', prompt)
+
+    def test_sku_config_takes_priority_over_sku_specs_json(self):
+        config = {'sku_config': {'enabled': True, 'properties': [{'name': '版本'}], 'items': [
+            {'values': ['标准'], 'price': '12.30', 'quantity': 2},
+        ]}}
+        fallback = [{'spec_name': '版本', 'spec_value': '旧缓存', 'price': '99.00', 'quantity': 1}]
+        info = build_ai_item_info({
+            'item_detail': json.dumps(config),
+            'sku_specs_json': json.dumps(fallback),
+        })
+        self.assertEqual(info['sku_rows'], [{'spec': '版本: 标准', 'price': '12.30', 'quantity': 2}])
+
+    def test_malformed_sku_specs_json_is_ignored(self):
+        for raw_specs in ('{bad json', json.dumps({'not': 'a list'}), None, ''):
+            info = build_ai_item_info({'item_detail': '纯文本', 'sku_specs_json': raw_specs})
+            self.assertEqual(info['sku_rows'], [])
 
 
 if __name__ == '__main__':

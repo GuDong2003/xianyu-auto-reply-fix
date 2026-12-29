@@ -331,7 +331,6 @@ _KNOWN_MEDIA_PLACEHOLDER_RE = re.compile(
 _INLINE_PLACEHOLDER_RE = _KNOWN_MEDIA_PLACEHOLDER_RE
 _BOILERPLATE_PATTERNS = (
     re.compile(r'感兴趣的话点[“"\']?我想要[”"\']?(?:和我私聊吧?)?', re.IGNORECASE),
-    re.compile(r'本交易仅支持(?:自提|邮寄|当面交易)[。！!]*'),
     re.compile(r'(?:闲鱼)?信用极好[。！!]*'),
     re.compile(r'实人认证[。！!]*'),
     re.compile(r'芝麻信用[^\n。！!]{0,12}'),
@@ -384,13 +383,14 @@ def _is_pure_greeting_or_chitchat(text: str) -> bool:
     return not remainder
 
 
-def denoise_item_text(text: str, *, max_len: int = 800) -> str:
-    """清洗商品描述/说明中的 HTML、链接、平台套话、标签云、装饰线与重复行。"""
+def denoise_item_text(text: str, *, max_len: int = 800, strip_urls: bool = True) -> str:
+    """清洗商品描述/说明中的 HTML、平台套话、标签云、装饰线与重复行（可选去链接）。"""
     raw = str(text or '')
     if not raw.strip():
         return ''
     cleaned = _HTML_TAG_RE.sub(' ', raw)
-    cleaned = _URL_RE.sub(' ', cleaned)
+    if strip_urls:
+        cleaned = _URL_RE.sub(' ', cleaned)
     for pattern in _BOILERPLATE_PATTERNS:
         cleaned = pattern.sub('', cleaned)
 
@@ -428,9 +428,9 @@ def denoise_item_text(text: str, *, max_len: int = 800) -> str:
 
 
 def format_item_auto_reply_context(item_reply_content: str = '', item_keywords=None) -> str:
-    """将指定商品回复内容与商品专用文本关键词整理为去噪后的 AI 参考上下文。"""
+    """将指定商品回复内容与商品专用文本关键词整理为去噪后的 AI 参考上下文（保留卖家填写的链接）。"""
     sections = []
-    reply_text = denoise_item_text(str(item_reply_content or '').strip(), max_len=800)
+    reply_text = denoise_item_text(str(item_reply_content or '').strip(), max_len=800, strip_urls=False)
     if reply_text:
         sections.append(f'指定商品自动回复内容：\n{reply_text}')
 
@@ -442,8 +442,8 @@ def format_item_auto_reply_context(item_reply_content: str = '', item_keywords=N
             kw_type = str(kw.get('type') or 'text').strip().lower()
             if kw_type == 'image':
                 continue
-            word = re.sub(r'\s+', ' ', _URL_RE.sub(' ', _HTML_TAG_RE.sub(' ', str(kw.get('keyword') or '')))).strip()
-            reply = re.sub(r'\s+', ' ', _URL_RE.sub(' ', _HTML_TAG_RE.sub(' ', str(kw.get('reply') or '')))).strip()
+            word = re.sub(r'\s+', ' ', _HTML_TAG_RE.sub(' ', str(kw.get('keyword') or ''))).strip()
+            reply = re.sub(r'\s+', ' ', _HTML_TAG_RE.sub(' ', str(kw.get('reply') or ''))).strip()
             if not word or not reply:
                 continue
             if _is_pure_greeting_or_chitchat(reply):
@@ -478,6 +478,17 @@ _NOISE_SUBSTRINGS = (
     '卡密', '兑换码', '激活码', '提取码', 'pan.baidu.com', 'quark.cn',
     'alipan.com', 'aliyundrive.com', '运单号', '快递单号', '收货地址',
     '加我微信', '微信号', '加vx', '加v',
+)
+
+_CONVERSATION_SYSTEM_NOISE_SUBSTRINGS = (
+    '我已拍下', '待付款', '待发货', '等待卖家发货', '等待你发货', '确认收货',
+    '交易关闭', '快给ta一个评价', '不想宝贝被砍价', 'ai正在帮你回复',
+    '小心假客服骗钱', '蚂蚁森林能量', '曝光卡', '商品信息近期有过变更',
+    '工作台通知', '钱款已原路退返', '我已小刀', '已成功小刀',
+    '发来一条消息', '发来一条新消息', '我已付款', '快去发货', '卖家已发货',
+    '买家已签收', '系统消息', '温馨提示', '点击下方',
+    '卡片消息', '语音通话', '视频通话',
+    '等等，这个我需要看一看', '等等，这个问题我需要看看',
 )
 
 _IGNORED_REPLY_SOURCES = {'默认', '指定商品', '自动发货', '发货', '系统'}
@@ -519,13 +530,13 @@ def sanitize_chat_text_for_prompt(text: str) -> str:
 
 
 def sanitize_conversation_message_for_prompt(text: str, role: str = 'user', *, max_len: int = 160) -> str:
-    """清洗当前会话上下文消息：过滤系统噪音/卡片/地址、去占位符与 Markdown、隐私脱敏。"""
+    """清洗当前会话上下文消息：仅过滤平台系统卡片/占位符/纯地址行，保留买家正常售后与业务提问并脱敏隐私。"""
     _ = role
     raw = str(text or '').strip()
     if not raw:
         return ''
     raw_lower = raw.lower()
-    if any(token in raw_lower for token in _NOISE_SUBSTRINGS):
+    if any(token in raw_lower for token in _CONVERSATION_SYSTEM_NOISE_SUBSTRINGS):
         return ''
     if re.fullmatch(r'\[[^\]]{1,40}\]', raw):
         return ''
@@ -719,9 +730,45 @@ def build_item_chat_history_context(messages: list, *, max_pairs: int = 6, max_c
     return '\n'.join(selected_blocks)
 
 
+def extract_sku_specs_json_rows(value):
+    items = value
+    if isinstance(value, str):
+        try:
+            items = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+    if not isinstance(items, list):
+        return []
+    rows = []
+    for item in items[:50]:
+        if not isinstance(item, dict):
+            continue
+        pairs = []
+        n1 = str(item.get('spec_name') or '').strip()
+        v1 = str(item.get('spec_value') or '').strip()
+        if not n1 or not v1:
+            continue
+        pairs.append(f'{n1}: {v1}')
+        n2 = str(item.get('spec_name_2') or '').strip()
+        v2 = str(item.get('spec_value_2') or '').strip()
+        if n2 or v2:
+            if not n2 or not v2:
+                continue
+            pairs.append(f'{n2}: {v2}')
+        rows.append({
+            'spec': ' / '.join(pairs)[:300],
+            'price': _price(item.get('price')),
+            'quantity': _quantity(item.get('quantity')),
+        })
+    return rows
+
+
 def build_ai_item_info(raw, auto_reply_context='', item_chat_history_context=''):
     raw = raw or {}
     detail = raw.get('item_detail')
+    sku_rows = extract_sku_rows(detail)
+    if not sku_rows:
+        sku_rows = extract_sku_specs_json_rows(raw.get('sku_specs_json'))
     merged_auto_reply = str(auto_reply_context or raw.get('auto_reply_context') or '').strip()[:2500]
     merged_chat_history = str(item_chat_history_context or raw.get('item_chat_history_context') or '').strip()[:1500]
     return {
@@ -729,7 +776,7 @@ def build_ai_item_info(raw, auto_reply_context='', item_chat_history_context='')
         'price': raw.get('item_price') if raw.get('item_price') not in (None, '') else '未知',
         'desc': readable_description(detail, raw.get('item_description')),
         'ai_prompt': str(raw.get('ai_prompt') or '')[:4000],
-        'sku_rows': extract_sku_rows(detail),
+        'sku_rows': sku_rows,
         'is_multi_spec': bool(raw.get('is_multi_spec')),
         'auto_reply_context': merged_auto_reply,
         'item_chat_history_context': merged_chat_history,
@@ -744,17 +791,17 @@ def format_ai_item_context(info):
         f"商品描述: {desc_text}",
     ]
     if info.get('ai_prompt'):
-        prompt_text = denoise_item_text(str(info['ai_prompt']), max_len=1500)
+        prompt_text = denoise_item_text(str(info['ai_prompt']), max_len=1500, strip_urls=False)
         if prompt_text:
             lines.append(f"商品专属说明: {prompt_text}")
     if info.get('auto_reply_context'):
-        auto_text = denoise_item_text(str(info['auto_reply_context']), max_len=1200)
+        auto_text = denoise_item_text(str(info['auto_reply_context']), max_len=1200, strip_urls=False)
         if auto_text:
             lines.append(f"商品自动回复参考（仅供事实参考，请用自己简短口吻表达）：\n{auto_text}")
     rows = info.get('sku_rows') or []
     if rows:
         lines.append('已知规格资料（最近一次记录，不代表实时库存）：')
-        for row in rows[:30]:
+        for row in rows[:50]:
             price = f"{row['price']}元" if row.get('price') is not None else '价格未知'
             quantity = f"库存{row['quantity']}" if row.get('quantity') is not None else '库存未知'
             lines.append(f"- {row['spec']}：{price}，{quantity}")
@@ -770,12 +817,9 @@ def normalize_item_system_prompts(raw_custom_prompts) -> dict:
     if not parsed:
         return {}
     source = parsed.get('item_system_prompts')
-    if isinstance(source, dict):
-        raw_items = source
-    elif 'price' not in parsed and 'tech' not in parsed and 'default' not in parsed and 'item_system_prompts' not in parsed:
-        raw_items = parsed
-    else:
+    if not isinstance(source, dict):
         return {}
+    raw_items = source
 
     normalized = {}
     for raw_id, raw_entry in raw_items.items():

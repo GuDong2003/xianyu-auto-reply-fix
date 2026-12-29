@@ -690,7 +690,7 @@
                          data-bs-placement="top"
                          title="检测到手动发出消息后，自动回复暂停的时间长度（分钟）。设置为0表示不暂停。如果在暂停期间再次手动发出消息，会重新开始计时。"></i>
                     </th>
-                    <th style="width: 28%; min-width: 280px;">操作</th>
+                    <th style="width: 30%; min-width: 340px;">操作</th>
                   </tr>
                 </thead>
                 <tbody></tbody>
@@ -6032,14 +6032,14 @@
                       </select>
                       <select class="form-select form-select-sm" id="aiItemSystemPromptMode" onchange="syncCurrentItemSystemPromptDraft()">
                         <option value="append">追加到默认系统提示词（推荐）</option>
-                        <option value="replace">完全替换默认系统提示词</option>
+                        <option value="replace">完全替换默认系统提示词（覆盖默认风格与议价底线）</option>
                       </select>
                     </div>
                     <textarea class="form-control mt-2" id="aiItemSystemPromptText" rows="3" maxlength="4000"
                               placeholder="给当前选中商品单独配置系统提示词（留空则沿用账号默认系统提示词）。例如：本商品为二手设备，强调已检测正常，不支持大刀，回复控制在2句话内。"
                               oninput="syncCurrentItemSystemPromptDraft()"></textarea>
                     <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2">
-                      <small class="form-text text-muted mb-0">修改后可直接点击底部「测试AI回复」预览，点击右下角「保存配置」后线上生效。</small>
+                      <small class="form-text text-muted mb-0">商品管理页的「AI专属说明」用于补充商品事实，此处用于覆盖或强化该商品的回复规则/人设（选「完全替换」会跳过默认议价底线）。修改后可直接点击底部「测试AI回复」预览，保存配置后线上生效。</small>
                       <button type="button" class="btn btn-outline-danger btn-sm" id="aiItemSystemPromptClearBtn"
                               onclick="clearSelectedItemSystemPrompt()">清除该商品提示词</button>
                     </div>

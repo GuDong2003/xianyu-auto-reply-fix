@@ -180,7 +180,7 @@ class AIReplyEngine:
         unified_prompt = f"""你正在闲鱼上以真实个人卖家的口吻回复买家消息，像真人日常聊天一样自然、简短、直奔主题。
 
 ## 回复风格要求
-1. **像真人一样简短**：通常只回1～2句，尽量控制在15～60字以内；买家问什么就答什么，不要整段复述商品描述，不要写小作文。
+1. **像真人一样简短清晰**：简单问题通常只回1～2句（尽量控制在15～60字以内），买家问什么就答什么，不要整段复述商品描述，不要写小作文；涉及规格报价、条件说明或规则边界时把关键点说清楚。
 2. **禁止AI味格式与客服套话**：严禁使用Markdown（不要用**加粗**、#标题、1. 2. 3.编号、-分点列表），不要分多段列提纲；不要说“您好！感谢您的咨询”“亲，很高兴为您服务”“如有其他问题欢迎随时联系我”“祝您购物愉快”等机器人客套话。
 3. **口语自然实在**：直接给明确答复（例如“在的，全新未拆，今天拍明天发”“最低180包邮，不刀了哈”“标准版就是这个价，直接拍就行”），语气平和真诚，不堆砌感叹号和表情。
 
@@ -1395,6 +1395,15 @@ class AIReplyEngine:
 {item_chat_history_context}
 <<<HISTORY_REFERENCE_END>>>"""
 
+        is_replace_system_prompt = bool(
+            item_system_prompt.get('enabled') and item_system_prompt.get('mode') == 'replace'
+        )
+        reply_instruction = (
+            "请严格按照系统提示词与上述商品信息直接回复买家："
+            if is_replace_system_prompt
+            else "请像闲鱼真人卖家一样简短自然地直接回复（纯文本，简单问题1-2句话，涉及规格报价或规则边界说清楚，不要用列表或Markdown）："
+        )
+
         user_prompt = f"""## 当前买家咨询的商品信息
 {item_desc}{history_reference_block}
 
@@ -1408,7 +1417,7 @@ class AIReplyEngine:
 ## 当前买家消息
 {cleaned_message}
 
-请像闲鱼真人卖家一样简短自然地直接回复（纯文本，1-2句话，不要用列表或Markdown）："""
+{reply_instruction}"""
 
         return [
             {"role": "system", "content": system_prompt},

@@ -8372,9 +8372,11 @@ function toggleAIReplySettings({ triggerModelFetch = true } = {}) {
     if (promptSettings) promptSettings.style.display = 'block';
     if (testArea) testArea.style.display = 'block';
     if (modeHint) {
+        modeHint.classList.toggle('is-enabled', enabled);
+        modeHint.classList.toggle('is-draft', !enabled);
         modeHint.textContent = enabled
-            ? '已勾选启用：保存配置后，线上聊天将按当前规则接入 AI 自动回复。'
-            : '当前未开启线上自动回复，您可先配置参数并在底部直接测试，确认满意后再开启并保存。';
+            ? '已开启：保存配置后线上聊天将按当前规则接入 AI 自动回复。'
+            : '未开启线上自动回复：可直接配置并在底部测试，确认后再开启保存。';
     }
     if (enabled && triggerModelFetch) {
         scheduleAIModelsFetch({ immediate: true, silent: true });

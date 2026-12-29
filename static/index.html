@@ -5749,7 +5749,7 @@
           <form id="aiReplyConfigForm" class="ai-reply-form">
             <input type="hidden" id="aiConfigAccountId">
 
-            <div class="ai-modal-intro mb-3">
+            <div class="ai-modal-intro">
               <div class="ai-intro-icon"><i class="bi bi-stars"></i></div>
               <div class="ai-intro-content">
                 <div class="ai-intro-title">配置建议</div>
@@ -5758,7 +5758,7 @@
             </div>
 
             <!-- 基本设置 -->
-            <div class="card mb-3 ai-section-card ai-basic-card">
+            <div class="card ai-section-card ai-basic-card">
               <div class="card-header ai-section-header">
                 <div class="ai-section-title">
                   <h6 class="mb-0"><i class="bi bi-gear me-2"></i>基本设置</h6>
@@ -5767,13 +5767,14 @@
                 <span class="ai-section-tag">连接层</span>
               </div>
               <div class="card-body">
-                <div class="ai-basic-overview mb-3">
+                <div class="ai-basic-overview">
                   <div class="ai-account-panel">
-                    <label class="form-label mb-2">账号ID</label>
+                    <label class="form-label">账号ID</label>
                     <div class="ai-account-field">
                       <i class="bi bi-person-badge"></i>
                       <input type="text" class="form-control" id="aiConfigAccountIdDisplay" readonly>
                     </div>
+                    <small class="form-text text-muted d-block mt-2">当前连接参数与策略仅作用于此账号</small>
                   </div>
                   <div class="ai-enable-panel">
                     <div class="form-check form-switch ai-enable-switch">
@@ -5784,18 +5785,28 @@
                       </label>
                       <small class="form-text text-muted d-block">按指定商品、关键词、默认回复、AI回复的顺序匹配</small>
                     </div>
-                    <div id="aiEnableModeHint" class="ai-enable-hint mt-2">
-                      当前未开启线上自动回复，您可先配置参数并在底部直接测试，确认满意后再开启并保存。
+                    <div id="aiEnableModeHint" class="ai-enable-hint is-draft">
+                      未开启线上自动回复：可直接配置并在底部测试，确认后再开启保存。
                     </div>
                   </div>
                 </div>
 
                 <div id="aiReplySettings" class="ai-config-stack">
-                  <div class="ai-config-block">
-                    <div class="form-check mb-2"><input class="form-check-input" type="checkbox" id="aiManualPauseEnabled"><label class="form-check-label" for="aiManualPauseEnabled">人工回复后仅暂停AI，关键词和默认回复继续</label></div>
-                    <label class="form-label" for="aiManualPauseMinutes">AI暂停分钟数</label>
-                    <input class="form-control" type="number" id="aiManualPauseMinutes" min="1" max="1440" value="10">
-                    <small class="text-muted">按账号、买家和商品分别暂停，重启后仍有效。在线客服中可立即恢复；已有整体暂停和过滤规则仍生效。</small>
+                  <div class="ai-config-block ai-pause-block">
+                    <div class="ai-pause-row">
+                      <div class="form-check mb-0 ai-pause-check">
+                        <input class="form-check-input" type="checkbox" id="aiManualPauseEnabled">
+                        <label class="form-check-label fw-medium" for="aiManualPauseEnabled">人工回复后仅暂停AI，关键词和默认回复继续</label>
+                      </div>
+                      <div class="ai-pause-duration">
+                        <label class="form-label mb-0 text-nowrap" for="aiManualPauseMinutes">暂停时长</label>
+                        <div class="input-group input-group-sm ai-pause-input-group">
+                          <input class="form-control" type="number" id="aiManualPauseMinutes" min="1" max="1440" value="10">
+                          <span class="input-group-text">分钟</span>
+                        </div>
+                      </div>
+                    </div>
+                    <small class="text-muted d-block mt-2">按账号、买家和商品分别暂停，重启后仍有效；在线客服中可立即恢复，整体暂停和过滤规则不受影响。</small>
                   </div>
                   <div class="ai-config-block ai-preset-block">
                     <label class="form-label mb-1">API配置预设</label>
@@ -5877,7 +5888,7 @@
             </div>
 
             <!-- 议价设置 -->
-            <div class="card mb-3 ai-section-card" id="bargainSettings">
+            <div class="card ai-section-card" id="bargainSettings">
               <div class="card-header ai-section-header">
                 <div class="ai-section-title">
                   <h6 class="mb-0"><i class="bi bi-currency-dollar me-2"></i>议价设置</h6>
@@ -5886,9 +5897,12 @@
                 <span class="ai-section-tag">策略层</span>
               </div>
               <div class="card-body">
-                <div class="mb-3">
-                  <label for="aiBargainMode" class="form-label fw-semibold">商品议价范围</label>
-                  <select class="form-select" id="aiBargainMode" onchange="onBargainModeChange()">
+                <div class="ai-bargain-mode-bar">
+                  <div class="ai-bargain-mode-label">
+                    <label for="aiBargainMode" class="form-label mb-0">商品议价范围</label>
+                    <small class="form-text text-muted d-block">控制哪些商品允许 AI 参与议价</small>
+                  </div>
+                  <select class="form-select ai-bargain-mode-select" id="aiBargainMode" onchange="onBargainModeChange()">
                     <option value="all_except_disabled">默认全部商品可议价（可单独关闭指定商品）</option>
                     <option value="selected_only">仅选中的商品可议价（其余商品一口价）</option>
                     <option value="none">全部商品不支持议价（统一一口价）</option>
@@ -5924,7 +5938,7 @@
                   </div>
                 </div>
 
-                <div id="aiBargainItemsSection" class="ai-bargain-items-section mt-3">
+                <div id="aiBargainItemsSection" class="ai-bargain-items-section">
                   <div class="ai-bargain-toolbar">
                     <div class="ai-bargain-toolbar-left">
                       <input type="text" class="form-control form-control-sm" id="aiBargainItemSearch"
@@ -5942,7 +5956,7 @@
             </div>
 
             <!-- 提示词设置 -->
-            <div class="card mb-3 ai-section-card" id="promptSettings">
+            <div class="card ai-section-card" id="promptSettings">
               <div class="card-header ai-section-header">
                 <div class="ai-section-title">
                   <h6 class="mb-0"><i class="bi bi-chat-quote me-2"></i>提示词设置</h6>
@@ -5951,35 +5965,37 @@
                 <span class="ai-section-tag">语义层</span>
               </div>
               <div class="card-body">
-                <div class="ai-prompt-tip mb-3">
+                <div class="ai-prompt-tip">
                   <i class="bi bi-lightbulb me-2"></i>
                   留空使用系统默认提示词，填写后仅覆盖对应场景，不影响其它场景策略。
                 </div>
 
-                <div class="ai-autoreply-prompt-box mb-3">
-                  <div class="form-check form-switch mb-1">
-                    <input class="form-check-input" type="checkbox" id="aiUseAutoReplyAsPrompt"
-                           onchange="onTestItemSelectChange()">
-                    <label class="form-check-label fw-semibold" for="aiUseAutoReplyAsPrompt">
-                      将商品自动回复内容作为 AI 提示词
-                    </label>
+                <div class="ai-context-toggles-grid">
+                  <div class="ai-autoreply-prompt-box">
+                    <div class="form-check form-switch ai-toggle-switch mb-1">
+                      <input class="form-check-input" type="checkbox" id="aiUseAutoReplyAsPrompt"
+                             onchange="onTestItemSelectChange()">
+                      <label class="form-check-label fw-semibold" for="aiUseAutoReplyAsPrompt">
+                        商品自动回复作为 AI 提示词
+                      </label>
+                    </div>
+                    <small class="form-text text-muted d-block">
+                      将「指定商品回复」与「商品专用关键词」带入 AI 参考；专用关键词仍优先静态命中，仅未命中时给 AI 参考，AI 失败回退原指定回复。
+                    </small>
                   </div>
-                  <small class="form-text text-muted d-block">
-                    开启后，对已配置「指定商品回复」或「商品专用关键词」的商品，AI 会自动带上这些内容作为回复依据，结合买家提问自然回复（注：商品专用关键词仍优先静态命中，仅未命中关键词时作为 AI 参考；AI 生成失败时仍回退原指定商品回复）。
-                  </small>
-                </div>
 
-                <div class="ai-autoreply-prompt-box mb-3">
-                  <div class="form-check form-switch mb-1">
-                    <input class="form-check-input" type="checkbox" id="aiUseItemChatHistoryAsPrompt"
-                           onchange="onTestItemSelectChange()">
-                    <label class="form-check-label fw-semibold" for="aiUseItemChatHistoryAsPrompt">
-                      将同商品历史聊天记录去噪后作为受控参考上下文（默认关闭）
-                    </label>
+                  <div class="ai-autoreply-prompt-box">
+                    <div class="form-check form-switch ai-toggle-switch mb-1">
+                      <input class="form-check-input" type="checkbox" id="aiUseItemChatHistoryAsPrompt"
+                             onchange="onTestItemSelectChange()">
+                      <label class="form-check-label fw-semibold" for="aiUseItemChatHistoryAsPrompt">
+                        同商品历史问答作为受控参考（默认关闭）
+                      </label>
+                    </div>
+                    <small class="form-text text-muted d-block">
+                      提取同商品过往有效问答（已去噪脱敏）放入用户消息受控参考块，非系统指令；历史人工回复可能含老客特价，请谨慎开启。
+                    </small>
                   </div>
-                  <small class="form-text text-muted d-block">
-                    默认关闭。开启后，AI 会提取同一商品过往买家的有效问答与卖家真实答复（自动过滤寒暄、系统消息、卡密发货并脱敏隐私）放入用户消息的受控参考块中（非系统指令）。请谨慎开启：历史人工回复可能包含对个别老客的特批低价或一次性承诺，仍需以当前商品信息与议价边界为准。
-                  </small>
                 </div>
 
                 <div class="ai-prompt-grid">
@@ -6014,14 +6030,14 @@
                   </div>
                 </div>
 
-                <div id="aiItemSystemPromptsSection" class="ai-item-system-prompts-section mt-3">
+                <div id="aiItemSystemPromptsSection" class="ai-item-system-prompts-section">
                   <div class="ai-bargain-toolbar">
                     <div class="ai-bargain-toolbar-left">
-                      <label class="form-label fw-semibold mb-0 text-nowrap">指定商品系统提示词</label>
+                      <label class="form-label mb-0 text-nowrap">指定商品系统提示词</label>
                       <span id="aiItemSystemPromptCount" class="text-muted small text-nowrap"></span>
                     </div>
                     <div class="ai-bargain-toolbar-actions">
-                      <input type="text" class="form-control form-control-sm" id="aiItemSystemPromptSearch"
+                      <input type="text" class="form-control form-control-sm ai-item-prompt-search" id="aiItemSystemPromptSearch"
                              placeholder="搜索商品标题或ID..." oninput="renderAIItemSystemPrompts()">
                     </div>
                   </div>
@@ -6038,9 +6054,9 @@
                     <textarea class="form-control mt-2" id="aiItemSystemPromptText" rows="3" maxlength="4000"
                               placeholder="给当前选中商品单独配置系统提示词（留空则沿用账号默认系统提示词）。例如：本商品为二手设备，强调已检测正常，不支持大刀，回复控制在2句话内。"
                               oninput="syncCurrentItemSystemPromptDraft()"></textarea>
-                    <div class="d-flex flex-wrap align-items-center justify-content-between gap-2 mt-2">
+                    <div class="ai-item-prompt-editor-footer mt-2">
                       <small class="form-text text-muted mb-0">商品管理页的「AI专属说明」用于补充商品事实，此处用于覆盖或强化该商品的回复规则/人设（选「完全替换」会跳过默认议价底线）。修改后可直接点击底部「测试AI回复」预览，保存配置后线上生效。</small>
-                      <button type="button" class="btn btn-outline-danger btn-sm" id="aiItemSystemPromptClearBtn"
+                      <button type="button" class="btn btn-outline-danger btn-sm text-nowrap" id="aiItemSystemPromptClearBtn"
                               onclick="clearSelectedItemSystemPrompt()">清除该商品提示词</button>
                     </div>
                   </div>
@@ -6103,14 +6119,14 @@
                   </div>
                 </div>
 
-                <div class="ai-test-actions mt-3">
+                <div class="ai-test-actions">
                   <button type="button" class="btn btn-outline-primary ai-test-btn" onclick="testAIReply()">
                     <i class="bi bi-play me-1"></i>测试AI回复
                   </button>
-                  <small class="form-text text-muted">直接使用当前弹窗中的配置（无需先保存或开启线上开关，不会自动保存）发起测试</small>
+                  <small class="form-text text-muted mb-0">直接使用当前弹窗中的配置（无需先保存或开启线上开关，不会自动保存）发起测试</small>
                 </div>
 
-                <div id="testResult" class="ai-test-result mt-3" style="display: none;">
+                <div id="testResult" class="ai-test-result" style="display: none;">
                   <div id="testResultAlert" class="alert alert-info mb-0">
                     <div class="fw-semibold mb-2"><i class="bi bi-chat-left-quote me-1"></i>AI回复结果</div>
                     <div id="testReplyContent"></div>

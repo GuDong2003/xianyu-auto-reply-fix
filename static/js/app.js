@@ -7163,6 +7163,9 @@ async function clearDefaultReplyRecords(accountId) {
 // ==================== AI回复配置相关函数 ====================
 let aiConfigLoadVersion = 0;
 let _aiConfigInitialSnapshot = '';
+let aiTestItemsMap = new Map();
+let aiBargainConfigState = { mode: 'all_except_disabled', items: {} };
+let aiItemSystemPromptsState = {};
 let _aiModelsFetchTimer = null;
 let _aiModelsFetchToken = 0;
 let _aiModelsFetchController = null;
@@ -7174,6 +7177,637 @@ let _aiModelsModalCleanupBound = false;
 function _parseSafeInt(value, fallback) {
     const parsed = parseInt(value, 10);
     return Number.isFinite(parsed) ? parsed : fallback;
+}
+
+function parseBargainConfigState(raw) {
+    const fallback = { mode: 'all_except_disabled', items: {} };
+    if (!raw) return fallback;
+    let parsed = raw;
+    if (typeof raw === 'string') {
+        try {
+            parsed = JSON.parse(raw);
+        } catch (e) {
+            return fallback;
+        }
+    }
+    if (!parsed || typeof parsed !== 'object') return fallback;
+    const mode = ['selected_only', 'all_except_disabled', 'none'].includes(parsed.mode)
+        ? parsed.mode
+        : 'all_except_disabled';
+    const items = parsed.items && typeof parsed.items === 'object' ? { ...parsed.items } : {};
+    return { mode, items };
+}
+
+function isItemBargainAllowed(itemId, state = aiBargainConfigState) {
+    const mode = (state && state.mode) || 'all_except_disabled';
+    if (mode === 'none') return false;
+    const cfg = (state && state.items && state.items[itemId]) || {};
+    if (mode === 'selected_only') {
+        return cfg.allow_bargain === true;
+    }
+    return cfg.allow_bargain === undefined ? true : Boolean(cfg.allow_bargain);
+}
+
+function buildEffectiveBargainPolicySummary(itemId, itemPrice) {
+    const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+    if (!allowed) {
+        return '不支持议价（一口价）';
+    }
+    const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+    const defaultPct = parseInt(document.getElementById('maxDiscountPercent')?.value, 10);
+    const defaultAmt = parseFloat(document.getElementById('maxDiscountAmount')?.value);
+    const defaultRounds = parseInt(document.getElementById('maxBargainRounds')?.value, 10);
+    const pct = Number.isFinite(cfg.max_discount_percent) ? cfg.max_discount_percent : (Number.isFinite(defaultPct) ? defaultPct : 10);
+    const amt = Number.isFinite(cfg.max_discount_amount) ? cfg.max_discount_amount : (Number.isFinite(defaultAmt) ? defaultAmt : 100);
+    const rounds = Number.isFinite(cfg.max_bargain_rounds) ? cfg.max_bargain_rounds : (Number.isFinite(defaultRounds) ? defaultRounds : 3);
+    const parts = [];
+    if (Number.isFinite(cfg.min_price)) {
+        const numericPrice = itemPrice !== undefined && itemPrice !== null ? parseFloat(String(itemPrice).replace(/[^\d.]/g, '')) : NaN;
+        if (Number.isFinite(numericPrice) && numericPrice >= cfg.min_price) {
+            parts.push(`议价区间 ${cfg.min_price} ~ ${numericPrice} 元`);
+        } else {
+            parts.push(`最低底价 ${cfg.min_price} 元`);
+        }
+    }
+    parts.push(`最多 ${rounds} 轮`);
+    parts.push(`最大优惠 ${pct}% 或 ${amt} 元`);
+    return `允许议价（${parts.join('，')}）`;
+}
+
+function onBargainModeChange() {
+    const modeSelect = document.getElementById('aiBargainMode');
+    const mode = modeSelect ? modeSelect.value : 'all_except_disabled';
+    aiBargainConfigState.mode = ['selected_only', 'all_except_disabled', 'none'].includes(mode)
+        ? mode
+        : 'all_except_disabled';
+
+    const defaultGrid = document.getElementById('aiDefaultBargainGrid');
+    const itemsSection = document.getElementById('aiBargainItemsSection');
+    if (defaultGrid) defaultGrid.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'grid';
+    if (itemsSection) itemsSection.style.display = aiBargainConfigState.mode === 'none' ? 'none' : 'block';
+
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function setAllItemsBargain(allow) {
+    if (!aiBargainConfigState.items || typeof aiBargainConfigState.items !== 'object') {
+        aiBargainConfigState.items = {};
+    }
+    aiTestItemsMap.forEach((_, itemId) => {
+        const existing = aiBargainConfigState.items[itemId] || {};
+        aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: Boolean(allow) };
+    });
+    renderAIBargainItems();
+    onTestItemSelectChange();
+}
+
+function renderAIBargainItems() {
+    const listEl = document.getElementById('aiBargainItemList');
+    const summaryEl = document.getElementById('aiBargainSummary');
+    const searchEl = document.getElementById('aiBargainItemSearch');
+    if (!listEl) return;
+
+    listEl.innerHTML = '';
+    const allItems = Array.from(aiTestItemsMap.values());
+    const allowedCount = allItems.filter(it => isItemBargainAllowed(String(it.item_id), aiBargainConfigState)).length;
+    if (summaryEl) {
+        summaryEl.textContent = allItems.length > 0
+            ? `可议价 ${allowedCount} / ${allItems.length} 件`
+            : '暂无已同步商品';
+    }
+
+    if (allItems.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '当前账号暂无已同步商品，请先在「商品管理」同步商品，或直接使用上方默认议价参数。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    const keyword = (searchEl ? searchEl.value : '').trim().toLowerCase();
+    const filtered = allItems.filter(it => {
+        if (!keyword) return true;
+        const title = String(it.item_title || '').toLowerCase();
+        const id = String(it.item_id || '').toLowerCase();
+        return title.includes(keyword) || id.includes(keyword);
+    });
+
+    if (filtered.length === 0) {
+        const emptyEl = document.createElement('div');
+        emptyEl.className = 'text-muted small py-2';
+        emptyEl.textContent = '未匹配到符合条件的商品。';
+        listEl.appendChild(emptyEl);
+        return;
+    }
+
+    filtered.forEach(item => {
+        const itemId = String(item.item_id);
+        const allowed = isItemBargainAllowed(itemId, aiBargainConfigState);
+        const cfg = (aiBargainConfigState.items && aiBargainConfigState.items[itemId]) || {};
+
+        const card = document.createElement('div');
+        card.className = 'ai-bargain-item-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = item.item_title || '未命名商品';
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        const priceLabel = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+            ? `标价 ${String(item.item_price).trim()}`
+            : '标价未知';
+        metaEl.textContent = `ID: ${itemId} · ${priceLabel}`;
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const switchWrap = document.createElement('div');
+        switchWrap.className = 'form-check form-switch mb-0 text-nowrap';
+        const checkbox = document.createElement('input');
+        checkbox.type = 'checkbox';
+        checkbox.className = 'form-check-input';
+        checkbox.checked = allowed;
+        const switchId = `bargainSwitch_${itemId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+        checkbox.id = switchId;
+
+        const switchLabel = document.createElement('label');
+        switchLabel.className = 'form-check-label small';
+        switchLabel.htmlFor = switchId;
+        switchLabel.textContent = allowed ? '允许议价' : '不议价';
+
+        checkbox.addEventListener('change', () => {
+            const existing = aiBargainConfigState.items[itemId] || {};
+            aiBargainConfigState.items[itemId] = { ...existing, allow_bargain: checkbox.checked };
+            renderAIBargainItems();
+            onTestItemSelectChange();
+        });
+
+        switchWrap.appendChild(checkbox);
+        switchWrap.appendChild(switchLabel);
+        header.appendChild(info);
+        header.appendChild(switchWrap);
+        card.appendChild(header);
+
+        if (allowed) {
+            const rangeGrid = document.createElement('div');
+            rangeGrid.className = 'ai-bargain-item-range-grid';
+
+            const fields = [
+                { key: 'min_price', label: '最低底价(元)', placeholder: '不设限', step: '0.01', min: '0' },
+                { key: 'max_discount_percent', label: '最大优惠(%)', placeholder: '沿用默认', step: '1', min: '0', max: '100' },
+                { key: 'max_discount_amount', label: '最大优惠(元)', placeholder: '沿用默认', step: '0.01', min: '0' },
+                { key: 'max_bargain_rounds', label: '最大轮数', placeholder: '沿用默认', step: '1', min: '1', max: '20' },
+            ];
+
+            fields.forEach(def => {
+                const fieldWrap = document.createElement('div');
+                fieldWrap.className = 'ai-bargain-range-field';
+                const lbl = document.createElement('label');
+                lbl.textContent = def.label;
+                const inp = document.createElement('input');
+                inp.type = 'number';
+                inp.className = 'form-control form-control-sm';
+                inp.placeholder = def.placeholder;
+                inp.step = def.step;
+                inp.min = def.min;
+                if (def.max) inp.max = def.max;
+                if (cfg[def.key] !== undefined && cfg[def.key] !== null) {
+                    inp.value = String(cfg[def.key]);
+                }
+                inp.addEventListener('input', () => {
+                    const existing = aiBargainConfigState.items[itemId] || { allow_bargain: true };
+                    const valStr = inp.value.trim();
+                    if (valStr === '') {
+                        delete existing[def.key];
+                    } else {
+                        const num = Number(valStr);
+                        if (Number.isFinite(num) && num >= Number(def.min)) {
+                            existing[def.key] = def.step === '1' ? parseInt(valStr, 10) : num;
+                        }
+                    }
+                    aiBargainConfigState.items[itemId] = existing;
+                    onTestItemSelectChange();
+                });
+                fieldWrap.appendChild(lbl);
+                fieldWrap.appendChild(inp);
+                rangeGrid.appendChild(fieldWrap);
+            });
+            card.appendChild(rangeGrid);
+        }
+
+        listEl.appendChild(card);
+    });
+}
+
+function parseItemSystemPromptsState(rawPromptsObj) {
+    const result = {};
+    const source = rawPromptsObj && typeof rawPromptsObj === 'object' ? rawPromptsObj.item_system_prompts : null;
+    if (!source || typeof source !== 'object') return result;
+    Object.entries(source).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId) return;
+        if (typeof entry === 'string') {
+            const prompt = entry.trim().slice(0, 4000);
+            if (prompt) result[itemId] = { prompt, mode: 'append' };
+        } else if (entry && typeof entry === 'object') {
+            const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+            const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+            if (prompt) result[itemId] = { prompt, mode };
+        }
+    });
+    return result;
+}
+
+function _getNormalizedItemSystemPrompts() {
+    const normalized = {};
+    Object.entries(aiItemSystemPromptsState || {}).forEach(([rawId, entry]) => {
+        const itemId = String(rawId || '').trim();
+        if (!itemId || !entry || typeof entry !== 'object') return;
+        const prompt = String(entry.prompt || '').trim().slice(0, 4000);
+        if (!prompt) return;
+        const mode = String(entry.mode || '').trim().toLowerCase() === 'replace' ? 'replace' : 'append';
+        normalized[itemId] = { prompt, mode };
+    });
+    return normalized;
+}
+
+function onItemSystemPromptSelectChange() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    const hasItem = Boolean(itemId);
+    textarea.disabled = !hasItem;
+    modeSelect.disabled = !hasItem;
+    const entry = hasItem ? aiItemSystemPromptsState[itemId] : null;
+    modeSelect.value = entry && entry.mode === 'replace' ? 'replace' : 'append';
+    textarea.value = entry && typeof entry.prompt === 'string' ? entry.prompt : '';
+    if (clearBtn) clearBtn.disabled = !hasItem || !entry;
+}
+
+function syncCurrentItemSystemPromptDraft() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const modeSelect = document.getElementById('aiItemSystemPromptMode');
+    const textarea = document.getElementById('aiItemSystemPromptText');
+    if (!select || !modeSelect || !textarea) return;
+
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    const prompt = String(textarea.value || '').trim().slice(0, 4000);
+    const mode = modeSelect.value === 'replace' ? 'replace' : 'append';
+    if (prompt) {
+        aiItemSystemPromptsState[itemId] = { prompt, mode };
+    } else {
+        delete aiItemSystemPromptsState[itemId];
+    }
+    const clearBtn = document.getElementById('aiItemSystemPromptClearBtn');
+    if (clearBtn) clearBtn.disabled = !aiItemSystemPromptsState[itemId];
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function clearSelectedItemSystemPrompt() {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (!select) return;
+    const itemId = String(select.value || '').trim();
+    if (!itemId) return;
+    delete aiItemSystemPromptsState[itemId];
+    onItemSystemPromptSelectChange();
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function removeItemSystemPrompt(itemId) {
+    const normalizedId = String(itemId || '').trim();
+    if (!normalizedId) return;
+    delete aiItemSystemPromptsState[normalizedId];
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    if (select && String(select.value || '').trim() === normalizedId) {
+        onItemSystemPromptSelectChange();
+    }
+    renderAIItemSystemPrompts({ skipSelectRebuild: true });
+    onTestItemSelectChange();
+}
+
+function renderAIItemSystemPrompts({ skipSelectRebuild = false } = {}) {
+    const select = document.getElementById('aiItemSystemPromptSelect');
+    const countEl = document.getElementById('aiItemSystemPromptCount');
+    const listEl = document.getElementById('aiItemSystemPromptList');
+    const searchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (!listEl) return;
+
+    const normalized = _getNormalizedItemSystemPrompts();
+    aiItemSystemPromptsState = normalized;
+    const configuredIds = Object.keys(normalized);
+    if (countEl) {
+        countEl.textContent = configuredIds.length > 0 ? `已配置 ${configuredIds.length} 个商品` : '尚未配置';
+    }
+
+    const query = String(searchInput?.value || '').trim().toLowerCase();
+    const itemEntries = [];
+    const seenIds = new Set();
+    aiTestItemsMap.forEach((item, id) => {
+        seenIds.add(id);
+        itemEntries.push({ item_id: id, item_title: item.item_title || '未命名商品', item_price: item.item_price });
+    });
+    configuredIds.forEach(id => {
+        if (!seenIds.has(id)) {
+            itemEntries.push({ item_id: id, item_title: `商品 ${id}（未在当前列表）`, item_price: '' });
+        }
+    });
+
+    if (select && !skipSelectRebuild) {
+        const previous = String(select.value || '').trim();
+        select.innerHTML = '';
+        const placeholder = document.createElement('option');
+        placeholder.value = '';
+        placeholder.textContent = itemEntries.length > 0 ? '-- 选择要配置的商品 --' : '当前账号暂无可选商品';
+        select.appendChild(placeholder);
+
+        itemEntries.forEach(entry => {
+            const option = document.createElement('option');
+            option.value = entry.item_id;
+            const mark = normalized[entry.item_id] ? '[已配] ' : '';
+            option.textContent = `${mark}${entry.item_title} (${entry.item_id})`;
+            select.appendChild(option);
+        });
+
+        if (previous && itemEntries.some(e => e.item_id === previous)) {
+            select.value = previous;
+        } else if (configuredIds.length > 0) {
+            select.value = configuredIds[0];
+        } else if (itemEntries.length > 0) {
+            select.value = itemEntries[0].item_id;
+        } else {
+            select.value = '';
+        }
+        onItemSystemPromptSelectChange();
+    } else if (select) {
+        Array.from(select.options).forEach(opt => {
+            if (!opt.value) return;
+            const matched = itemEntries.find(e => e.item_id === opt.value);
+            if (!matched) return;
+            const mark = normalized[opt.value] ? '[已配] ' : '';
+            opt.textContent = `${mark}${matched.item_title} (${opt.value})`;
+        });
+    }
+
+    listEl.innerHTML = '';
+    const filteredIds = configuredIds.filter(id => {
+        if (!query) return true;
+        const item = aiTestItemsMap.get(id);
+        const title = String((item && item.item_title) || '').toLowerCase();
+        return id.toLowerCase().includes(query) || title.includes(query);
+    });
+
+    if (filteredIds.length === 0) {
+        const empty = document.createElement('div');
+        empty.className = 'text-muted small py-1';
+        empty.textContent = configuredIds.length === 0
+            ? '暂未为任何商品配置专属系统提示词；可在上方下拉框选择商品后填写。'
+            : '没有匹配筛选条件的已配置商品。';
+        listEl.appendChild(empty);
+        return;
+    }
+
+    filteredIds.forEach(id => {
+        const cfg = normalized[id];
+        const item = aiTestItemsMap.get(id);
+        const title = (item && item.item_title) || `商品 ${id}`;
+
+        const card = document.createElement('div');
+        card.className = 'ai-item-prompt-card';
+
+        const header = document.createElement('div');
+        header.className = 'ai-bargain-item-header';
+
+        const info = document.createElement('div');
+        info.className = 'ai-bargain-item-info';
+
+        const titleEl = document.createElement('div');
+        titleEl.className = 'ai-bargain-item-title';
+        titleEl.textContent = title;
+
+        const metaEl = document.createElement('div');
+        metaEl.className = 'ai-bargain-item-meta';
+        metaEl.textContent = `ID: ${id} · `;
+
+        const badge = document.createElement('span');
+        badge.className = cfg.mode === 'replace' ? 'badge bg-warning text-dark' : 'badge bg-primary';
+        badge.textContent = cfg.mode === 'replace' ? '完全替换' : '追加模式';
+        metaEl.appendChild(badge);
+
+        info.appendChild(titleEl);
+        info.appendChild(metaEl);
+
+        const actions = document.createElement('div');
+        actions.className = 'd-flex gap-1';
+
+        const editBtn = document.createElement('button');
+        editBtn.type = 'button';
+        editBtn.className = 'btn btn-outline-primary btn-sm';
+        editBtn.textContent = '编辑';
+        editBtn.addEventListener('click', () => {
+            if (!select) return;
+            select.value = id;
+            onItemSystemPromptSelectChange();
+            const textarea = document.getElementById('aiItemSystemPromptText');
+            if (textarea) textarea.focus();
+        });
+
+        const delBtn = document.createElement('button');
+        delBtn.type = 'button';
+        delBtn.className = 'btn btn-outline-danger btn-sm';
+        delBtn.textContent = '移除';
+        delBtn.addEventListener('click', () => removeItemSystemPrompt(id));
+
+        actions.appendChild(editBtn);
+        actions.appendChild(delBtn);
+
+        header.appendChild(info);
+        header.appendChild(actions);
+
+        const snippet = document.createElement('div');
+        snippet.className = 'ai-item-prompt-snippet mt-1';
+        snippet.textContent = cfg.prompt.length > 160 ? `${cfg.prompt.slice(0, 160)}...` : cfg.prompt;
+
+        card.appendChild(header);
+        card.appendChild(snippet);
+        listEl.appendChild(card);
+    });
+}
+
+function extractReadableItemDescForPreview(item) {
+    if (!item || typeof item !== 'object') return '';
+    const explicitDesc = typeof item.item_description === 'string' ? item.item_description.trim() : '';
+    if (explicitDesc) return explicitDesc;
+
+    const rawDetail = item.item_detail;
+    if (typeof rawDetail !== 'string' || !rawDetail.trim()) return '';
+    const trimmed = rawDetail.trim();
+    if (!trimmed.startsWith('{') && !trimmed.startsWith('[')) {
+        return trimmed;
+    }
+    try {
+        const parsed = JSON.parse(trimmed);
+        if (parsed && typeof parsed === 'object') {
+            for (const key of ['description', 'desc', 'item_description', 'itemDesc', 'content', 'detail']) {
+                const candidate = parsed[key];
+                if (typeof candidate === 'string' && candidate.trim() && !candidate.trim().startsWith('{') && !candidate.trim().startsWith('[')) {
+                    return candidate.trim();
+                }
+            }
+            const itemDO = parsed.itemDO || (parsed.data && parsed.data.itemDO);
+            if (itemDO && typeof itemDO === 'object') {
+                for (const key of ['desc', 'description', 'itemDesc', 'content']) {
+                    const candidate = itemDO[key];
+                    if (typeof candidate === 'string' && candidate.trim() && !candidate.trim().startsWith('{') && !candidate.trim().startsWith('[')) {
+                        return candidate.trim();
+                    }
+                }
+            }
+        }
+    } catch (e) {
+        return '';
+    }
+    return '';
+}
+
+function onTestItemSelectChange() {
+    const select = document.getElementById('testItemSelect');
+    const previewEl = document.getElementById('testItemContextPreview');
+    const customFieldsEl = document.getElementById('testCustomItemFields');
+    if (!select || !previewEl || !customFieldsEl) return;
+
+    const selectedId = select.value;
+    if (!selectedId || selectedId === '__custom__') {
+        previewEl.style.display = 'none';
+        previewEl.innerHTML = '';
+        customFieldsEl.style.display = 'grid';
+        return;
+    }
+
+    customFieldsEl.style.display = 'none';
+    const item = aiTestItemsMap.get(selectedId);
+    if (!item) {
+        previewEl.style.display = 'none';
+        previewEl.innerHTML = '';
+        return;
+    }
+
+    const title = item.item_title || '未命名商品';
+    const price = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+        ? String(item.item_price).trim()
+        : '未知';
+    const desc = extractReadableItemDescForPreview(item);
+    const aiPrompt = typeof item.ai_prompt === 'string' ? item.ai_prompt.trim() : '';
+    const isMultiSpec = Boolean(item.is_multi_spec);
+    const bargainSummary = buildEffectiveBargainPolicySummary(selectedId, item.item_price);
+    const useAutoReplyAsPrompt = Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked);
+    const useItemChatHistoryAsPrompt = Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked);
+    const itemReplyPreview = typeof item.item_reply_preview === 'string' ? item.item_reply_preview.trim() : '';
+    const chatHistoryCount = Number(item.chat_history_count || 0);
+
+    let html = `<div class="ai-test-context-preview-meta">`;
+    html += `<span>商品：${escapeHtml(title)}</span>`;
+    html += `<span>参考价：${escapeHtml(price)}</span>`;
+    if (isMultiSpec) {
+        html += `<span class="badge bg-secondary">多规格</span>`;
+    }
+    if (item.has_item_reply) {
+        html += `<span class="badge bg-info text-dark">已设商品自动回复</span>`;
+    }
+    const itemSysPrompt = aiItemSystemPromptsState && aiItemSystemPromptsState[selectedId];
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        html += `<span class="badge bg-primary">已设专属系统提示词</span>`;
+    }
+    if (chatHistoryCount > 0) {
+        html += `<span class="badge bg-light text-dark border">历史聊天 ${chatHistoryCount} 条</span>`;
+    }
+    html += `</div>`;
+
+    if (desc) {
+        const shortDesc = desc.length > 400 ? `${desc.slice(0, 400)}...` : desc;
+        html += `<div class="ai-test-context-preview-body">描述：${escapeHtml(shortDesc)}</div>`;
+    } else {
+        html += `<div class="text-warning small">该商品当前暂无可读描述（可能是同步后未抓取详情），建议在“商品管理”中同步或编辑商品详情/AI专属说明。</div>`;
+    }
+
+    if (aiPrompt) {
+        const shortPrompt = aiPrompt.length > 250 ? `${aiPrompt.slice(0, 250)}...` : aiPrompt;
+        html += `<div class="ai-test-context-preview-body mt-1">AI专属说明：${escapeHtml(shortPrompt)}</div>`;
+    }
+    if (itemSysPrompt && itemSysPrompt.prompt) {
+        const modeText = itemSysPrompt.mode === 'replace' ? '替换' : '追加';
+        const shortSys = itemSysPrompt.prompt.length > 220 ? `${itemSysPrompt.prompt.slice(0, 220)}...` : itemSysPrompt.prompt;
+        html += `<div class="ai-test-context-preview-body mt-1">指定商品系统提示词（${modeText}）：${escapeHtml(shortSys)}</div>`;
+    }
+
+    html += `<div class="ai-test-context-preview-body mt-1">议价策略：${escapeHtml(bargainSummary)}</div>`;
+    if (useAutoReplyAsPrompt && itemReplyPreview) {
+        const shortReply = itemReplyPreview.length > 200 ? `${itemReplyPreview.slice(0, 200)}...` : itemReplyPreview;
+        html += `<div class="ai-test-context-preview-body mt-1">自动回复提示词参考：${escapeHtml(shortReply)}</div>`;
+    }
+    if (useItemChatHistoryAsPrompt && chatHistoryCount > 0) {
+        html += `<div class="ai-test-context-preview-body mt-1">历史问答参考：测试与正式回复时将自动去噪提取该商品历史问答作为受控参考上下文附带（非系统指令）</div>`;
+    }
+
+    previewEl.innerHTML = html;
+    previewEl.style.display = 'block';
+}
+
+async function loadAITestItems(accountId, loadVersion) {
+    const select = document.getElementById('testItemSelect');
+    if (!select) return;
+
+    aiTestItemsMap = new Map();
+    select.innerHTML = '';
+
+    let items = [];
+    try {
+        const data = await fetchJSON(`${apiBase}/items/cookie/${encodeURIComponent(accountId)}`);
+        if (loadVersion !== aiConfigLoadVersion) return;
+        items = Array.isArray(data && data.items) ? data.items : [];
+    } catch (error) {
+        if (loadVersion !== aiConfigLoadVersion) return;
+        console.warn('加载AI测试商品列表失败，将使用自定义模式:', error);
+    }
+
+    items.forEach(item => {
+        if (!item || !item.item_id) return;
+        const itemId = String(item.item_id);
+        aiTestItemsMap.set(itemId, item);
+        const option = document.createElement('option');
+        option.value = itemId;
+        const title = item.item_title || '未命名商品';
+        const price = item.item_price !== undefined && item.item_price !== null && String(item.item_price).trim() !== ''
+            ? ` (${String(item.item_price).trim()})`
+            : '';
+        const noDescTag = extractReadableItemDescForPreview(item) ? '' : ' [暂无描述]';
+        option.textContent = `${title}${price}${noDescTag}`;
+        select.appendChild(option);
+    });
+
+    const customOption = document.createElement('option');
+    customOption.value = '__custom__';
+    customOption.textContent = '自定义测试商品（手动填写）';
+    select.appendChild(customOption);
+
+    select.value = items.length > 0 && items[0] && items[0].item_id ? String(items[0].item_id) : '__custom__';
+    renderAIBargainItems();
+    renderAIItemSystemPrompts();
+    onTestItemSelectChange();
 }
 
 function getCurrentAIModelValue() {
@@ -7518,13 +8152,13 @@ async function fetchAIModels({ manual = false, silent = false } = {}) {
 
 // 统一采集当前弹窗中的 AI 回复配置表单（供保存配置、试跑测试与未保存检测共用）
 function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const modelSelect = document.getElementById('aiModelName');
     const customModelInput = document.getElementById('customModelName');
-    let modelName = modelSelect.value;
+    let modelName = modelSelect ? modelSelect.value : '';
 
     if (modelName === 'custom') {
-        const customModelName = (customModelInput.value || '').trim();
+        const customModelName = (customModelInput?.value || '').trim();
         if (validateCustomModel && !customModelName) {
             showToast('请输入自定义模型名称', 'warning');
             return null;
@@ -7533,24 +8167,34 @@ function collectAIReplyFormSettings({ validateCustomModel = false } = {}) {
     }
 
     const promptsObj = {};
-    const priceVal = (document.getElementById('promptPrice').value || '').trim();
-    const techVal = (document.getElementById('promptTech').value || '').trim();
-    const defaultVal = (document.getElementById('promptDefault').value || '').trim();
+    const priceVal = (document.getElementById('promptPrice')?.value || '').trim();
+    const techVal = (document.getElementById('promptTech')?.value || '').trim();
+    const defaultVal = (document.getElementById('promptDefault')?.value || '').trim();
     if (priceVal) promptsObj.price = priceVal;
     if (techVal) promptsObj.tech = techVal;
     if (defaultVal) promptsObj.default = defaultVal;
+    const itemSystemPromptsObj = _getNormalizedItemSystemPrompts();
+    if (Object.keys(itemSystemPromptsObj).length > 0) {
+        promptsObj.item_system_prompts = itemSystemPromptsObj;
+    }
     const customPromptsJson = Object.keys(promptsObj).length > 0 ? JSON.stringify(promptsObj) : '';
 
     return {
         ai_enabled: enabled,
         model_name: modelName,
-        api_key: document.getElementById('aiApiKey').value,
-        base_url: (document.getElementById('aiBaseUrl').value || '').trim(),
-        api_type: document.getElementById('aiApiType').value,
-        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent').value, 10),
-        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount').value, 100),
-        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds').value, 3),
-        custom_prompts: customPromptsJson
+        api_key: document.getElementById('aiApiKey')?.value || '',
+        base_url: (document.getElementById('aiBaseUrl')?.value || '').trim(),
+        api_type: document.getElementById('aiApiType')?.value || '',
+        max_discount_percent: _parseSafeInt(document.getElementById('maxDiscountPercent')?.value, 10),
+        max_discount_amount: _parseSafeInt(document.getElementById('maxDiscountAmount')?.value, 100),
+        max_bargain_rounds: _parseSafeInt(document.getElementById('maxBargainRounds')?.value, 3),
+        custom_prompts: customPromptsJson,
+        bargain_config: JSON.stringify({
+            mode: aiBargainConfigState.mode || 'all_except_disabled',
+            items: aiBargainConfigState.items || {},
+        }),
+        use_auto_reply_as_prompt: Boolean(document.getElementById('aiUseAutoReplyAsPrompt')?.checked),
+        use_item_chat_history_as_prompt: Boolean(document.getElementById('aiUseItemChatHistoryAsPrompt')?.checked),
     };
 }
 
@@ -7583,7 +8227,19 @@ async function configAIReply(accountId) {
     document.getElementById('maxDiscountPercent').value = settings.max_discount_percent;
     document.getElementById('maxDiscountAmount').value = settings.max_discount_amount;
     document.getElementById('maxBargainRounds').value = settings.max_bargain_rounds;
-    // 解析自定义提示词 JSON，填入三个独立文本框
+
+    // 还原议价范围配置与自动回复提示词联动开关
+    aiBargainConfigState = parseBargainConfigState(settings.bargain_config);
+    const bargainModeSelect = document.getElementById('aiBargainMode');
+    if (bargainModeSelect) bargainModeSelect.value = aiBargainConfigState.mode;
+    const bargainSearchInput = document.getElementById('aiBargainItemSearch');
+    if (bargainSearchInput) bargainSearchInput.value = '';
+    const autoReplyPromptCheck = document.getElementById('aiUseAutoReplyAsPrompt');
+    if (autoReplyPromptCheck) autoReplyPromptCheck.checked = Boolean(settings.use_auto_reply_as_prompt);
+    const itemChatHistoryCheck = document.getElementById('aiUseItemChatHistoryAsPrompt');
+    if (itemChatHistoryCheck) itemChatHistoryCheck.checked = Boolean(settings.use_item_chat_history_as_prompt);
+
+    // 解析自定义提示词 JSON，填入三个独立文本框与指定商品系统提示词状态
     let prompts = {};
     if (settings.custom_prompts) {
         try { prompts = JSON.parse(settings.custom_prompts); } catch (e) { prompts = {}; }
@@ -7591,19 +8247,32 @@ async function configAIReply(accountId) {
     document.getElementById('promptPrice').value = prompts.price || '';
     document.getElementById('promptTech').value = prompts.tech || '';
     document.getElementById('promptDefault').value = prompts.default || '';
+    aiItemSystemPromptsState = parseItemSystemPromptsState(prompts);
+    const itemSysSearchInput = document.getElementById('aiItemSystemPromptSearch');
+    if (itemSysSearchInput) itemSysSearchInput.value = '';
 
-    // 重置旧的测试结果区，避免串号显示
+    // 重置测试结果区域，避免串号显示
     const testResult = document.getElementById('testResult');
+    const testReplyContent = document.getElementById('testReplyContent');
+    const testContextDetails = document.getElementById('testContextDetails');
+    const testItemContextResult = document.getElementById('testItemContextResult');
     if (testResult) testResult.style.display = 'none';
+    if (testReplyContent) testReplyContent.textContent = '';
+    if (testContextDetails) testContextDetails.style.display = 'none';
+    if (testItemContextResult) testItemContextResult.textContent = '';
 
     // 记录打开弹窗时的已保存配置快照，用于测试成功后提醒保存未落库修改
     const initialSettings = collectAIReplyFormSettings({ validateCustomModel: false });
     _aiConfigInitialSnapshot = initialSettings ? JSON.stringify(initialSettings) : '';
 
-    // 切换设置显示状态（初始打开等弹窗显示后再统一拉取一次，避免重复请求）
+    // 更新状态提示、端点预览、议价区显隐并加载预设与商品（初始打开等弹窗显示后再统一拉取模型列表）
     toggleAIReplySettings({ triggerModelFetch: false });
     updateApiUrlPreview();
-    await loadAIPresets();
+    onBargainModeChange();
+    await Promise.all([
+        loadAIPresets(),
+        loadAITestItems(accountId, loadVersion)
+    ]);
     if (loadVersion !== aiConfigLoadVersion) return;
 
     // 绑定关闭弹窗时取消未完成模型拉取的清理监听（仅绑定一次）
@@ -7689,47 +8358,57 @@ function updateApiUrlPreview() {
     }
 }
 
-// 切换AI回复设置显示
+// 更新AI开关状态提示（配置区与测试区始终保持可见，支持未启用前先配置并测试）
 function toggleAIReplySettings({ triggerModelFetch = true } = {}) {
-    const enabled = document.getElementById('aiReplyEnabled').checked;
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
     const settingsDiv = document.getElementById('aiReplySettings');
     const bargainSettings = document.getElementById('bargainSettings');
     const promptSettings = document.getElementById('promptSettings');
     const testArea = document.getElementById('testArea');
+    const modeHint = document.getElementById('aiEnableModeHint');
 
-    if (enabled) {
-    settingsDiv.style.display = 'block';
-    bargainSettings.style.display = 'block';
-    promptSettings.style.display = 'block';
-    testArea.style.display = 'block';
-    if (triggerModelFetch) {
+    if (settingsDiv) settingsDiv.style.display = 'flex';
+    if (bargainSettings) bargainSettings.style.display = 'block';
+    if (promptSettings) promptSettings.style.display = 'block';
+    if (testArea) testArea.style.display = 'block';
+    if (modeHint) {
+        modeHint.classList.toggle('is-enabled', enabled);
+        modeHint.classList.toggle('is-draft', !enabled);
+        modeHint.textContent = enabled
+            ? '已开启：保存配置后线上聊天将按当前规则接入 AI 自动回复。'
+            : '未开启线上自动回复：可直接配置并在底部测试，确认后再开启保存。';
+    }
+    if (enabled && triggerModelFetch) {
         scheduleAIModelsFetch({ immediate: true, silent: true });
     }
-    } else {
-    settingsDiv.style.display = 'none';
-    bargainSettings.style.display = 'none';
-    promptSettings.style.display = 'none';
-    testArea.style.display = 'none';
-    cancelPendingAIModelsFetch();
-    }
+}
+
+// 判断当前 AI 配置是否为 Ollama 或自动识别模式下的本地 Ollama 地址
+function _isOllamaLikeAISettings(settings) {
+    const apiType = String((settings && settings.api_type) || '').trim();
+    if (apiType === 'ollama') return true;
+    if (apiType) return false;
+    const baseUrl = String((settings && settings.base_url) || '').trim().toLowerCase();
+    if (!baseUrl) return false;
+    return /(?:^https?:\/\/(?:localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|host\.docker\.internal)(?:[:/]|$)|:11434(?:\/|$)|\bollama\b)/.test(baseUrl);
 }
 
 // 保存AI回复配置
 async function saveAIReplyConfig() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
-    const enabled = document.getElementById('aiReplyEnabled').checked;
-
-    // 如果启用AI回复，验证必填字段
-    if (enabled) {
-        const apiKey = document.getElementById('aiApiKey').value.trim();
-        if (!apiKey) {
-        showToast('请输入API密钥', 'warning');
-        return;
-        }
-    }
-    const settings = collectAIReplyFormSettings({ validateCustomModel: true });
+    const enabled = Boolean(document.getElementById('aiReplyEnabled')?.checked);
+    const settings = collectAIReplyFormSettings({ validateCustomModel: enabled });
     if (!settings) {
+        return;
+    }
+
+    if (settings.ai_enabled && !settings.model_name) {
+        showToast('请选择或输入自定义模型名称', 'warning');
+        return;
+    }
+    if (settings.ai_enabled && !_isOllamaLikeAISettings(settings) && !settings.api_key.trim()) {
+        showToast('请输入API密钥', 'warning');
         return;
     }
 
@@ -7787,7 +8466,7 @@ async function _extractErrorMessage(response) {
     return rawText.trim();
 }
 
-// 测试AI回复（直接携带当前弹窗未保存表单参数进行内存态试跑）
+// 测试AI回复（直接使用当前弹窗未保存表单参数进行内存态试跑，无需先启用或先保存）
 async function testAIReply() {
     const testBtn = document.querySelector('[onclick="testAIReply()"]');
     if (testBtn && testBtn.disabled) return;
@@ -7799,6 +8478,8 @@ async function testAIReply() {
     const testResult = document.getElementById('testResult');
     const testResultAlert = document.getElementById('testResultAlert') || (testResult ? testResult.querySelector('.alert') : null);
     const testReplyContent = document.getElementById('testReplyContent');
+    const testContextDetails = document.getElementById('testContextDetails');
+    const testItemContextResult = document.getElementById('testItemContextResult');
 
     const setAlertVariant = (variant) => {
         if (!testResultAlert) return;
@@ -7809,31 +8490,56 @@ async function testAIReply() {
     try {
     const accountId = document.getElementById('aiConfigAccountId').value;
     const testMessage = document.getElementById('testMessage').value.trim();
-    const testItemPrice = document.getElementById('testItemPrice').value;
+    const selectedItemId = document.getElementById('testItemSelect')?.value || '__custom__';
 
     if (!testMessage) {
         showToast('请输入测试消息', 'warning');
         return;
     }
 
-    const currentSettings = collectAIReplyFormSettings({ validateCustomModel: true });
-    if (!currentSettings) {
+    const draftSettings = collectAIReplyFormSettings({ validateCustomModel: true });
+    if (!draftSettings) {
+        return;
+    }
+    if (!draftSettings.model_name) {
+        showToast('请先选择或输入 AI 模型名称', 'warning');
+        return;
+    }
+    if (!_isOllamaLikeAISettings(draftSettings) && !draftSettings.api_key.trim()) {
+        showToast('请先填写 API 密钥再测试', 'warning');
         return;
     }
 
-    // 构建测试数据（携带当前弹窗表单配置）
-    const testData = {
-        message: testMessage,
-        item_title: '测试商品',
-        item_price: parseFloat(testItemPrice) || 100,
-        item_desc: '这是一个用于测试AI回复功能的商品',
-        settings: currentSettings
-    };
+    // 构建测试数据（同时附带当前弹窗草稿配置）
+    let testData;
+    if (selectedItemId && selectedItemId !== '__custom__') {
+        testData = {
+            message: testMessage,
+            item_id: selectedItemId,
+            draft_settings: draftSettings,
+        };
+    } else {
+        const testItemTitle = (document.getElementById('testItemTitle')?.value || '').trim() || '测试商品';
+        const rawPrice = (document.getElementById('testItemPrice')?.value || '').trim();
+        const parsedPrice = rawPrice === '' ? 100 : Number(rawPrice);
+        const testItemDesc = (document.getElementById('testItemDesc')?.value || '').trim() || '这是一个用于测试AI回复功能的商品';
+        const testItemAiPrompt = (document.getElementById('testItemAiPrompt')?.value || '').trim();
+        testData = {
+            message: testMessage,
+            item_title: testItemTitle,
+            item_price: Number.isFinite(parsedPrice) ? parsedPrice : 100,
+            item_desc: testItemDesc,
+            ai_prompt: testItemAiPrompt,
+            draft_settings: draftSettings,
+        };
+    }
 
     // 显示加载状态
     setAlertVariant('alert-info');
-    testResult.style.display = 'block';
-    testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
+    if (testResult) testResult.style.display = 'block';
+    if (testReplyContent) testReplyContent.innerHTML = '<i class="bi bi-hourglass-split me-1"></i>正在使用当前表单配置生成AI回复...';
+    if (testContextDetails) testContextDetails.style.display = 'none';
+    if (testItemContextResult) testItemContextResult.textContent = '';
 
     // 调用测试API
     const response = await fetch(`${apiBase}/ai-reply-test/${encodeURIComponent(accountId)}`, {
@@ -7855,7 +8561,12 @@ async function testAIReply() {
         replyNode.textContent = result.reply == null ? '' : String(result.reply);
         testReplyContent.appendChild(replyNode);
 
-        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(currentSettings) !== _aiConfigInitialSnapshot;
+        if (result.item_context && testContextDetails && testItemContextResult) {
+            testItemContextResult.textContent = result.item_context;
+            testContextDetails.style.display = 'block';
+        }
+
+        const hasUnsavedChanges = _aiConfigInitialSnapshot && JSON.stringify(draftSettings) !== _aiConfigInitialSnapshot;
         if (hasUnsavedChanges) {
             const unsavedHint = document.createElement('div');
             unsavedHint.className = 'small text-muted mt-2 pt-2 border-top';
@@ -14638,8 +15349,18 @@ function getItemDetailText(itemDetail) {
     try {
         // 尝试解析JSON
         const detail = JSON.parse(itemDetail);
-        if (detail.content) {
-            return detail.content;
+        if (detail && typeof detail === 'object') {
+            const direct = detail.content || detail.description || detail.desc || detail.detail;
+            if (typeof direct === 'string' && direct.trim()) {
+                return direct;
+            }
+            const itemDO = detail.itemDO || (detail.data && detail.data.itemDO);
+            if (itemDO && typeof itemDO === 'object') {
+                const nested = itemDO.desc || itemDO.description || itemDO.content;
+                if (typeof nested === 'string' && nested.trim()) {
+                    return nested;
+                }
+            }
         }
         return itemDetail;
     } catch (e) {

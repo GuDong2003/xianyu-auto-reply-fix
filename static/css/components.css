@@ -556,7 +556,11 @@ textarea.form-control {
    AI回复配置 - 全量界面视觉增强
    ================================ */
 #aiReplyConfigModal .modal-dialog {
-  max-width: 900px;
+  max-width: 920px;
+}
+
+#aiReplyConfigModal .modal-body {
+  padding: 16px 20px;
 }
 
 #aiReplyConfigModal .ai-reply-content {
@@ -567,6 +571,7 @@ textarea.form-control {
   display: flex;
   align-items: flex-start;
   justify-content: space-between;
+  padding: 14px 20px;
 }
 
 #aiReplyConfigModal .ai-reply-title-group {
@@ -583,24 +588,36 @@ textarea.form-control {
 #aiReplyConfigModal .ai-reply-form {
   display: flex;
   flex-direction: column;
-  gap: 12px;
+  gap: 14px;
+}
+
+#aiReplyConfigModal .form-label {
+  font-size: 0.86rem;
+  font-weight: 600;
+  margin-bottom: 6px;
+}
+
+#aiReplyConfigModal .form-text,
+#aiReplyConfigModal small.text-muted {
+  font-size: 0.78rem;
+  line-height: 1.45;
 }
 
 #aiReplyConfigModal .ai-modal-intro {
   display: flex;
   gap: 12px;
-  align-items: flex-start;
-  padding: 12px 14px;
-  border-radius: 14px;
-  border: 1px solid rgba(79, 70, 229, 0.16);
-  background: linear-gradient(120deg, rgba(99, 102, 241, 0.1), rgba(6, 182, 212, 0.1));
+  align-items: center;
+  padding: 11px 14px;
+  border-radius: 12px;
+  border: 1px solid color-mix(in srgb, var(--primary-color) 20%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 6%, var(--surface-subtle));
 }
 
 #aiReplyConfigModal .ai-intro-icon {
   width: 30px;
   height: 30px;
   border-radius: 8px;
-  background: rgba(79, 70, 229, 0.16);
+  background: color-mix(in srgb, var(--primary-color) 14%, transparent);
   color: var(--primary-color);
   display: flex;
   align-items: center;
@@ -621,8 +638,20 @@ textarea.form-control {
 }
 
 #aiReplyConfigModal .ai-section-card {
-  border-radius: 16px;
+  border-radius: 14px;
   overflow: hidden;
+  margin-bottom: 0;
+}
+
+#aiReplyConfigModal .ai-section-card > .card-header {
+  padding: 12px 16px;
+}
+
+#aiReplyConfigModal .ai-section-card > .card-body {
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
 }
 
 #aiReplyConfigModal .ai-section-header {
@@ -661,25 +690,30 @@ textarea.form-control {
 }
 
 #aiReplyConfigModal .ai-basic-card .card-body {
-  background:
-    radial-gradient(circle at right top, rgba(79, 70, 229, 0.09), transparent 45%),
-    radial-gradient(circle at left bottom, rgba(6, 182, 212, 0.09), transparent 42%);
+  background: transparent;
 }
 
 #aiReplyConfigModal .ai-basic-overview {
   display: grid;
-  grid-template-columns: 1.25fr 1fr;
+  grid-template-columns: minmax(250px, 0.9fr) minmax(0, 1.35fr);
   gap: 12px;
+  align-items: stretch;
 }
 
 #aiReplyConfigModal .ai-account-panel,
 #aiReplyConfigModal .ai-enable-panel,
 #aiReplyConfigModal .ai-config-block,
 #aiReplyConfigModal .ai-config-grid {
-  background: rgba(255, 255, 255, 0.88);
-  border: 1px solid rgba(79, 70, 229, 0.14);
-  border-radius: 14px;
-  padding: 14px;
+  background: var(--surface-subtle);
+  border: 1px solid var(--border-color);
+  border-radius: 12px;
+  padding: 14px 16px;
+}
+
+#aiReplyConfigModal .ai-account-panel {
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
 }
 
 #aiReplyConfigModal .ai-account-field {
@@ -689,8 +723,8 @@ textarea.form-control {
 }
 
 #aiReplyConfigModal .ai-account-field i {
-  width: 34px;
-  height: 34px;
+  width: 36px;
+  height: 36px;
   border-radius: 10px;
   display: flex;
   align-items: center;
@@ -707,17 +741,79 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-enable-panel {
   display: flex;
-  align-items: center;
+  flex-direction: column;
+  align-items: stretch;
+  justify-content: center;
+  gap: 8px;
 }
 
 #aiReplyConfigModal .ai-enable-switch {
   margin: 0;
   width: 100%;
+  padding-left: 0;
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  column-gap: 10px;
+  row-gap: 4px;
+  align-items: center;
 }
 
 #aiReplyConfigModal .ai-enable-switch .form-check-input {
-  width: 2.7rem;
-  height: 1.4rem;
+  width: 2.6rem;
+  height: 1.35rem;
+  margin: 0;
+  float: none;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+#aiReplyConfigModal .ai-enable-switch .form-check-label {
+  margin: 0;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+#aiReplyConfigModal .ai-enable-switch small.form-text {
+  grid-column: 1 / -1;
+  margin: 2px 0 0;
+  line-height: 1.4;
+}
+
+#aiReplyConfigModal .ai-pause-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+#aiReplyConfigModal .ai-pause-check {
+  padding-left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
+
+#aiReplyConfigModal .ai-pause-check .form-check-input {
+  margin: 0;
+  float: none;
+  flex-shrink: 0;
+}
+
+#aiReplyConfigModal .ai-pause-duration {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#aiReplyConfigModal .ai-pause-input-group {
+  width: 124px;
+}
+
+#aiReplyConfigModal .ai-pause-input-group .form-control {
+  text-align: center;
+  font-weight: 600;
 }
 
 #aiReplyConfigModal .ai-config-stack {
@@ -728,24 +824,34 @@ textarea.form-control {
 
 #aiReplyConfigModal .ai-preset-controls {
   display: flex;
-  align-items: center;
+  align-items: stretch;
   gap: 10px;
 }
 
 #aiReplyConfigModal .ai-preset-controls .form-select {
   flex: 1;
+  min-height: 38px;
 }
 
 #aiReplyConfigModal .ai-preset-actions {
   display: flex;
+  align-items: stretch;
   gap: 8px;
   flex-shrink: 0;
+}
+
+#aiReplyConfigModal .ai-preset-actions .btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 14px;
 }
 
 #aiReplyConfigModal .ai-config-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
-  gap: 12px;
+  gap: 14px 16px;
 }
 
 #aiReplyConfigModal .ai-config-item {
@@ -824,39 +930,71 @@ textarea.form-control {
   min-height: 34px;
 }
 
+#aiReplyConfigModal .ai-bargain-mode-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px 16px;
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+}
+
+#aiReplyConfigModal .ai-bargain-mode-label {
+  min-width: 0;
+}
+
+#aiReplyConfigModal .ai-bargain-mode-select {
+  flex: 0 1 380px;
+  min-width: 240px;
+}
+
 #aiReplyConfigModal .ai-bargain-grid {
   display: grid;
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 
 #aiReplyConfigModal .ai-metric-card {
+  display: flex;
+  flex-direction: column;
   border-radius: 12px;
-  border: 1px solid rgba(79, 70, 229, 0.14);
-  background: rgba(255, 255, 255, 0.76);
-  padding: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+  padding: 14px;
+}
+
+#aiReplyConfigModal .ai-metric-card small.form-text {
+  margin-top: auto !important;
+  padding-top: 8px;
 }
 
 #aiReplyConfigModal .ai-prompt-tip {
-  border-radius: 12px;
-  border: 1px dashed rgba(14, 165, 233, 0.42);
-  background: rgba(14, 165, 233, 0.08);
-  color: #0369a1;
-  font-size: 0.86rem;
-  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px dashed color-mix(in srgb, var(--primary-color) 35%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 7%, var(--surface-subtle));
+  color: var(--text-color);
+  font-size: 0.82rem;
+  padding: 9px 12px;
 }
 
 #aiReplyConfigModal .ai-prompt-grid {
   display: grid;
   grid-template-columns: repeat(2, minmax(0, 1fr));
   gap: 12px;
+  align-items: stretch;
 }
 
 #aiReplyConfigModal .ai-prompt-card {
+  display: flex;
+  flex-direction: column;
   border-radius: 12px;
-  border: 1px solid rgba(79, 70, 229, 0.14);
-  background: rgba(255, 255, 255, 0.76);
-  padding: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+  padding: 14px;
 }
 
 #aiReplyConfigModal .ai-prompt-card-wide {
@@ -890,32 +1028,53 @@ textarea.form-control {
 }
 
 #aiReplyConfigModal .ai-prompt-textarea {
-  height: 132px;
-  min-height: 132px;
+  height: 112px;
+  min-height: 96px;
   resize: vertical;
+  margin-top: auto;
+}
+
+#aiReplyConfigModal .ai-prompt-card-wide .ai-prompt-textarea {
+  height: 98px;
+  min-height: 84px;
 }
 
 #aiReplyConfigModal .ai-test-grid {
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+}
+
+#aiReplyConfigModal .ai-test-input {
+  min-width: 0;
+}
+
+#aiReplyConfigModal .ai-test-input-wide {
+  grid-column: 1 / -1;
 }
 
 #aiReplyConfigModal .ai-test-actions {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
-  margin-top: 2px;
+  gap: 10px 14px;
+  padding-top: 2px;
 }
 
 #aiReplyConfigModal .ai-test-btn {
-  min-width: 124px;
+  min-width: 132px;
+  min-height: 38px;
+  padding: 0 16px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
 }
 
 #aiReplyConfigModal .ai-test-result .alert {
   border-radius: 12px;
-  border: 1px solid rgba(59, 130, 246, 0.28);
+  border: 1px solid color-mix(in srgb, var(--primary-color) 28%, var(--border-color));
 }
 
 #aiReplyConfigModal .ai-reply-footer {
@@ -923,6 +1082,7 @@ textarea.form-control {
   justify-content: space-between;
   align-items: center;
   gap: 12px;
+  padding: 12px 20px;
 }
 
 #aiReplyConfigModal .ai-footer-note {
@@ -1552,5 +1712,300 @@ textarea.form-control {
 
   .changelog-scrubber-rail {
     display: none;
+  }
+}
+
+/* ================================
+   AI 回复增强（商品级议价与上下文预览）
+   ================================ */
+#aiReplyConfigModal .ai-test-custom-grid {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(140px, 0.6fr);
+  gap: 12px 14px;
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px dashed var(--border-color);
+  background: var(--surface-subtle, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-test-context-preview {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle, var(--card-bg));
+  font-size: 0.83rem;
+  line-height: 1.5;
+}
+
+#aiReplyConfigModal .ai-test-context-preview-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 14px;
+  margin-bottom: 6px;
+  font-weight: 500;
+}
+
+#aiReplyConfigModal .ai-test-context-preview-body {
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 140px;
+  overflow-y: auto;
+}
+
+#aiReplyConfigModal .ai-test-context-details summary {
+  cursor: pointer;
+  font-size: 0.82rem;
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-test-context-details pre {
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  font-family: var(--bs-font-monospace, ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace);
+  font-size: 0.78rem;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  max-height: 200px;
+  overflow-y: auto;
+}
+
+#aiReplyConfigModal .ai-enable-hint {
+  font-size: 0.78rem;
+  line-height: 1.45;
+  padding: 6px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-enable-hint.is-enabled {
+  border-color: color-mix(in srgb, var(--primary-color) 32%, var(--border-color));
+  background: color-mix(in srgb, var(--primary-color) 8%, var(--card-bg));
+  color: var(--text-color);
+}
+
+#aiReplyConfigModal .ai-context-toggles-grid {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 12px;
+}
+
+#aiReplyConfigModal .ai-autoreply-prompt-box {
+  padding: 12px 14px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle);
+}
+
+#aiReplyConfigModal .ai-toggle-switch {
+  padding-left: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+#aiReplyConfigModal .ai-toggle-switch .form-check-input {
+  margin: 0;
+  float: none;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+#aiReplyConfigModal .ai-toggle-switch .form-check-label {
+  margin: 0;
+  line-height: 1.35;
+  cursor: pointer;
+}
+
+#aiReplyConfigModal .ai-bargain-items-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px 12px;
+  margin-bottom: 10px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-left {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex: 1 1 260px;
+  min-width: 0;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-left input {
+  max-width: 240px;
+}
+
+#aiReplyConfigModal .ai-bargain-toolbar-actions {
+  display: flex;
+  gap: 6px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 280px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-card {
+  padding: 10px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-bargain-item-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#aiReplyConfigModal .ai-bargain-item-header .form-switch {
+  padding-left: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+#aiReplyConfigModal .ai-bargain-item-header .form-switch .form-check-input {
+  margin: 0;
+  float: none;
+  flex-shrink: 0;
+  cursor: pointer;
+}
+
+#aiReplyConfigModal .ai-bargain-item-header .form-switch .form-check-label {
+  margin: 0;
+  cursor: pointer;
+}
+
+[data-theme="dark"] #aiReplyConfigModal .ai-test-context-preview-meta .badge.bg-light {
+  background-color: var(--card-bg) !important;
+  color: var(--text-color) !important;
+  border-color: var(--border-color) !important;
+}
+
+#aiReplyConfigModal .ai-bargain-item-info {
+  min-width: 0;
+  flex: 1;
+}
+
+#aiReplyConfigModal .ai-bargain-item-title {
+  font-weight: 500;
+  font-size: 0.88rem;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+#aiReplyConfigModal .ai-bargain-item-meta {
+  font-size: 0.78rem;
+  color: var(--text-secondary);
+}
+
+#aiReplyConfigModal .ai-bargain-item-range-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  margin-top: 10px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--border-color);
+}
+
+#aiReplyConfigModal .ai-bargain-range-field label {
+  display: block;
+  font-size: 0.75rem;
+  color: var(--text-secondary);
+  margin-bottom: 3px;
+}
+
+#aiReplyConfigModal .ai-item-system-prompts-section {
+  border-top: 1px solid var(--border-color);
+  padding-top: 14px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-search {
+  width: 230px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-editor {
+  padding: 14px 16px;
+  border-radius: 12px;
+  border: 1px solid var(--border-color);
+  background: var(--surface-subtle, var(--card-bg));
+}
+
+#aiReplyConfigModal .ai-item-prompt-editor-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 1fr);
+  gap: 10px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-editor-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-list {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  max-height: 240px;
+  overflow-y: auto;
+  padding-right: 2px;
+}
+
+#aiReplyConfigModal .ai-item-prompt-card {
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--border-color);
+  background: var(--card-bg);
+}
+
+#aiReplyConfigModal .ai-item-prompt-snippet {
+  font-size: 0.8rem;
+  color: var(--text-secondary);
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+@media (max-width: 768px) {
+  #aiReplyConfigModal .ai-test-custom-grid,
+  #aiReplyConfigModal .ai-bargain-item-range-grid,
+  #aiReplyConfigModal .ai-item-prompt-editor-row,
+  #aiReplyConfigModal .ai-context-toggles-grid {
+    grid-template-columns: 1fr;
+  }
+
+  #aiReplyConfigModal .ai-pause-row,
+  #aiReplyConfigModal .ai-item-prompt-editor-footer {
+    flex-direction: column;
+    align-items: flex-start;
+  }
+
+  #aiReplyConfigModal .ai-bargain-mode-select,
+  #aiReplyConfigModal .ai-item-prompt-search {
+    width: 100%;
+    flex: 1 1 100%;
+    min-width: 0;
   }
 }

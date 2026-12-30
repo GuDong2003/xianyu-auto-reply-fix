@@ -943,5 +943,174 @@ class SmtpTlsAndUserDeleteCascadeTests(unittest.TestCase):
                 db.close()
 
 
+class SecretAtRestEncryptionTests(unittest.TestCase):
+    """验证第 2.6 步：密钥文件原子 0o600 创建及 5 类应用敏感凭据落库加密与静默迁移。"""
+
+    def test_secret_key_file_created_with_0600_and_all_secret_fields_encrypted_at_rest(self):
+        import json
+        import stat
+        from db_manager import DBManager
+
+        cache_tmp = REPO_ROOT / ".agent-cache" / "test"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(cache_tmp)) as tmp:
+            db_path = Path(tmp) / "secrets.db"
+            key_path = Path(tmp) / ".secret_encryption.key"
+
+            # 未设 SECRET_ENCRYPTION_KEY 时自动原子创建 0o600 密钥文件
+            with mock.patch.dict(
+                os.environ,
+                {"SECRET_ENCRYPTION_KEY": "", "SQL_LOG_ENABLED": "false"},
+                clear=False,
+            ):
+                db = DBManager(str(db_path))
+                try:
+                    self.assertTrue(key_path.exists())
+                    if os.name != "nt":
+                        self.assertEqual(stat.S_IMODE(os.stat(key_path).st_mode), 0o600)
+
+                    db.create_user("enc_user", "enc@example.invalid", "EncPass123!")
+                    uid = db.get_user_by_username("enc_user")["id"]
+                    db.save_cookie("enc_c1", "unb=9001", uid)
+
+                    # 1. ai_reply_settings.api_key
+                    db.save_ai_reply_settings("enc_c1", {"ai_enabled": True, "api_key": "sk-ai-secret-001"})
+                    # 2. ai_config_presets.api_key
+                    db.save_ai_config_preset(uid, "preset1", "gpt-4o", api_key="sk-preset-secret-002")
+                    # 3. system_settings 敏感凭据
+                    db.set_system_setting("smtp_password", "smtp-auth-secret-003")
+                    db.set_system_setting("qq_reply_secret_key", "qq-secret-004")
+                    # 4. notification_channels.config
+                    ch_id = db.create_notification_channel(
+                        "mail_and_hook",
+                        "webhook",
+                        json.dumps({
+                            "webhook_url": "https://hooks.example.invalid/notify",
+                            "secret": "feishu-sign-secret-005",
+                            "bot_token": "999999:tg-token-006",
+                            "device_key": "bark-device-007",
+                            "email_password": "email-pwd-008",
+                            "headers": {"Authorization": "Bearer webhook-bearer-009", "X-Custom": "plain-ok"},
+                        }),
+                        user_id=uid,
+                    )
+                    db.set_message_notification("enc_c1", ch_id, True)
+                    # 5. cards.api_config（保留纯占位符，敏感值加密）
+                    card_id = db.create_card(
+                        "api_secret_card",
+                        "api",
+                        api_config={
+                            "url": "https://cards.example.invalid/issue",
+                            "method": "POST",
+                            "user_key": "yifan-merchant-key-010",
+                            "headers": {
+                                "Authorization": "Bearer static-card-token-011",
+                                "X-One-Time": "Bearer {delivery_token}",
+                                "X-Tag": "normal-tag",
+                            },
+                        },
+                        user_id=uid,
+                    )
+                    db.create_delivery_rule("secret_kw", card_id, user_id=uid)
+
+                    # 直接检查 SQLite 原始密文：任何明文凭据都不得以明文落盘
+                    cur = db.conn.cursor()
+                    cur.execute("SELECT api_key FROM ai_reply_settings WHERE cookie_id = ?", ("enc_c1",))
+                    raw_ai_key = cur.fetchone()[0]
+                    self.assertTrue(raw_ai_key.startswith("enc$"))
+                    self.assertNotIn("sk-ai-secret-001", raw_ai_key)
+
+                    cur.execute("SELECT api_key FROM ai_config_presets WHERE user_id = ?", (uid,))
+                    raw_preset_key = cur.fetchone()[0]
+                    self.assertTrue(raw_preset_key.startswith("enc$"))
+                    self.assertNotIn("sk-preset-secret-002", raw_preset_key)
+
+                    cur.execute("SELECT value FROM system_settings WHERE key = 'smtp_password'")
+                    raw_smtp_pwd = cur.fetchone()[0]
+                    self.assertTrue(raw_smtp_pwd.startswith("enc$"))
+                    self.assertNotIn("smtp-auth-secret-003", raw_smtp_pwd)
+
+                    cur.execute("SELECT value FROM system_settings WHERE key = 'qq_reply_secret_key'")
+                    raw_qq_key = cur.fetchone()[0]
+                    self.assertTrue(raw_qq_key.startswith("enc$"))
+                    self.assertNotIn("qq-secret-004", raw_qq_key)
+
+                    cur.execute("SELECT config FROM notification_channels WHERE id = ?", (ch_id,))
+                    raw_nc = cur.fetchone()[0]
+                    for leak in (
+                        "feishu-sign-secret-005",
+                        "999999:tg-token-006",
+                        "bark-device-007",
+                        "email-pwd-008",
+                        "webhook-bearer-009",
+                    ):
+                        self.assertNotIn(leak, raw_nc)
+                    self.assertIn("enc$", raw_nc)
+                    self.assertIn("plain-ok", raw_nc)
+
+                    cur.execute("SELECT api_config FROM cards WHERE id = ?", (card_id,))
+                    raw_card = cur.fetchone()[0]
+                    self.assertNotIn("yifan-merchant-key-010", raw_card)
+                    self.assertNotIn("static-card-token-011", raw_card)
+                    self.assertIn("enc$", raw_card)
+                    self.assertIn("Bearer {delivery_token}", raw_card)
+
+                    # 业务读取接口全部透明还原明文
+                    self.assertEqual(db.get_ai_reply_settings("enc_c1")["api_key"], "sk-ai-secret-001")
+                    self.assertEqual(db.get_all_ai_reply_settings()["enc_c1"]["api_key"], "sk-ai-secret-001")
+                    self.assertEqual(db.get_ai_config_presets(uid)[0]["api_key"], "sk-preset-secret-002")
+                    self.assertEqual(db.get_system_setting("smtp_password"), "smtp-auth-secret-003")
+                    self.assertEqual(db.get_system_setting("qq_reply_secret_key"), "qq-secret-004")
+                    self.assertEqual(db.get_all_system_settings()["smtp_password"], "smtp-auth-secret-003")
+
+                    nc_cfg = json.loads(db.get_notification_channel(ch_id, user_id=uid)["config"])
+                    self.assertEqual(nc_cfg["secret"], "feishu-sign-secret-005")
+                    self.assertEqual(nc_cfg["bot_token"], "999999:tg-token-006")
+                    self.assertEqual(nc_cfg["device_key"], "bark-device-007")
+                    self.assertEqual(nc_cfg["email_password"], "email-pwd-008")
+                    self.assertEqual(nc_cfg["headers"]["Authorization"], "Bearer webhook-bearer-009")
+
+                    acc_notifs = db.get_account_notifications("enc_c1")
+                    self.assertEqual(json.loads(acc_notifs[0]["channel_config"])["secret"], "feishu-sign-secret-005")
+
+                    card = db.get_card_by_id(card_id, user_id=uid)
+                    self.assertEqual(card["api_config"]["user_key"], "yifan-merchant-key-010")
+                    self.assertEqual(card["api_config"]["headers"]["Authorization"], "Bearer static-card-token-011")
+
+                    rules = db.get_delivery_rules_by_keyword("secret_kw", user_id=uid)
+                    self.assertEqual(rules[0]["api_config"]["user_key"], "yifan-merchant-key-010")
+
+                    # 模拟历史遗留明文行直接落盘，重启 DBManager 后应自动静默迁移为密文
+                    cur.execute("UPDATE ai_reply_settings SET api_key = 'legacy-plain-ai-key' WHERE cookie_id = ?", ("enc_c1",))
+                    cur.execute("UPDATE system_settings SET value = 'legacy-plain-smtp' WHERE key = 'smtp_password'")
+                    cur.execute(
+                        "UPDATE cards SET api_config = ? WHERE id = ?",
+                        (json.dumps({"user_key": "legacy-yifan-key", "headers": {"X-Api-Key": "legacy-hdr"}}), card_id),
+                    )
+                    db.conn.commit()
+                finally:
+                    db.close()
+
+                db2 = DBManager(str(db_path))
+                try:
+                    cur2 = db2.conn.cursor()
+                    cur2.execute("SELECT api_key FROM ai_reply_settings WHERE cookie_id = ?", ("enc_c1",))
+                    self.assertTrue(cur2.fetchone()[0].startswith("enc$"))
+                    cur2.execute("SELECT value FROM system_settings WHERE key = 'smtp_password'")
+                    self.assertTrue(cur2.fetchone()[0].startswith("enc$"))
+                    cur2.execute("SELECT api_config FROM cards WHERE id = ?", (card_id,))
+                    migrated_card_raw = cur2.fetchone()[0]
+                    self.assertNotIn("legacy-yifan-key", migrated_card_raw)
+                    self.assertNotIn("legacy-hdr", migrated_card_raw)
+
+                    self.assertEqual(db2.get_ai_reply_settings("enc_c1")["api_key"], "legacy-plain-ai-key")
+                    self.assertEqual(db2.get_system_setting("smtp_password"), "legacy-plain-smtp")
+                    migrated_card = db2.get_card_by_id(card_id, user_id=uid)
+                    self.assertEqual(migrated_card["api_config"]["user_key"], "legacy-yifan-key")
+                    self.assertEqual(migrated_card["api_config"]["headers"]["X-Api-Key"], "legacy-hdr")
+                finally:
+                    db2.close()
+
+
 if __name__ == "__main__":
     unittest.main()

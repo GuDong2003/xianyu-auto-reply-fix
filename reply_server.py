@@ -944,13 +944,98 @@ def verify_login_captcha(captcha_id: str, captcha_code: str, client_ip: str) -> 
     if captcha_data.get('ip') and captcha_data['ip'] != client_ip:
         return False, "验证码无效，请刷新"
     
-    # 验证码比较（忽略大小写）
-    if captcha_code.upper() != captcha_data['code'].upper():
-        return False, "验证码错误"
-    
-    # 验证成功后删除验证码（一次性使用）
+    # 验证码比较（忽略大小写；无论成功与否均单次消费，防止对同一 captcha_id 反复爆破）
+    expected_code = str(captcha_data.get('code') or '').upper()
     del captcha_storage[captcha_id]
+    if not hmac.compare_digest(str(captcha_code or '').strip().upper(), expected_code):
+        return False, "验证码错误，请刷新重试"
+
     return True, ""
+
+
+def _parse_trusted_proxies() -> List[str]:
+    """解析受信任反向代理白名单（默认仅本机回环，避免公网直连伪造 X-Forwarded-For）。"""
+    raw = os.getenv('TRUSTED_PROXIES', '127.0.0.1,::1')
+    return [item.strip() for item in str(raw or '').split(',') if item.strip()]
+
+
+def _is_trusted_proxy_peer(peer_ip: str) -> bool:
+    if not peer_ip:
+        return False
+    trusted_entries = _parse_trusted_proxies()
+    if '*' in trusted_entries:
+        return True
+    if peer_ip in trusted_entries:
+        return True
+    try:
+        import ipaddress
+        peer_addr = ipaddress.ip_address(peer_ip)
+    except ValueError:
+        return False
+    for entry in trusted_entries:
+        try:
+            if '/' in entry:
+                if peer_addr in ipaddress.ip_network(entry, strict=False):
+                    return True
+            elif peer_addr == ipaddress.ip_address(entry):
+                return True
+        except ValueError:
+            continue
+    return False
+
+
+def _extract_client_ip(request: Request) -> str:
+    """安全提取客户端 IP：仅当直连对端属于 TRUSTED_PROXIES 时才采信转发头。"""
+    peer_ip = (request.client.host if request.client and request.client.host else '').strip()
+    if _is_trusted_proxy_peer(peer_ip):
+        xff = request.headers.get('X-Forwarded-For', '')
+        if xff:
+            candidate = xff.split(',')[0].strip()
+            if candidate:
+                return candidate
+        real_ip = request.headers.get('X-Real-IP', '').strip()
+        if real_ip:
+            return real_ip
+    return peer_ip or 'unknown'
+
+
+# 已通过 /verify-captcha 校验的图形码会话表（用于 /send-verification-code 单次消费）
+VERIFIED_CAPTCHA_TTL_SECONDS = 300
+VERIFIED_CAPTCHA_MAX_SIZE = 5000
+verified_captcha_sessions: Dict[str, Dict[str, Any]] = {}
+
+# 邮箱验证码发送限流表（每邮箱 60s 冷却 + 每 IP 10 分钟最多 10 次）
+EMAIL_SEND_COOLDOWN_SECONDS = 60
+EMAIL_SEND_IP_WINDOW_SECONDS = 600
+EMAIL_SEND_IP_MAX_REQUESTS = 10
+email_send_cooldown_tracker: Dict[str, float] = {}
+email_send_ip_tracker: Dict[str, List[float]] = {}
+
+
+def _cleanup_verified_captcha_sessions(now: Optional[float] = None) -> None:
+    current = time.time() if now is None else now
+    expired = [
+        sid for sid, item in verified_captcha_sessions.items()
+        if current - item.get('verified_at', 0) > VERIFIED_CAPTCHA_TTL_SECONDS
+    ]
+    for sid in expired:
+        verified_captcha_sessions.pop(sid, None)
+    if len(verified_captcha_sessions) > VERIFIED_CAPTCHA_MAX_SIZE:
+        overflow = len(verified_captcha_sessions) - VERIFIED_CAPTCHA_MAX_SIZE
+        oldest = sorted(verified_captcha_sessions.items(), key=lambda kv: kv[1].get('verified_at', 0))
+        for sid, _ in oldest[:overflow]:
+            verified_captcha_sessions.pop(sid, None)
+
+
+def revoke_user_sessions(user_id: int, *, exclude_token: Optional[str] = None) -> int:
+    """吊销指定用户的所有在线会话 Token（改密、降权、删除或禁用时立即生效）。"""
+    to_remove = [
+        tok for tok, info in list(SESSION_TOKENS.items())
+        if info.get('user_id') == user_id and tok != exclude_token
+    ]
+    for tok in to_remove:
+        SESSION_TOKENS.pop(tok, None)
+    return len(to_remove)
 
 
 def get_ip_failure_count(client_ip: str) -> int:
@@ -1101,7 +1186,7 @@ def generate_token() -> str:
 
 
 def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(security)) -> Optional[Dict[str, Any]]:
-    """验证token并返回用户信息"""
+    """验证token并返回用户信息（同步核对数据库启用状态与管理员权限，防止禁用/降权后旧会话继续生效）"""
     if not credentials:
         return None
 
@@ -1113,8 +1198,25 @@ def verify_token(credentials: Optional[HTTPAuthorizationCredentials] = Depends(s
 
     # 检查token是否过期
     if time.time() - token_data['timestamp'] > TOKEN_EXPIRE_TIME:
-        del SESSION_TOKENS[token]
+        SESSION_TOKENS.pop(token, None)
         return None
+
+    # 核对数据库实时用户状态（仅针对有效 int user_id）
+    uid = token_data.get('user_id')
+    if isinstance(uid, int):
+        try:
+            db_user = db_manager.get_user_by_id(uid)
+            if isinstance(db_user, dict):
+                if not db_user.get('is_active', 1):
+                    SESSION_TOKENS.pop(token, None)
+                    return None
+                # 同步数据库最新管理员状态，防止取消管理员权限后旧会话沿用 is_admin=True
+                token_data['is_admin'] = bool(db_user.get('is_admin', False))
+            elif db_user is None and token_data.get('db_backed'):
+                SESSION_TOKENS.pop(token, None)
+                return None
+        except Exception:
+            pass
 
     return token_data
 
@@ -1535,6 +1637,11 @@ async def log_requests(request, call_next):
 
     response = await call_next(request)
 
+    # 统一附加基础安全响应头（不覆盖路由已显式声明的响应头）
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+
     process_time = time.time() - start_time
     logger.info(f"✅ {user_info} API响应: {request.method} {request.url.path} - {response.status_code} ({process_time:.3f}s)")
 
@@ -1859,12 +1966,8 @@ async def root():
 @app.get('/captcha/generate')
 async def generate_captcha(request: Request):
     """生成验证码图片"""
-    # 获取客户端IP
-    client_ip = (
-        request.headers.get('X-Forwarded-For', '').split(',')[0].strip()
-        or request.headers.get('X-Real-IP', '').strip()
-        or (request.client.host if request.client else 'unknown')
-    )
+    # 安全提取客户端IP（仅信任白名单反代转发头）
+    client_ip = _extract_client_ip(request)
 
     now = time.time()
     allowed, retry_after = check_captcha_generate_rate_limit(client_ip, now=now)
@@ -1910,9 +2013,7 @@ async def generate_captcha(request: Request):
 @app.get('/captcha/check-required')
 async def check_captcha_required(request: Request):
     """检查是否需要验证码"""
-    client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or \
-                request.headers.get('X-Real-IP', '') or \
-                request.client.host if request.client else 'unknown'
+    client_ip = _extract_client_ip(request)
     
     required = is_captcha_required(client_ip)
     failure_count = get_ip_failure_count(client_ip)
@@ -2025,10 +2126,8 @@ async def admin_page():
 async def _login_with_credentials(login_request: LoginRequest, request: Request):
     from db_manager import db_manager
     
-    # 获取客户端IP（考虑代理）
-    client_ip = request.headers.get('X-Forwarded-For', '').split(',')[0].strip() or \
-                request.headers.get('X-Real-IP', '') or \
-                request.client.host if request.client else 'unknown'
+    # 安全提取客户端IP（仅信任白名单反代转发头）
+    client_ip = _extract_client_ip(request)
     
     # 定期清理过期记录
     cleanup_login_trackers()
@@ -2070,6 +2169,7 @@ async def _login_with_credentials(login_request: LoginRequest, request: Request)
             client_ip
         )
         if not captcha_valid:
+            record_login_failure(client_ip, login_identifier)
             logger.warning(f"🔢 IP {client_ip} 验证码验证失败: {captcha_error}")
             return LoginResponse(
                 success=False,
@@ -2100,7 +2200,8 @@ async def _login_with_credentials(login_request: LoginRequest, request: Request)
                 SESSION_TOKENS[token] = {
                     'user_id': user['id'],
                     'username': user['username'],
-                    'is_admin': user_is_admin,
+                    'is_admin': bool(user_is_admin),
+                    'db_backed': True,
                     'timestamp': time.time()
                 }
 
@@ -2208,7 +2309,7 @@ async def _login_with_credentials(login_request: LoginRequest, request: Request)
                 captcha_required=next_captcha_required
             )
 
-        # 获取用户信息
+        # 获取用户信息并校验启用状态（禁止已禁用用户通过邮箱验证码绕过登录）
         user = db_manager.get_user_by_email(login_request.email)
         if not user:
             logger.warning(f"【{login_request.email}】验证码登录失败：用户不存在 (IP: {client_ip})")
@@ -2216,12 +2317,18 @@ async def _login_with_credentials(login_request: LoginRequest, request: Request)
                 success=False,
                 message="用户不存在"
             )
+        if not user.get('is_active', 1):
+            logger.warning(f"【{user['username']}#{user['id']}】验证码登录失败：账号已被禁用 (IP: {client_ip})")
+            return LoginResponse(
+                success=False,
+                message="账号已被禁用，请联系管理员"
+            )
 
         # 登录成功，重置计数
         record_login_success(client_ip, login_request.email)
 
         # 获取is_admin状态
-        user_is_admin = user.get('is_admin', False)
+        user_is_admin = bool(user.get('is_admin', False))
 
         # 生成token
         token = generate_token()
@@ -2229,6 +2336,7 @@ async def _login_with_credentials(login_request: LoginRequest, request: Request)
             'user_id': user['id'],
             'username': user['username'],
             'is_admin': user_is_admin,
+            'db_backed': True,
             'timestamp': time.time()
         }
 
@@ -2673,16 +2781,22 @@ async def change_admin_password(request: ChangePasswordRequest, admin_user: Dict
     from db_manager import db_manager
 
     try:
-        # 验证当前密码（使用用户表验证）
-        if not db_manager.verify_user_password('admin', request.current_password):
+        target_username = str(admin_user.get('username') or ADMIN_USERNAME).strip()
+        new_password = str(request.new_password or '')
+        if len(new_password) < 6:
+            return {"success": False, "message": "新密码长度至少为 6 个字符"}
+
+        # 验证当前管理员本人的密码
+        if not db_manager.verify_user_password(target_username, request.current_password):
             return {"success": False, "message": "当前密码错误"}
 
-        # 更新密码（使用用户表更新）
-        success = db_manager.update_user_password('admin', request.new_password)
+        # 更新密码并吊销该管理员的所有历史会话 Token
+        success = db_manager.update_user_password(target_username, new_password)
 
         if success:
-            logger.info(f"【admin#{admin_user['user_id']}】管理员密码修改成功")
-            return {"success": True, "message": "密码修改成功"}
+            revoked = revoke_user_sessions(admin_user['user_id'])
+            logger.info(f"【{target_username}#{admin_user['user_id']}】管理员密码修改成功，已吊销 {revoked} 个旧会话")
+            return {"success": True, "message": "密码修改成功，请重新登录"}
         else:
             return {"success": False, "message": "密码修改失败"}
 
@@ -2691,10 +2805,28 @@ async def change_admin_password(request: ChangePasswordRequest, admin_user: Dict
         return {"success": False, "message": "系统错误"}
 
 
-# 生成图形验证码接口
+# 生成图形验证码接口（兼容注册/邮箱登录页）
 @app.post('/generate-captcha')
-async def generate_captcha(request: CaptchaRequest):
+async def generate_legacy_captcha(request: CaptchaRequest, http_request: Request):
     from db_manager import db_manager
+
+    client_ip = _extract_client_ip(http_request)
+    allowed, retry_after = check_captcha_generate_rate_limit(client_ip)
+    if not allowed:
+        raise HTTPException(
+            status_code=429,
+            detail="验证码请求过于频繁，请稍后再试",
+            headers={"Retry-After": str(retry_after)},
+        )
+
+    session_id = str(request.session_id or '').strip()
+    if not session_id or len(session_id) > 128:
+        return CaptchaResponse(
+            success=False,
+            captcha_image="",
+            session_id="",
+            message="无效的会话ID"
+        )
 
     try:
         # 生成图形验证码
@@ -2704,23 +2836,23 @@ async def generate_captcha(request: CaptchaRequest):
             return CaptchaResponse(
                 success=False,
                 captcha_image="",
-                session_id=request.session_id,
+                session_id=session_id,
                 message="图形验证码生成失败"
             )
 
         # 保存验证码到数据库
-        if db_manager.save_captcha(request.session_id, captcha_text):
+        if db_manager.save_captcha(session_id, captcha_text):
             return CaptchaResponse(
                 success=True,
                 captcha_image=captcha_image,
-                session_id=request.session_id,
+                session_id=session_id,
                 message="图形验证码生成成功"
             )
         else:
             return CaptchaResponse(
                 success=False,
                 captcha_image="",
-                session_id=request.session_id,
+                session_id=session_id,
                 message="图形验证码保存失败"
             )
 
@@ -2729,18 +2861,28 @@ async def generate_captcha(request: CaptchaRequest):
         return CaptchaResponse(
             success=False,
             captcha_image="",
-            session_id=request.session_id,
+            session_id=session_id,
             message="图形验证码生成失败"
         )
 
 
 # 验证图形验证码接口
 @app.post('/verify-captcha')
-async def verify_captcha(request: VerifyCaptchaRequest):
+async def verify_captcha(request: VerifyCaptchaRequest, http_request: Request):
     from db_manager import db_manager
 
     try:
-        if db_manager.verify_captcha(request.session_id, request.captcha_code):
+        session_id = str(request.session_id or '').strip()
+        if not session_id or len(session_id) > 128:
+            return VerifyCaptchaResponse(success=False, message="图形验证码错误或已过期")
+
+        if db_manager.verify_captcha(session_id, request.captcha_code):
+            now = time.time()
+            _cleanup_verified_captcha_sessions(now=now)
+            verified_captcha_sessions[session_id] = {
+                'verified_at': now,
+                'ip': _extract_client_ip(http_request),
+            }
             return VerifyCaptchaResponse(
                 success=True,
                 message="图形验证码验证成功"
@@ -2759,25 +2901,62 @@ async def verify_captcha(request: VerifyCaptchaRequest):
         )
 
 
-# 发送验证码接口（需要先验证图形验证码）
+# 发送验证码接口（必须先通过图形验证码校验，并受 IP + 邮箱冷却限流保护）
 @app.post('/send-verification-code')
-async def send_verification_code(request: SendCodeRequest):
+async def send_verification_code(request: SendCodeRequest, http_request: Request):
     from db_manager import db_manager
 
     try:
-        # 检查是否已验证图形验证码
-        # 通过检查数据库中是否存在已验证的图形验证码记录
-        with db_manager.lock:
-            cursor = db_manager.conn.cursor()
-            current_time = time.time()
+        now = time.time()
+        client_ip = _extract_client_ip(http_request)
+        email = str(request.email or '').strip()
+        session_id = str(request.session_id or '').strip()
 
-            # 查找最近5分钟内该session_id的验证记录
-            # 由于验证成功后验证码会被删除，我们需要另一种方式来跟踪验证状态
-            # 这里我们检查该session_id是否在最近验证过（通过检查是否有已删除的记录）
+        # 0) 注册已关闭时优先直接拒绝，不泄露或走后续流程
+        if request.type == 'register' and not is_registration_enabled(db_manager.get_system_setting('registration_enabled')):
+            return SendCodeResponse(
+                success=False,
+                message="注册功能已关闭，请联系管理员"
+            )
 
-            # 为了简化，我们要求前端在验证图形验证码成功后立即发送邮件验证码
-            # 或者我们可以在验证成功后设置一个临时标记
-            pass
+        # 1) 强制校验邮箱格式
+        if len(email) > 254 or not _REGISTER_EMAIL_RE.fullmatch(email):
+            return SendCodeResponse(success=False, message="请输入有效的邮箱地址")
+
+        # 2) 强制校验图形验证码已通过且 IP 一致（单次消费）
+        _cleanup_verified_captcha_sessions(now=now)
+        verified_record = verified_captcha_sessions.get(session_id) if session_id else None
+        if (
+            not verified_record
+            or (now - verified_record.get('verified_at', 0)) > VERIFIED_CAPTCHA_TTL_SECONDS
+            or verified_record.get('ip') != client_ip
+        ):
+            return SendCodeResponse(
+                success=False,
+                message="请先完成图形验证码验证"
+            )
+
+        # 3) 按 IP 与按邮箱冷却限流
+        ip_history = [
+            ts for ts in email_send_ip_tracker.get(client_ip, [])
+            if now - ts < EMAIL_SEND_IP_WINDOW_SECONDS
+        ]
+        if len(ip_history) >= EMAIL_SEND_IP_MAX_REQUESTS:
+            return SendCodeResponse(
+                success=False,
+                message="发送过于频繁，请稍后再试"
+            )
+        email_key = email.lower()
+        last_sent = email_send_cooldown_tracker.get(email_key, 0.0)
+        if now - last_sent < EMAIL_SEND_COOLDOWN_SECONDS:
+            wait_sec = max(1, int(EMAIL_SEND_COOLDOWN_SECONDS - (now - last_sent)))
+            return SendCodeResponse(
+                success=False,
+                message=f"请 {wait_sec} 秒后再重新获取验证码"
+            )
+
+        # 校验通过后立即消费图形码授权，防止重放
+        verified_captcha_sessions.pop(session_id, None)
 
         # 根据验证码类型进行不同的检查
         if request.type == 'register':
@@ -2787,33 +2966,45 @@ async def send_verification_code(request: SendCodeRequest):
                     message="注册功能已关闭，请联系管理员"
                 )
             # 注册验证码：检查邮箱是否已注册
-            existing_user = db_manager.get_user_by_email(request.email)
+            existing_user = db_manager.get_user_by_email(email)
             if existing_user:
                 return SendCodeResponse(
                     success=False,
                     message="该邮箱已被注册"
                 )
         elif request.type == 'login':
-            # 登录验证码：检查邮箱是否存在
-            existing_user = db_manager.get_user_by_email(request.email)
+            # 登录验证码：检查邮箱是否存在且已启用
+            existing_user = db_manager.get_user_by_email(email)
             if not existing_user:
                 return SendCodeResponse(
                     success=False,
                     message="该邮箱未注册"
                 )
+            if not existing_user.get('is_active', 1):
+                return SendCodeResponse(
+                    success=False,
+                    message="账号已被禁用，请联系管理员"
+                )
+
+        # 记录本次发送频控
+        ip_history.append(now)
+        email_send_ip_tracker[client_ip] = ip_history
+        if len(email_send_cooldown_tracker) > 10000:
+            email_send_cooldown_tracker.clear()
+        email_send_cooldown_tracker[email_key] = now
 
         # 生成验证码
         code = db_manager.generate_verification_code()
 
         # 保存验证码到数据库
-        if not db_manager.save_verification_code(request.email, code, request.type):
+        if not db_manager.save_verification_code(email, code, request.type):
             return SendCodeResponse(
                 success=False,
                 message="验证码保存失败，请稍后重试"
             )
 
         # 发送验证码邮件
-        if await db_manager.send_verification_email(request.email, code):
+        if await db_manager.send_verification_email(email, code):
             return SendCodeResponse(
                 success=True,
                 message="验证码已发送到您的邮箱，请查收"
@@ -5431,6 +5622,13 @@ def get_dashboard_announcement(current_user: Dict[str, Any] = Depends(get_curren
 def add_cookie(item: CookieIn, current_user: Dict[str, Any] = Depends(get_current_user)):
     if cookie_manager.manager is None:
         raise HTTPException(status_code=500, detail="CookieManager 未就绪")
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(item.id, allow_cjk=True):
+        raise HTTPException(
+            status_code=400,
+            detail="账号 ID 格式不合法，仅允许字母、数字、中文及 _ . -，且不能包含路径穿越或通配符",
+        )
     try:
         # 添加cookie时绑定到当前用户
         user_id = current_user['user_id']
@@ -7438,6 +7636,10 @@ async def get_account_face_verification_screenshot(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """获取指定账号的人脸验证截图"""
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(account_id, allow_cjk=True):
+        raise HTTPException(status_code=400, detail="账号 ID 格式不合法")
     try:
         import glob
         
@@ -7513,12 +7715,23 @@ async def get_account_face_verification_screenshot(
                     'message': '最近一次验证已完成，当前没有待处理的验证'
                 }
 
-        # 获取该账号的验证截图
+        # 获取该账号的验证截图（转义通配符并校验路径收敛在上传目录内）
         screenshots_dir = os.path.join(static_dir, 'uploads', 'images')
-        pattern_jpg = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.jpg')
-        pattern_png = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.png')
-        screenshot_files = glob.glob(pattern_jpg) + glob.glob(pattern_png)
-        screenshot_files = [file_path for file_path in screenshot_files if os.path.exists(file_path)]
+        real_screenshots_dir = os.path.realpath(screenshots_dir)
+        escaped_account_id = glob.escape(account_id)
+        pattern_jpg = os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.jpg')
+        pattern_png = os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.png')
+        raw_files = glob.glob(pattern_jpg) + glob.glob(pattern_png)
+        screenshot_files = []
+        for file_path in raw_files:
+            if not os.path.exists(file_path) or os.path.islink(file_path):
+                continue
+            try:
+                real_file = os.path.realpath(file_path)
+                if os.path.commonpath([real_screenshots_dir, real_file]) == real_screenshots_dir:
+                    screenshot_files.append(file_path)
+            except ValueError:
+                continue
         
         log_with_user(
             'debug',
@@ -7575,6 +7788,10 @@ async def delete_account_face_verification_screenshot(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """删除指定账号的人脸验证截图"""
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(account_id, allow_cjk=True):
+        raise HTTPException(status_code=400, detail="账号 ID 格式不合法")
     try:
         import glob
         
@@ -7587,18 +7804,27 @@ async def delete_account_face_verification_screenshot(
                 'message': '无权访问该账号'
             }
         
-        # 删除该账号的所有验证截图
+        # 删除该账号的所有验证截图（转义通配符并校验路径收敛在上传目录内）
         screenshots_dir = os.path.join(static_dir, 'uploads', 'images')
-        pattern = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.jpg')
-        screenshot_files = glob.glob(pattern)
+        real_screenshots_dir = os.path.realpath(screenshots_dir)
+        escaped_account_id = glob.escape(account_id)
+        screenshot_files = (
+            glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.jpg'))
+            + glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.png'))
+        )
         
         deleted_count = 0
         for file_path in screenshot_files:
             try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    deleted_count += 1
-                    log_with_user('info', f"删除账号 {account_id} 的验证截图: {os.path.basename(file_path)}", current_user)
+                if not os.path.exists(file_path) or os.path.islink(file_path):
+                    continue
+                real_file = os.path.realpath(file_path)
+                if os.path.commonpath([real_screenshots_dir, real_file]) != real_screenshots_dir:
+                    log_with_user('warning', f"拒绝删除受控目录外的验证截图: {file_path}", current_user)
+                    continue
+                os.remove(real_file)
+                deleted_count += 1
+                log_with_user('info', f"删除账号 {account_id} 的验证截图: {os.path.basename(real_file)}", current_user)
             except Exception as e:
                 log_with_user('error', f"删除截图失败 {file_path}: {str(e)}", current_user)
         
@@ -8881,10 +9107,11 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
             }
         }
 
-        # 格式化模板
-        template = data.template
-        for key, value in test_data.get(data.template_type, {}).items():
-            template = template.replace(f'{{{key}}}', str(value))
+        # 格式化模板（单轮替换，防止二次展开）
+        from utils.notification_dispatcher import format_notification_template
+        from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+
+        template = format_notification_template(data.template, **test_data.get(data.template_type, {}))
 
         # 发送测试通知到所有已启用的渠道
         success_channels = []
@@ -8906,6 +9133,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                     secret = config_data.get('secret', '')
                     logger.info(f"飞书渠道测试: has_webhook={bool(webhook_url)}, has_secret={bool(secret)}")
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         import hmac
                         import hashlib
                         import base64
@@ -8939,7 +9167,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         logger.info(f"发送飞书测试通知: channel={channel_name}, signed={bool(sign)}")
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 resp_text = await resp.text()
                                 logger.info(f"飞书响应: status={resp.status}, body={resp_text}")
                                 if resp.status == 200:
@@ -8959,6 +9187,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                 elif channel_type == 'dingtalk' or channel_type == 'ding_talk':
                     webhook_url = config_data.get('webhook_url', '')
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         payload = {
                             "msgtype": "text",
                             "text": {
@@ -8967,7 +9196,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 resp_text = await resp.text()
                                 logger.info(f"钉钉响应: status={resp.status}, body={resp_text}")
                                 if resp.status == 200:
@@ -8976,24 +9205,29 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                                     failed_channels.append(f"{channel_name} (HTTP {resp.status})")
 
                 elif channel_type == 'bark':
-                    server_url = config_data.get('server_url', 'https://api.day.app')
-                    device_key = config_data.get('device_key', '')
+                    server_url = str(config_data.get('server_url', 'https://api.day.app') or 'https://api.day.app').rstrip('/')
+                    device_key = str(config_data.get('device_key', '') or '').strip()
                     if device_key:
                         import urllib.parse
-                        encoded_template = urllib.parse.quote(template)
-                        url = f"{server_url}/{device_key}/测试通知/{encoded_template}"
+                        encoded_key = urllib.parse.quote(device_key, safe='')
+                        encoded_template = urllib.parse.quote(template, safe='')
+                        url = f"{server_url}/{encoded_key}/测试通知/{encoded_template}"
+                        validate_outbound_url(url)
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.get(url) as resp:
+                            async with session.get(url, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
                                     failed_channels.append(f"{channel_name} (HTTP {resp.status})")
 
                 elif channel_type == 'telegram':
-                    bot_token = config_data.get('bot_token', '')
+                    bot_token = str(config_data.get('bot_token', '') or '').strip()
                     chat_id = config_data.get('chat_id', '')
                     if bot_token and chat_id:
+                        if not re.fullmatch(r'[A-Za-z0-9:_-]{3,128}', bot_token):
+                            failed_channels.append(f"{channel_name} (Bot Token 格式非法)")
+                            continue
                         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
                         payload = {
                             "chat_id": chat_id,
@@ -9001,7 +9235,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(url, json=payload) as resp:
+                            async with session.post(url, json=payload, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
@@ -9010,6 +9244,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                 elif channel_type == 'webhook':
                     webhook_url = config_data.get('webhook_url', '')
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         payload = {
                             "title": "测试通知",
                             "content": template,
@@ -9017,7 +9252,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
@@ -9028,6 +9263,10 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
 
                 else:
                     failed_channels.append(f"{channel_name} (不支持的渠道类型)")
+
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"渠道 {channel_name} 测试通知地址被安全策略拦截: {sec_err}")
+                failed_channels.append(f"{channel_name} (安全拦截: {sec_err})")
 
             except Exception as e:
                 logger.error(f"渠道 {channel_name} 发送失败: {e}")
@@ -13785,7 +14024,8 @@ def delete_user(user_id: int, admin_user: Dict[str, Any] = Depends(require_admin
         success = db_manager.delete_user_and_data(user_id)
 
         if success:
-            log_with_user('info', f"用户删除成功: {user_to_delete['username']} (ID: {user_id})", admin_user)
+            revoked = revoke_user_sessions(user_id)
+            log_with_user('info', f"用户删除成功: {user_to_delete['username']} (ID: {user_id})，已吊销 {revoked} 个会话", admin_user)
             return {"message": f"用户 {user_to_delete['username']} 删除成功"}
         else:
             log_with_user('error', f"用户删除失败: {user_to_delete['username']} (ID: {user_id})", admin_user)
@@ -13817,6 +14057,8 @@ def update_user_admin_status(user_id: int, is_admin: bool, admin_user: Dict[str,
         success = db_manager.update_user_admin_status(user_id, is_admin)
 
         if success:
+            if not is_admin:
+                revoke_user_sessions(user_id)
             action = "设置为管理员" if is_admin else "取消管理员权限"
             log_with_user('info', f"用户 {target_user['username']} 已{action}", admin_user)
             return {

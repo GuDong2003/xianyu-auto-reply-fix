@@ -854,4 +854,5 @@ test_php_stats.py
 !tests/test_item_publisher_local_images.py
 !tests/test_slider_debug_cleanup.py
 !tests/test_p0_security_hardening.py
+!tests/test_p1_security_hardening.py
 !docs/maintenance-progress.md

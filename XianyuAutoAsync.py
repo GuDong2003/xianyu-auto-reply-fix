@@ -11903,6 +11903,13 @@ class XianyuLive:
                 logger.warning("邮件通知配置不完整")
                 return False
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
+            try:
+                validate_outbound_host(smtp_server, smtp_port)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"邮件通知SMTP服务器地址被安全策略拦截: {sec_err}")
+                return False
+
             # 创建邮件
             msg = MIMEMultipart()
             msg['From'] = email_user
@@ -11934,17 +11941,19 @@ class XianyuLive:
                 except Exception as attach_error:
                     logger.error(f"添加邮件附件失败: {self._safe_str(attach_error)}")
 
-            # 发送邮件
+            # 发送邮件（严格校验证书与主机名）
+            import ssl
+            tls_context = ssl.create_default_context()
             server = None
             try:
                 if smtp_port == 465:
                     # 使用SSL连接（端口465）
-                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30, context=tls_context)
                 else:
                     # 使用普通连接，然后升级到TLS（端口587）
                     server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
                     if smtp_use_tls:
-                        server.starttls()
+                        server.starttls(context=tls_context)
                 
                 # 尝试登录
                 try:
@@ -14084,6 +14093,13 @@ class XianyuLive:
                 logger.error(f"API地址无效，规则ID: {rule.get('id')}")
                 return _err('failed', 'API_URL_INVALID', 'API 卡券请求地址无效')
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"API卡券请求地址被安全策略拦截(规则ID={rule.get('id')}): {sec_err}")
+                return _err('failed', 'API_URL_BLOCKED', f'安全拦截：{sec_err}')
+
             method = str(api_config.get('method') or 'GET').strip().upper()
             if method not in ('GET', 'POST'):
                 logger.error(f"不支持的HTTP方法: {method}")
@@ -14161,11 +14177,11 @@ class XianyuLive:
             ) as api_session:
                 if method == 'GET':
                     query_params = self._normalize_api_query_params(params) if params else None
-                    async with api_session.get(url, headers=request_headers, params=query_params) as response:
+                    async with api_session.get(url, headers=request_headers, params=query_params, allow_redirects=False) as response:
                         status_code = response.status
                         response_text = await response.text()
                 else:
-                    async with api_session.post(url, headers=request_headers, json=params) as response:
+                    async with api_session.post(url, headers=request_headers, json=params, allow_redirects=False) as response:
                         status_code = response.status
                         response_text = await response.text()
 
@@ -14316,6 +14332,13 @@ class XianyuLive:
                 logger.error(f"亦凡API下单地址未配置（api_config.api_url / YIFAN_API.order_create_url），已拒绝外发，规则ID: {rule.get('id')}")
                 return None
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"亦凡API下单地址被安全策略拦截(规则ID={rule.get('id')}): {sec_err}")
+                return None
+
             # 如果需要充值账号，先进行账号询问和确认流程
             recharge_account = None
             if require_account:
@@ -14369,7 +14392,7 @@ class XianyuLive:
                 timeout=timeout_obj,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as yifan_session:
-                async with yifan_session.post(api_url, data=params) as response:
+                async with yifan_session.post(api_url, data=params, allow_redirects=False) as response:
                     status_code = response.status
                     response_text = await response.text()
 
@@ -14480,6 +14503,13 @@ class XianyuLive:
                 logger.error("亦凡API下单地址未配置（api_config.api_url / YIFAN_API.order_create_url），已拒绝外发")
                 return None
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"亦凡API下单地址被安全策略拦截: {sec_err}")
+                return None
+
             # 构建API请求参数（所有值都转换为字符串，避免空格问题）
             timestamp = str(int(time.time()))
             params = {
@@ -14511,7 +14541,7 @@ class XianyuLive:
                 timeout=timeout_obj,
                 cookie_jar=aiohttp.DummyCookieJar(),
             ) as yifan_session:
-                async with yifan_session.post(api_url, data=params) as response:
+                async with yifan_session.post(api_url, data=params, allow_redirects=False) as response:
                     status_code = response.status
                     response_text = await response.text()
 

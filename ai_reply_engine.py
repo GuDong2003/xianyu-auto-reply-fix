@@ -14,7 +14,7 @@ import time
 import requests
 import threading
 from typing import Any, List, Dict, Optional
-from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+from urllib.parse import parse_qsl, quote, urlencode, urlsplit, urlunsplit
 from loguru import logger
 from db_manager import db_manager
 from utils.ai_item_context import (
@@ -25,6 +25,11 @@ from utils.ai_item_context import (
     sanitize_current_user_message_for_prompt,
 )
 from utils.ai_pause import AIPauseStore
+from utils.outbound_guard import (
+    OLLAMA_LOCAL_ALLOWLIST,
+    OutboundURLBlockedError,
+    validate_outbound_url,
+)
 
 
 DEFAULT_MAX_TOKENS = 4096
@@ -375,6 +380,21 @@ class AIReplyEngine:
         new_path = f"{path}/api/tags"
         return urlunsplit((parsed.scheme, parsed.netloc, new_path, parsed.query, ''))
 
+    def _validate_provider_url(self, provider_name: str, url: str, settings: Optional[dict] = None) -> None:
+        """统一校验 AI 出站请求地址，阻断内网/回环/元数据 SSRF；Ollama 默认仅放行本机 11434 端口。"""
+        api_type = str((settings or {}).get('api_type') or '').strip().lower()
+        extra_allowed = (
+            OLLAMA_LOCAL_ALLOWLIST
+            if (api_type == 'ollama' or 'ollama' in str(provider_name or '').lower())
+            else None
+        )
+        try:
+            validate_outbound_url(url, extra_allowed_hosts=extra_allowed)
+        except OutboundURLBlockedError as exc:
+            safe_url = self._sanitize_url(url)
+            logger.warning(f"{provider_name}请求地址被 SSRF 防护拦截 ({safe_url}): {exc}")
+            raise AIReplyGenerationError(f"{provider_name}请求地址被安全策略拦截：{exc}") from exc
+
     def _get_json(
         self,
         provider_name: str,
@@ -384,11 +404,12 @@ class AIReplyEngine:
         timeout: int = DEFAULT_MODEL_LIST_TIMEOUT,
     ) -> Any:
         """统一执行 JSON GET 请求并转换常见网络/HTTP 异常为脱敏后的可读摘要。"""
+        self._validate_provider_url(provider_name, url, settings)
         safe_url = self._sanitize_url(url)
         logger.info(f"{provider_name}拉取模型列表: {safe_url}")
 
         try:
-            response = requests.get(url, headers=headers, timeout=timeout)
+            response = requests.get(url, headers=headers, timeout=timeout, allow_redirects=False)
         except requests.exceptions.Timeout as e:
             logger.error(f"{provider_name}拉取模型超时 ({timeout}s): {safe_url}")
             raise AIReplyGenerationError(
@@ -638,11 +659,12 @@ class AIReplyEngine:
         timeout: int = DEFAULT_REQUEST_TIMEOUT,
     ) -> dict:
         """统一执行 JSON POST 请求并转换常见网络/HTTP 异常为可读摘要。"""
+        self._validate_provider_url(provider_name, url, settings)
         safe_url = self._sanitize_url(url)
         logger.info(f"{provider_name}请求: {safe_url}")
 
         try:
-            response = requests.post(url, headers=headers, json=payload, timeout=timeout)
+            response = requests.post(url, headers=headers, json=payload, timeout=timeout, allow_redirects=False)
         except requests.exceptions.Timeout as e:
             logger.error(f"{provider_name}请求超时 ({timeout}s): {safe_url}")
             raise AIReplyGenerationError(
@@ -862,14 +884,14 @@ class AIReplyEngine:
             app_id = base_url.split('/apps/')[-1].split('/')[0].strip()
         else:
             app_id = ''
-        if not app_id:
+        if not app_id or not re.fullmatch(r'[A-Za-z0-9_-]{1,128}', app_id):
             raise AIReplyGenerationError("DashScope 应用模式 URL 中未找到有效的 app_id")
 
         api_key = str(settings.get('api_key') or '').strip()
         if not api_key:
             raise AIReplyGenerationError("DashScope API 密钥不能为空")
 
-        url = f"https://dashscope.aliyuncs.com/api/v1/apps/{app_id}/completion"
+        url = f"https://dashscope.aliyuncs.com/api/v1/apps/{quote(app_id, safe='')}/completion"
 
         system_content = ""
         user_content = ""
@@ -937,8 +959,14 @@ class AIReplyEngine:
             raise AIReplyGenerationError("Gemini API 密钥不能为空")
         if not model_name:
             raise AIReplyGenerationError("Gemini 模型名称不能为空")
+        clean_model_name = model_name[7:] if model_name.startswith('models/') else model_name
+        if not re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,127}', clean_model_name):
+            raise AIReplyGenerationError("Gemini 模型名称包含非法字符")
 
-        url = f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={api_key}"
+        url = (
+            f"https://generativelanguage.googleapis.com/v1beta/models/"
+            f"{quote(clean_model_name, safe='')}:generateContent?{urlencode({'key': api_key})}"
+        )
 
         headers = {"Content-Type": "application/json"}
 

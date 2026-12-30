@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 import secrets
 from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
@@ -263,15 +264,26 @@ def has_crlf(value: Any) -> bool:
     return '\r' in text or '\n' in text
 
 
+_CONTROLLED_PLACEHOLDER_RE = re.compile(r'\{([A-Za-z_][A-Za-z0-9_]*)\}')
+
+
 def render_controlled_placeholders(
     obj: Any,
     param_mapping: Dict[str, Any],
     *,
     allowed_keys: Optional[Set[str]] = None,
 ) -> Tuple[Any, List[str]]:
-    """按白名单递归替换占位符，并返回替换后的对象及命中的占位符名称列表（不返回值）。"""
+    """按白名单单轮递归替换占位符，避免业务字段字面量触发二次展开，返回替换结果及命中占位符名称列表。"""
     effective_allowed = allowed_keys if allowed_keys is not None else ALL_ALLOWED_PLACEHOLDERS
     replaced_names: List[str] = []
+
+    def _replace_match(match: re.Match) -> str:
+        key = match.group(1)
+        if key in effective_allowed and key in param_mapping:
+            if key not in replaced_names:
+                replaced_names.append(key)
+            return str(param_mapping[key])
+        return match.group(0)
 
     def _walk(node: Any) -> Any:
         if isinstance(node, dict):
@@ -279,16 +291,9 @@ def render_controlled_placeholders(
         if isinstance(node, list):
             return [_walk(item) for item in node]
         if isinstance(node, str):
-            rendered = node
-            for key in effective_allowed:
-                if key not in param_mapping:
-                    continue
-                placeholder = f"{{{key}}}"
-                if placeholder in rendered:
-                    rendered = rendered.replace(placeholder, str(param_mapping[key]))
-                    if key not in replaced_names:
-                        replaced_names.append(key)
-            return rendered
+            if '{' not in node:
+                return node
+            return _CONTROLLED_PLACEHOLDER_RE.sub(_replace_match, node)
         return node
 
     return _walk(obj), replaced_names

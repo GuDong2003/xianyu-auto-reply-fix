@@ -4,7 +4,9 @@ import hashlib
 import hmac
 import json
 import os
+import re
 import smtplib
+import ssl
 import threading
 import time
 from email.mime.application import MIMEApplication
@@ -16,6 +18,14 @@ from typing import Any, Dict, Iterable, Optional
 import aiohttp
 from loguru import logger
 from utils.notification_templates import render_channel_template
+from utils.outbound_guard import (
+    OutboundURLBlockedError,
+    validate_outbound_host,
+    validate_outbound_url,
+)
+
+_TEMPLATE_PLACEHOLDER_RE = re.compile(r'\{([A-Za-z_][A-Za-z0-9_]*)\}')
+_SAFE_TELEGRAM_BOT_TOKEN_RE = re.compile(r'^[A-Za-z0-9:_-]{3,128}$')
 
 
 SUPPORTED_NOTIFICATION_TEMPLATE_TYPES = (
@@ -149,10 +159,17 @@ def get_notification_template_text(template_type: str) -> str:
 
 def format_notification_template(template: str, **kwargs: Any) -> str:
     rendered = template or ''
-    try:
-        for key, value in kwargs.items():
-            rendered = rendered.replace(f'{{{key}}}', str(value) if value is not None else '未知')
+    if not rendered or not kwargs or '{' not in rendered:
         return rendered
+    try:
+        def _replace(match: re.Match) -> str:
+            key = match.group(1)
+            if key in kwargs:
+                value = kwargs[key]
+                return str(value) if value is not None else '未知'
+            return match.group(0)
+
+        return _TEMPLATE_PLACEHOLDER_RE.sub(_replace, rendered)
     except Exception as exc:
         logger.error(f"格式化模板失败: {_safe_str(exc)}")
         return rendered
@@ -240,10 +257,16 @@ async def _send_qq_notification(config_data: Dict[str, Any], message: str, *, ac
         logger.warning(f"【{account_id}】未配置QQ通知API地址，已跳过发送")
         return False
 
+    try:
+        validate_outbound_url(api_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】QQ通知API地址被安全策略拦截: {exc}")
+        return False
+
     params = {'qq': qq_number, 'msg': message}
 
     async with aiohttp.ClientSession() as session:
-        async with session.get(api_url, params=params, timeout=10) as response:
+        async with session.get(api_url, params=params, timeout=10, allow_redirects=False) as response:
             if response.status in (200, 502):
                 logger.info(f"【{account_id}】QQ通知发送成功")
                 return True
@@ -256,6 +279,12 @@ async def _send_dingtalk_notification(config_data: Dict[str, Any], message: str,
     secret = config_data.get('secret', '')
     if not webhook_url:
         logger.warning(f"【{account_id}】钉钉通知配置为空")
+        return False
+
+    try:
+        validate_outbound_url(webhook_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】钉钉通知Webhook被安全策略拦截: {exc}")
         return False
 
     if secret:
@@ -274,7 +303,7 @@ async def _send_dingtalk_notification(config_data: Dict[str, Any], message: str,
     }
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(webhook_url, json=data, timeout=10) as response:
+        async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
             if response.status == 200:
                 logger.info(f"【{account_id}】钉钉通知发送成功")
                 return True
@@ -289,6 +318,12 @@ async def _send_feishu_notification(config_data: Dict[str, Any], message: str, *
         logger.warning(f"【{account_id}】飞书通知未配置webhook")
         return False
 
+    try:
+        validate_outbound_url(webhook_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】飞书通知Webhook被安全策略拦截: {exc}")
+        return False
+
     timestamp = str(int(time.time()))
     data = {
         'msg_type': 'text',
@@ -301,7 +336,7 @@ async def _send_feishu_notification(config_data: Dict[str, Any], message: str, *
         data['sign'] = base64.b64encode(hmac_code).decode('utf-8')
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(webhook_url, json=data, timeout=10) as response:
+        async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
             response_text = await response.text()
             if response.status != 200:
                 logger.warning(f"【{account_id}】飞书通知发送失败: HTTP {response.status}, 响应: {response_text}")
@@ -324,6 +359,13 @@ async def _send_bark_notification(config_data: Dict[str, Any], message: str, *, 
         logger.warning(f"【{account_id}】Bark通知未配置设备密钥")
         return False
 
+    push_url = f'{server_url}/push'
+    try:
+        validate_outbound_url(push_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】Bark通知服务地址被安全策略拦截: {exc}")
+        return False
+
     data = {
         'device_key': device_key,
         'title': config_data.get('title') or title,
@@ -337,7 +379,7 @@ async def _send_bark_notification(config_data: Dict[str, Any], message: str, *, 
         data['url'] = config_data['url']
 
     async with aiohttp.ClientSession() as session:
-        async with session.post(f'{server_url}/push', json=data, timeout=10) as response:
+        async with session.post(push_url, json=data, timeout=10, allow_redirects=False) as response:
             response_text = await response.text()
             if response.status != 200:
                 logger.warning(f"【{account_id}】Bark通知发送失败: HTTP {response.status}, 响应: {response_text}")
@@ -368,6 +410,12 @@ async def _send_email_notification(config_data: Dict[str, Any], message: str, *,
         logger.warning(f"【{account_id}】邮件通知配置不完整")
         return False
 
+    try:
+        validate_outbound_host(smtp_server, smtp_port)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】邮件通知SMTP服务器地址被安全策略拦截: {exc}")
+        return False
+
     def send_email_sync() -> bool:
         msg = MIMEMultipart()
         msg['From'] = smtp_from
@@ -386,14 +434,15 @@ async def _send_email_notification(config_data: Dict[str, Any], message: str, *,
             attachment.add_header('Content-Disposition', 'attachment', filename=filename)
             msg.attach(attachment)
 
+        tls_context = ssl.create_default_context()
         server = None
         try:
             if smtp_port == 465:
-                server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+                server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30, context=tls_context)
             else:
                 server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
                 if smtp_use_tls:
-                    server.starttls()
+                    server.starttls(context=tls_context)
             server.login(email_user, email_password)
             server.send_message(msg)
             return True
@@ -430,6 +479,12 @@ async def _send_webhook_notification(config_data: Dict[str, Any], message: str, 
         logger.warning(f"【{account_id}】Webhook通知配置为空")
         return False
 
+    try:
+        validate_outbound_url(webhook_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】Webhook通知地址被安全策略拦截: {exc}")
+        return False
+
     http_method = str(config_data.get('http_method', 'POST')).upper()
     headers_str = config_data.get('headers', '{}')
     try:
@@ -454,7 +509,7 @@ async def _send_webhook_notification(config_data: Dict[str, Any], message: str, 
         if request is None:
             logger.warning(f"【{account_id}】不支持的Webhook方法: {http_method}")
             return False
-        async with request(webhook_url, json=data, headers=headers, timeout=10) as response:
+        async with request(webhook_url, json=data, headers=headers, timeout=10, allow_redirects=False) as response:
             if response.status == 200:
                 logger.info(f"【{account_id}】Webhook通知发送成功")
                 return True
@@ -468,9 +523,15 @@ async def _send_wechat_notification(config_data: Dict[str, Any], message: str, *
         logger.warning(f"【{account_id}】微信通知配置为空")
         return False
 
+    try:
+        validate_outbound_url(webhook_url)
+    except OutboundURLBlockedError as exc:
+        logger.warning(f"【{account_id}】微信通知Webhook被安全策略拦截: {exc}")
+        return False
+
     data = {'msgtype': 'text', 'text': {'content': message}}
     async with aiohttp.ClientSession() as session:
-        async with session.post(webhook_url, json=data, timeout=10) as response:
+        async with session.post(webhook_url, json=data, timeout=10, allow_redirects=False) as response:
             if response.status == 200:
                 logger.info(f"【{account_id}】微信通知发送成功")
                 return True
@@ -479,16 +540,19 @@ async def _send_wechat_notification(config_data: Dict[str, Any], message: str, *
 
 
 async def _send_telegram_notification(config_data: Dict[str, Any], message: str, *, account_id: str = '') -> bool:
-    bot_token = config_data.get('bot_token', '')
+    bot_token = str(config_data.get('bot_token', '') or '').strip()
     chat_id = config_data.get('chat_id', '')
     if not all([bot_token, chat_id]):
         logger.warning(f"【{account_id}】Telegram通知配置不完整")
+        return False
+    if not _SAFE_TELEGRAM_BOT_TOKEN_RE.fullmatch(bot_token):
+        logger.warning(f"【{account_id}】Telegram Bot Token 格式非法，已拒绝发送")
         return False
 
     api_url = f'https://api.telegram.org/bot{bot_token}/sendMessage'
     data = {'chat_id': chat_id, 'text': message, 'parse_mode': 'HTML'}
     async with aiohttp.ClientSession() as session:
-        async with session.post(api_url, json=data, timeout=10) as response:
+        async with session.post(api_url, json=data, timeout=10, allow_redirects=False) as response:
             if response.status == 200:
                 logger.info(f"【{account_id}】Telegram通知发送成功")
                 return True

@@ -3,16 +3,55 @@
 提供受秘钥保护的远程过滑块服务端接口
 """
 
+import asyncio
 import hmac
 import os
+import re
+from typing import Optional, Tuple
 
 from fastapi import APIRouter
 from loguru import logger
 from pydantic import BaseModel
 
+from utils.outbound_guard import (
+    OutboundURLBlockedError,
+    SLIDER_ALLOWED_DOMAINS,
+    validate_outbound_url,
+)
+from utils.security_helpers import is_safe_account_id
+
 
 # 创建路由器
 router = APIRouter(prefix="/api/captcha", tags=["captcha"])
+
+_SLIDER_SEMAPHORE_STATE: Optional[Tuple[int, int, asyncio.Semaphore]] = None
+
+
+def _get_slider_concurrency_limit() -> int:
+    raw = (os.environ.get("XY_SLIDER_REMOTE_MAX_CONCURRENCY") or "2").strip()
+    try:
+        limit = int(raw)
+    except ValueError:
+        limit = 2
+    return max(1, min(limit, 10))
+
+
+def _get_slider_semaphore() -> asyncio.Semaphore:
+    """获取绑定到当前事件循环的并发限流信号量。"""
+    global _SLIDER_SEMAPHORE_STATE
+    loop_id = id(asyncio.get_running_loop())
+    limit = _get_slider_concurrency_limit()
+    if (
+        _SLIDER_SEMAPHORE_STATE is None
+        or _SLIDER_SEMAPHORE_STATE[0] != loop_id
+        or _SLIDER_SEMAPHORE_STATE[1] != limit
+    ):
+        _SLIDER_SEMAPHORE_STATE = (loop_id, limit, asyncio.Semaphore(limit))
+    return _SLIDER_SEMAPHORE_STATE[2]
+
+
+def _is_valid_remote_account_id(account_id: str) -> bool:
+    return is_safe_account_id(account_id, allow_cjk=False)
 
 
 class SliderSolveRequest(BaseModel):
@@ -46,16 +85,35 @@ async def slider_solve(request: SliderSolveRequest):
         return {"success": False, "message": "punish 链接不能为空", "data": None}
     if not target_url.lower().startswith(("http://", "https://")):
         return {"success": False, "message": "punish 链接必须以 http:// 或 https:// 开头", "data": None}
+    try:
+        validate_outbound_url(target_url, allowed_domains=SLIDER_ALLOWED_DOMAINS)
+    except OutboundURLBlockedError as sec_err:
+        logger.warning(f"远程过滑块目标地址被安全策略拦截: {sec_err}")
+        return {"success": False, "message": f"punish 链接不合法或不在允许域名白名单内: {sec_err}", "data": None}
+
+    account_id = str(request.account_id or "external").strip() or "external"
+    if not _is_valid_remote_account_id(account_id):
+        return {"success": False, "message": "非法的 account_id 格式", "data": None}
+
+    allow_headful = os.environ.get("XY_SLIDER_REMOTE_ALLOW_HEADFUL", "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    headless = not (bool(request.show_browser) and allow_headful)
+
+    semaphore = _get_slider_semaphore()
+    try:
+        await asyncio.wait_for(semaphore.acquire(), timeout=0.5)
+    except asyncio.TimeoutError:
+        return {"success": False, "message": "远程过滑块任务繁忙，请稍后重试", "data": None}
 
     try:
         from utils.xianyu_slider_stealth import XianyuSliderStealth
         from utils.slider_orchestrator import run_slider_async_with_fallback
 
-        account_id = str(request.account_id or "external").strip() or "external"
         slider = XianyuSliderStealth(
             user_id=account_id,
             enable_learning=True,
-            headless=not bool(request.show_browser),
+            headless=headless,
         )
         result = await run_slider_async_with_fallback(
             slider,
@@ -81,4 +139,6 @@ async def slider_solve(request: SliderSolveRequest):
         }
     except Exception as exc:
         logger.error(f"远程过滑块失败: {exc}")
-        return {"success": False, "message": f"过滑块失败: {exc}", "data": None}
+        return {"success": False, "message": "过滑块处理失败，请查看服务端日志", "data": None}
+    finally:
+        semaphore.release()

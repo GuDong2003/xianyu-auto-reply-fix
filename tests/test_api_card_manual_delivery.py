@@ -201,6 +201,7 @@ class ApiCardManualDeliveryTests(unittest.TestCase):
             'DB_PATH': str(Path(cls.temp_dir) / 'api-card-tests.db'),
             'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode(),
             'SQL_LOG_ENABLED': 'false',
+            'ALLOW_INTERNAL_OUTBOUND_HOSTS': '127.0.0.1',
         }))
         cls.resources.enter_context(mock.patch.object(logger, '_log'))
         cls.resources.enter_context(mock.patch('file_log_collector.setup_file_logging'))

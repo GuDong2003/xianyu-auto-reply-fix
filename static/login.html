@@ -791,13 +791,17 @@
           };
           localStorage.setItem('user_info', JSON.stringify(userInfo));
 
-          // 检查是否有重定向URL
+          // 检查是否有重定向URL（仅允许同源相对路径，阻断开放重定向）
           const redirectUrl = localStorage.getItem('redirectAfterLogin');
           if (redirectUrl) {
-            // 清除重定向URL
             localStorage.removeItem('redirectAfterLogin');
-            // 跳转到原来的页面
-            window.location.href = redirectUrl;
+            const trimmedRedirect = String(redirectUrl).trim();
+            const isSafeRelativeRedirect = (
+              /^\/(?!\/)/.test(trimmedRedirect)
+              && !trimmedRedirect.includes('\\')
+              && !/[\u0000-\u001f\u007f]/.test(trimmedRedirect)
+            );
+            window.location.href = isSafeRelativeRedirect ? trimmedRedirect : '/admin';
           } else {
             // 默认跳转到管理页面
             window.location.href = '/admin';

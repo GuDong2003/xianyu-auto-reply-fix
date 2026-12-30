@@ -1,4 +1,5 @@
 import sqlite3
+import copy
 import os
 import sys
 import threading
@@ -15,7 +16,7 @@ import io
 import base64
 from datetime import datetime, timedelta, timezone
 from PIL import Image, ImageDraw, ImageFont
-from typing import List, Tuple, Dict, Optional, Any, Set
+from typing import List, Tuple, Dict, Optional, Any, Set, Iterable
 from urllib.parse import parse_qs, urlparse
 from cryptography.fernet import Fernet, InvalidToken
 from loguru import logger
@@ -90,26 +91,58 @@ class DBManager:
             self._migrate_plaintext_cookie_secrets()
         except Exception as e:
             logger.warning(f"迁移明文账号敏感信息失败: {e}")
+        try:
+            self._migrate_plaintext_application_secrets()
+        except Exception as e:
+            logger.warning(f"迁移明文应用凭据敏感信息失败: {e}")
+
+    _ENCRYPTED_SYSTEM_SETTING_KEYS = frozenset({'smtp_password', 'qq_reply_secret_key'})
+    _NOTIFICATION_SECRET_KEYS = frozenset({'email_password', 'secret', 'bot_token', 'device_key'})
+    _CARD_API_SECRET_KEYS = frozenset({'user_key'})
+    _PURE_PLACEHOLDER_VALUE_RE = re.compile(r'^(?:[A-Za-z][A-Za-z0-9_-]{1,23}\s+)?\{[A-Za-z_][A-Za-z0-9_]{0,63}\}$')
 
     def _init_secret_cipher(self):
-        """初始化敏感字段加密器。"""
+        """初始化敏感字段加密器（密钥文件采用原子 0o600 创建，消除权限竞争窗口）。"""
         env_key = os.getenv('SECRET_ENCRYPTION_KEY', '').strip()
         if env_key:
             key = env_key.encode('utf-8')
         else:
             db_dir = os.path.dirname(self.db_path) or '.'
+            os.makedirs(db_dir, exist_ok=True)
             self.secret_key_path = os.path.join(db_dir, '.secret_encryption.key')
             if os.path.exists(self.secret_key_path):
                 with open(self.secret_key_path, 'rb') as f:
                     key = f.read().strip()
+                if os.name != 'nt':
+                    try:
+                        os.chmod(self.secret_key_path, 0o600)
+                    except Exception:
+                        pass
             else:
-                key = Fernet.generate_key()
-                with open(self.secret_key_path, 'wb') as f:
-                    f.write(key)
+                new_key = Fernet.generate_key()
+                flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+                if hasattr(os, 'O_BINARY'):
+                    flags |= os.O_BINARY
                 try:
-                    os.chmod(self.secret_key_path, 0o600)
-                except Exception:
-                    pass
+                    fd = os.open(self.secret_key_path, flags, 0o600)
+                    try:
+                        with os.fdopen(fd, 'wb') as f:
+                            f.write(new_key)
+                    except Exception:
+                        try:
+                            os.close(fd)
+                        except OSError:
+                            pass
+                        raise
+                    if os.name != 'nt':
+                        try:
+                            os.chmod(self.secret_key_path, 0o600)
+                        except Exception:
+                            pass
+                    key = new_key
+                except FileExistsError:
+                    with open(self.secret_key_path, 'rb') as f:
+                        key = f.read().strip()
 
         self.secret_fernet = Fernet(key)
 
@@ -173,6 +206,287 @@ class DBManager:
             if updated_count:
                 self.conn.commit()
                 logger.info(f"已迁移 {updated_count} 条 cookies 敏感字段为密文存储")
+
+    def _encrypt_json_secrets(
+        self,
+        raw_value: Any,
+        *,
+        secret_keys: Iterable[str],
+        encrypt_headers: bool = True,
+    ) -> Tuple[Any, bool]:
+        """对 JSON 对象或 JSON 字符串中的敏感字段及敏感请求头幂等加密，返回 (结果, 是否有字段发生变化)。"""
+        if raw_value is None or raw_value == '':
+            return raw_value, False
+
+        was_str = isinstance(raw_value, str)
+        if was_str:
+            try:
+                parsed = json.loads(raw_value)
+            except (json.JSONDecodeError, TypeError):
+                return raw_value, False
+        elif isinstance(raw_value, dict):
+            parsed = copy.deepcopy(raw_value)
+        else:
+            return raw_value, False
+
+        if not isinstance(parsed, dict):
+            return raw_value, False
+
+        from utils.security_helpers import is_sensitive_header_name
+
+        changed = False
+        secret_key_set = set(secret_keys)
+
+        for key in secret_key_set:
+            if key in parsed and isinstance(parsed[key], str):
+                val = parsed[key]
+                if val.strip() and not self._is_encrypted_secret(val):
+                    parsed[key] = self._encrypt_secret(val)
+                    changed = True
+
+        if encrypt_headers and 'headers' in parsed:
+            raw_headers = parsed.get('headers')
+            headers_was_str = isinstance(raw_headers, str)
+            headers_dict = None
+            if isinstance(raw_headers, dict):
+                headers_dict = dict(raw_headers)
+            elif headers_was_str and raw_headers.strip():
+                try:
+                    loaded_headers = json.loads(raw_headers)
+                    if isinstance(loaded_headers, dict):
+                        headers_dict = loaded_headers
+                except (json.JSONDecodeError, TypeError):
+                    headers_dict = None
+
+            if headers_dict is not None:
+                headers_changed = False
+                for hk, hv in list(headers_dict.items()):
+                    if (
+                        is_sensitive_header_name(hk)
+                        and isinstance(hv, str)
+                        and hv.strip()
+                        and not self._is_encrypted_secret(hv)
+                        and not self._PURE_PLACEHOLDER_VALUE_RE.match(hv.strip())
+                    ):
+                        headers_dict[hk] = self._encrypt_secret(hv)
+                        headers_changed = True
+                if headers_changed:
+                    parsed['headers'] = (
+                        json.dumps(headers_dict, ensure_ascii=False)
+                        if headers_was_str
+                        else headers_dict
+                    )
+                    changed = True
+
+        if not changed:
+            return raw_value, False
+
+        if was_str:
+            return json.dumps(parsed, ensure_ascii=False), True
+        return parsed, True
+
+    def _decrypt_json_secrets(
+        self,
+        raw_value: Any,
+        *,
+        secret_keys: Iterable[str],
+        decrypt_headers: bool = True,
+    ) -> Any:
+        """对 JSON 对象或 JSON 字符串中的敏感字段及敏感请求头透明解密。"""
+        if raw_value is None or raw_value == '':
+            return raw_value
+
+        was_str = isinstance(raw_value, str)
+        if was_str:
+            if 'enc$' not in raw_value:
+                return raw_value
+            try:
+                parsed = json.loads(raw_value)
+            except (json.JSONDecodeError, TypeError):
+                return raw_value
+        elif isinstance(raw_value, dict):
+            parsed = copy.deepcopy(raw_value)
+        else:
+            return raw_value
+
+        if not isinstance(parsed, dict):
+            return raw_value
+
+        from utils.security_helpers import is_sensitive_header_name
+
+        changed = False
+        for key in set(secret_keys):
+            if key in parsed and isinstance(parsed[key], str) and self._is_encrypted_secret(parsed[key]):
+                parsed[key] = self._decrypt_secret(parsed[key])
+                changed = True
+
+        if decrypt_headers and 'headers' in parsed:
+            raw_headers = parsed.get('headers')
+            headers_was_str = isinstance(raw_headers, str)
+            headers_dict = None
+            if isinstance(raw_headers, dict):
+                headers_dict = dict(raw_headers)
+            elif headers_was_str and 'enc$' in raw_headers:
+                try:
+                    loaded_headers = json.loads(raw_headers)
+                    if isinstance(loaded_headers, dict):
+                        headers_dict = loaded_headers
+                except (json.JSONDecodeError, TypeError):
+                    headers_dict = None
+
+            if headers_dict is not None:
+                headers_changed = False
+                for hk, hv in list(headers_dict.items()):
+                    if is_sensitive_header_name(hk) and isinstance(hv, str) and self._is_encrypted_secret(hv):
+                        headers_dict[hk] = self._decrypt_secret(hv)
+                        headers_changed = True
+                if headers_changed:
+                    parsed['headers'] = (
+                        json.dumps(headers_dict, ensure_ascii=False)
+                        if headers_was_str
+                        else headers_dict
+                    )
+                    changed = True
+
+        if not changed:
+            return raw_value
+        return json.dumps(parsed, ensure_ascii=False) if was_str else parsed
+
+    def _encrypt_notification_config_for_storage(self, config: Any) -> Any:
+        if config is None:
+            return None
+        if isinstance(config, dict):
+            encrypted_dict, _ = self._encrypt_json_secrets(
+                config,
+                secret_keys=self._NOTIFICATION_SECRET_KEYS,
+                encrypt_headers=True,
+            )
+            return json.dumps(encrypted_dict, ensure_ascii=False)
+        encrypted_str, _ = self._encrypt_json_secrets(
+            str(config),
+            secret_keys=self._NOTIFICATION_SECRET_KEYS,
+            encrypt_headers=True,
+        )
+        return encrypted_str
+
+    def _decrypt_notification_config(self, config: Any) -> Any:
+        return self._decrypt_json_secrets(
+            config,
+            secret_keys=self._NOTIFICATION_SECRET_KEYS,
+            decrypt_headers=True,
+        )
+
+    def _encrypt_api_config_for_storage(self, api_config: Any) -> Optional[str]:
+        if api_config is None:
+            return None
+        if isinstance(api_config, dict):
+            encrypted_dict, _ = self._encrypt_json_secrets(
+                api_config,
+                secret_keys=self._CARD_API_SECRET_KEYS,
+                encrypt_headers=True,
+            )
+            return json.dumps(encrypted_dict, ensure_ascii=False)
+        encrypted_str, _ = self._encrypt_json_secrets(
+            str(api_config),
+            secret_keys=self._CARD_API_SECRET_KEYS,
+            encrypt_headers=True,
+        )
+        return encrypted_str
+
+    def _parse_and_decrypt_api_config(self, raw_api_config: Any) -> Any:
+        if not raw_api_config:
+            return raw_api_config
+        if isinstance(raw_api_config, dict):
+            return self._decrypt_json_secrets(
+                raw_api_config,
+                secret_keys=self._CARD_API_SECRET_KEYS,
+                decrypt_headers=True,
+            )
+        try:
+            parsed = json.loads(raw_api_config)
+        except (json.JSONDecodeError, TypeError):
+            return raw_api_config
+        if isinstance(parsed, dict):
+            return self._decrypt_json_secrets(
+                parsed,
+                secret_keys=self._CARD_API_SECRET_KEYS,
+                decrypt_headers=True,
+            )
+        return parsed
+
+    def _migrate_plaintext_application_secrets(self):
+        """静默迁移 AI API Key、敏感系统设置、通知渠道凭据及卡券 api_config 敏感字段为密文存储。"""
+        with self.lock:
+            cursor = self.conn.cursor()
+            total_updated = 0
+
+            # 1. ai_reply_settings.api_key
+            cursor.execute("SELECT cookie_id, api_key FROM ai_reply_settings WHERE api_key IS NOT NULL AND api_key != ''")
+            for cookie_id, api_key in cursor.fetchall():
+                if api_key and not self._is_encrypted_secret(api_key):
+                    cursor.execute(
+                        "UPDATE ai_reply_settings SET api_key = ? WHERE cookie_id = ?",
+                        (self._encrypt_secret(api_key), cookie_id),
+                    )
+                    total_updated += 1
+
+            # 2. ai_config_presets.api_key
+            cursor.execute("SELECT id, api_key FROM ai_config_presets WHERE api_key IS NOT NULL AND api_key != ''")
+            for preset_id, api_key in cursor.fetchall():
+                if api_key and not self._is_encrypted_secret(api_key):
+                    cursor.execute(
+                        "UPDATE ai_config_presets SET api_key = ? WHERE id = ?",
+                        (self._encrypt_secret(api_key), preset_id),
+                    )
+                    total_updated += 1
+
+            # 3. system_settings 中的敏感凭据
+            placeholders = ','.join(['?'] * len(self._ENCRYPTED_SYSTEM_SETTING_KEYS))
+            cursor.execute(
+                f"SELECT key, value FROM system_settings WHERE key IN ({placeholders}) AND value IS NOT NULL AND value != ''",
+                tuple(self._ENCRYPTED_SYSTEM_SETTING_KEYS),
+            )
+            for key_name, val in cursor.fetchall():
+                if val and not self._is_encrypted_secret(val):
+                    cursor.execute(
+                        "UPDATE system_settings SET value = ? WHERE key = ?",
+                        (self._encrypt_secret(val), key_name),
+                    )
+                    total_updated += 1
+
+            # 4. notification_channels.config 中的敏感凭据
+            cursor.execute("SELECT id, config FROM notification_channels WHERE config IS NOT NULL AND config != ''")
+            for ch_id, cfg in cursor.fetchall():
+                encrypted_cfg, changed = self._encrypt_json_secrets(
+                    cfg,
+                    secret_keys=self._NOTIFICATION_SECRET_KEYS,
+                    encrypt_headers=True,
+                )
+                if changed:
+                    cursor.execute(
+                        "UPDATE notification_channels SET config = ? WHERE id = ?",
+                        (encrypted_cfg, ch_id),
+                    )
+                    total_updated += 1
+
+            # 5. cards.api_config 中的敏感凭据
+            cursor.execute("SELECT id, api_config FROM cards WHERE api_config IS NOT NULL AND api_config != ''")
+            for card_id, api_cfg in cursor.fetchall():
+                encrypted_cfg, changed = self._encrypt_json_secrets(
+                    api_cfg,
+                    secret_keys=self._CARD_API_SECRET_KEYS,
+                    encrypt_headers=True,
+                )
+                if changed:
+                    cursor.execute(
+                        "UPDATE cards SET api_config = ? WHERE id = ?",
+                        (encrypted_cfg, card_id),
+                    )
+                    total_updated += 1
+
+            if total_updated:
+                self.conn.commit()
+                logger.info(f"已迁移 {total_updated} 条应用敏感凭据为密文存储")
 
     def _normalize_order_status(self, status: str) -> str:
         """标准化订单状态，统一为系统内部状态值。"""
@@ -1122,13 +1436,17 @@ Cookie数量: {cookie_count}
                     WHERE key = 'show_default_login_info' AND value != 'false'
                 ''')
 
-            # 升级旧安装时撤销公开秘钥，保留管理员自行设置的秘钥。
-            cursor.execute('''
-                UPDATE system_settings
-                SET value = '', updated_at = CURRENT_TIMESTAMP
-                WHERE key = 'qq_reply_secret_key'
-                  AND TRIM(value) IN (?, ?, ?)
-            ''', ('xianyu_qq_reply_2024', 'xianyu_api_secret_2024', 'zhinina_test_key'))
+            # 升级旧安装时撤销公开秘钥，保留管理员自行设置的秘钥（兼容明文与已加密存储）。
+            cursor.execute("SELECT value FROM system_settings WHERE key = 'qq_reply_secret_key'")
+            qq_key_row = cursor.fetchone()
+            if qq_key_row and qq_key_row[0]:
+                decrypted_qq_key = self._decrypt_secret(qq_key_row[0]).strip()
+                if decrypted_qq_key in ('xianyu_qq_reply_2024', 'xianyu_api_secret_2024', 'zhinina_test_key'):
+                    cursor.execute('''
+                        UPDATE system_settings
+                        SET value = '', updated_at = CURRENT_TIMESTAMP
+                        WHERE key = 'qq_reply_secret_key'
+                    ''')
 
             # 检查并升级数据库
             self.check_and_upgrade_db(cursor)
@@ -3608,7 +3926,7 @@ Cookie数量: {cookie_count}
                     cookie_id,
                     settings.get('ai_enabled', False),
                     settings.get('model_name', 'qwen-plus'),
-                    settings.get('api_key', ''),
+                    self._encrypt_secret(settings.get('api_key', '')),
                     settings.get('base_url', 'https://dashscope.aliyuncs.com/compatible-mode/v1'),
                     settings.get('api_type', ''),
                     settings.get('max_discount_percent', 10),
@@ -3645,7 +3963,7 @@ Cookie数量: {cookie_count}
                     return {
                         'ai_enabled': bool(result[0]),
                         'model_name': result[1],
-                        'api_key': result[2],
+                        'api_key': self._decrypt_secret(result[2]),
                         'base_url': result[3],
                         'api_type': result[4] or '',
                         'max_discount_percent': result[5],
@@ -3708,7 +4026,7 @@ Cookie数量: {cookie_count}
                     result[cookie_id] = {
                         'ai_enabled': bool(row[1]),
                         'model_name': row[2],
-                        'api_key': row[3],
+                        'api_key': self._decrypt_secret(row[3]),
                         'base_url': row[4],
                         'api_type': row[5] or '',
                         'max_discount_percent': row[6],
@@ -3740,7 +4058,7 @@ Cookie数量: {cookie_count}
                     base_url = excluded.base_url,
                     api_type = excluded.api_type,
                     updated_at = CURRENT_TIMESTAMP
-                ''', (user_id, preset_name, model_name, api_key, base_url, api_type))
+                ''', (user_id, preset_name, model_name, self._encrypt_secret(api_key), base_url, api_type))
                 self.conn.commit()
                 preset_id = cursor.lastrowid
                 logger.debug(f"保存AI配置预设: user_id={user_id}, preset_name={preset_name}")
@@ -3766,7 +4084,7 @@ Cookie数量: {cookie_count}
                         'id': row[0],
                         'preset_name': row[1],
                         'model_name': row[2],
-                        'api_key': row[3],
+                        'api_key': self._decrypt_secret(row[3]),
                         'base_url': row[4],
                         'api_type': row[5] or '',
                         'created_at': row[6],
@@ -3911,10 +4229,11 @@ Cookie数量: {cookie_count}
         with self.lock:
             try:
                 cursor = self.conn.cursor()
+                encrypted_config = self._encrypt_notification_config_for_storage(config)
                 cursor.execute('''
                 INSERT INTO notification_channels (name, type, config, user_id)
                 VALUES (?, ?, ?, ?)
-                ''', (name, channel_type, config, user_id))
+                ''', (name, channel_type, encrypted_config, user_id))
                 self.conn.commit()
                 channel_id = cursor.lastrowid
                 logger.debug(f"创建通知渠道: {name} (ID: {channel_id})")
@@ -3949,7 +4268,7 @@ Cookie数量: {cookie_count}
                         'id': row[0],
                         'name': row[1],
                         'type': row[2],
-                        'config': row[3],
+                        'config': self._decrypt_notification_config(row[3]),
                         'enabled': bool(row[4]),
                         'created_at': row[5],
                         'updated_at': row[6]
@@ -3982,7 +4301,7 @@ Cookie数量: {cookie_count}
                         'id': row[0],
                         'name': row[1],
                         'type': row[2],
-                        'config': row[3],
+                        'config': self._decrypt_notification_config(row[3]),
                         'enabled': bool(row[4]),
                         'created_at': row[5],
                         'updated_at': row[6],
@@ -3998,18 +4317,19 @@ Cookie数量: {cookie_count}
         with self.lock:
             try:
                 cursor = self.conn.cursor()
+                encrypted_config = self._encrypt_notification_config_for_storage(config)
                 if user_id is not None:
                     cursor.execute('''
                     UPDATE notification_channels
                     SET name = ?, config = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ? AND user_id = ?
-                    ''', (name, config, enabled, channel_id, user_id))
+                    ''', (name, encrypted_config, enabled, channel_id, user_id))
                 else:
                     cursor.execute('''
                     UPDATE notification_channels
                     SET name = ?, config = ?, enabled = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
-                    ''', (name, config, enabled, channel_id))
+                    ''', (name, encrypted_config, enabled, channel_id))
                 self.conn.commit()
                 logger.debug(f"更新通知渠道: {channel_id}")
                 return cursor.rowcount > 0
@@ -4075,7 +4395,7 @@ Cookie数量: {cookie_count}
                         'enabled': bool(row[2]),
                         'channel_name': row[3],
                         'channel_type': row[4],
-                        'channel_config': row[5]
+                        'channel_config': self._decrypt_notification_config(row[5])
                     })
 
                 return notifications
@@ -4109,7 +4429,7 @@ Cookie数量: {cookie_count}
                         'enabled': bool(row[3]),
                         'channel_name': row[4],
                         'channel_type': row[5],
-                        'channel_config': row[6]
+                        'channel_config': self._decrypt_notification_config(row[6])
                     })
 
                 return result
@@ -4698,6 +5018,61 @@ Cookie数量: {cookie_count}
                         ]
                         parsed_tables['system_settings'] = (settings_cols, filtered_settings_rows)
 
+                # 对导入表中的应用敏感凭据执行幂等加密（支持旧明文备份自动升级与密文备份无损重导）
+                for _api_key_table in ('ai_reply_settings', 'ai_config_presets'):
+                    _entry = parsed_tables.get(_api_key_table)
+                    if _entry and _entry[1]:
+                        _cols, _rows = _entry
+                        if 'api_key' in _cols:
+                            _idx = _cols.index('api_key')
+                            _new_rows = []
+                            for _r in _rows:
+                                _nr = list(_r)
+                                if _nr[_idx] not in (None, ''):
+                                    _nr[_idx] = self._encrypt_secret(_nr[_idx])
+                                _new_rows.append(_nr)
+                            parsed_tables[_api_key_table] = (_cols, _new_rows)
+
+                _ss_entry = parsed_tables.get('system_settings')
+                if _ss_entry and _ss_entry[1]:
+                    _cols, _rows = _ss_entry
+                    if 'key' in _cols and 'value' in _cols:
+                        _k_idx = _cols.index('key')
+                        _v_idx = _cols.index('value')
+                        _new_rows = []
+                        for _r in _rows:
+                            _nr = list(_r)
+                            if _nr[_k_idx] in self._ENCRYPTED_SYSTEM_SETTING_KEYS and _nr[_v_idx] not in (None, ''):
+                                _nr[_v_idx] = self._encrypt_secret(_nr[_v_idx])
+                            _new_rows.append(_nr)
+                        parsed_tables['system_settings'] = (_cols, _new_rows)
+
+                _nc_entry = parsed_tables.get('notification_channels')
+                if _nc_entry and _nc_entry[1]:
+                    _cols, _rows = _nc_entry
+                    if 'config' in _cols:
+                        _c_idx = _cols.index('config')
+                        _new_rows = []
+                        for _r in _rows:
+                            _nr = list(_r)
+                            if _nr[_c_idx] not in (None, ''):
+                                _nr[_c_idx] = self._encrypt_notification_config_for_storage(_nr[_c_idx])
+                            _new_rows.append(_nr)
+                        parsed_tables['notification_channels'] = (_cols, _new_rows)
+
+                _cards_entry = parsed_tables.get('cards')
+                if _cards_entry and _cards_entry[1]:
+                    _cols, _rows = _cards_entry
+                    if 'api_config' in _cols:
+                        _a_idx = _cols.index('api_config')
+                        _new_rows = []
+                        for _r in _rows:
+                            _nr = list(_r)
+                            if _nr[_a_idx] not in (None, ''):
+                                _nr[_a_idx] = self._encrypt_api_config_for_storage(_nr[_a_idx])
+                            _new_rows.append(_nr)
+                        parsed_tables['cards'] = (_cols, _new_rows)
+
                 # 开始事务
                 self._execute_sql(cursor, "BEGIN TRANSACTION")
 
@@ -4767,7 +5142,12 @@ Cookie数量: {cookie_count}
                 cursor = self.conn.cursor()
                 self._execute_sql(cursor, "SELECT value FROM system_settings WHERE key = ?", (key,))
                 result = cursor.fetchone()
-                return result[0] if result else None
+                if not result:
+                    return None
+                val = result[0]
+                if key in self._ENCRYPTED_SYSTEM_SETTING_KEYS and val:
+                    return self._decrypt_secret(val)
+                return val
             except Exception as e:
                 logger.error(f"获取系统设置失败: {e}")
                 return None
@@ -4776,11 +5156,16 @@ Cookie数量: {cookie_count}
         """设置系统设置"""
         with self.lock:
             try:
+                stored_value = (
+                    self._encrypt_secret(value)
+                    if key in self._ENCRYPTED_SYSTEM_SETTING_KEYS and value
+                    else value
+                )
                 cursor = self.conn.cursor()
                 cursor.execute('''
                 INSERT OR REPLACE INTO system_settings (key, value, description, updated_at)
                 VALUES (?, ?, ?, CURRENT_TIMESTAMP)
-                ''', (key, value, description))
+                ''', (key, stored_value, description))
                 self.conn.commit()
                 logger.debug(f"设置系统设置: {key}")
                 return True
@@ -4798,7 +5183,8 @@ Cookie数量: {cookie_count}
 
                 settings = {}
                 for row in cursor.fetchall():
-                    settings[row[0]] = row[1]
+                    k, v = row[0], row[1]
+                    settings[k] = self._decrypt_secret(v) if (k in self._ENCRYPTED_SYSTEM_SETTING_KEYS and v) else v
 
                 return settings
             except Exception as e:
@@ -5083,17 +5469,17 @@ Cookie数量: {cookie_count}
                 return False
 
     def generate_verification_code(self) -> str:
-        """生成6位数字验证码"""
-        return ''.join(random.choices(string.digits, k=6))
+        """生成6位密码学安全数字验证码"""
+        return ''.join(secrets.choice(string.digits) for _ in range(6))
 
     def generate_captcha(self) -> Tuple[str, str]:
         """生成图形验证码
         返回: (验证码文本, base64编码的图片)
         """
         try:
-            # 生成4位随机验证码（数字+字母）
+            # 生成4位密码学安全随机验证码（数字+字母）
             chars = string.ascii_uppercase + string.digits
-            captcha_text = ''.join(random.choices(chars, k=4))
+            captcha_text = ''.join(secrets.choice(chars) for _ in range(4))
 
             # 创建图片
             width, height = 120, 40
@@ -5149,7 +5535,7 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"生成图形验证码失败: {e}")
             # 返回简单的文本验证码作为备用
-            simple_code = ''.join(random.choices(string.digits, k=4))
+            simple_code = ''.join(secrets.choice(string.digits) for _ in range(4))
             return simple_code, ""
 
     def save_captcha(self, session_id: str, captcha_text: str, expires_minutes: int = 5) -> bool:
@@ -5176,29 +5562,34 @@ Cookie数量: {cookie_count}
                 return False
 
     def verify_captcha(self, session_id: str, user_input: str) -> bool:
-        """验证图形验证码"""
+        """验证图形验证码（无论成功与否单次消费，防止在线爆破同一验证码）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 current_time = time.time()
 
-                # 查找有效的验证码
+                # 查找该会话最新有效验证码
                 cursor.execute('''
-                SELECT id FROM captcha_codes
-                WHERE session_id = ? AND code = ? AND expires_at > ?
+                SELECT id, code FROM captcha_codes
+                WHERE session_id = ? AND expires_at > ?
                 ORDER BY created_at DESC LIMIT 1
-                ''', (session_id, user_input.upper(), current_time))
+                ''', (session_id, current_time))
 
                 row = cursor.fetchone()
-                if row:
-                    # 删除已使用的验证码
-                    cursor.execute('DELETE FROM captcha_codes WHERE id = ?', (row[0],))
-                    self.conn.commit()
+                if not row:
+                    logger.warning(f"图形验证码不存在或已过期: {session_id}")
+                    return False
+
+                code_id, expected_code = row[0], str(row[1] or '')
+                matched = hmac.compare_digest(str(user_input or '').strip().upper(), expected_code.upper())
+                # 无论匹配与否均立即作废该会话当前验证码，防止暴力猜测
+                cursor.execute('DELETE FROM captcha_codes WHERE session_id = ?', (session_id,))
+                self.conn.commit()
+                if matched:
                     logger.debug(f"图形验证码验证成功: {session_id}")
                     return True
-                else:
-                    logger.warning(f"图形验证码验证失败: {session_id} - {user_input}")
-                    return False
+                logger.warning(f"图形验证码验证失败（已作废需刷新）: {session_id}")
+                return False
             except Exception as e:
                 logger.error(f"验证图形验证码失败: {e}")
                 return False
@@ -5216,6 +5607,8 @@ Cookie数量: {cookie_count}
                 ''', (email, code, code_type, expires_at))
 
                 self.conn.commit()
+                if hasattr(self, '_email_code_failed_attempts'):
+                    self._email_code_failed_attempts.pop((email.strip().lower(), code_type), None)
                 logger.info(f"保存验证码成功: {email} ({code_type})")
                 return True
             except Exception as e:
@@ -5223,32 +5616,51 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return False
 
-    def verify_email_code(self, email: str, code: str, code_type: str = 'register') -> bool:
-        """验证邮箱验证码"""
+    def verify_email_code(self, email: str, code: str, code_type: str = 'register', max_attempts: int = 5) -> bool:
+        """验证邮箱验证码（增加连续失败次数上限，超过上限立即作废当前活跃验证码）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 current_time = time.time()
+                attempt_key = (str(email or '').strip().lower(), str(code_type or 'register'))
+                if not hasattr(self, '_email_code_failed_attempts'):
+                    self._email_code_failed_attempts = {}
 
-                # 查找有效的验证码
+                # 查找该邮箱最新未使用的有效验证码
                 cursor.execute('''
-                SELECT id FROM email_verifications
-                WHERE email = ? AND code = ? AND type = ? AND expires_at > ? AND used = FALSE
-                ORDER BY created_at DESC LIMIT 1
-                ''', (email, code, code_type, current_time))
+                SELECT id, code FROM email_verifications
+                WHERE email = ? AND type = ? AND expires_at > ? AND used = FALSE
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                ''', (email, code_type, current_time))
 
                 row = cursor.fetchone()
-                if row:
-                    # 标记验证码为已使用
+                if row and hmac.compare_digest(str(code or '').strip(), str(row[1] or '').strip()):
                     cursor.execute('''
                     UPDATE email_verifications SET used = TRUE WHERE id = ?
                     ''', (row[0],))
                     self.conn.commit()
+                    self._email_code_failed_attempts.pop(attempt_key, None)
                     logger.info(f"验证码验证成功: {email} ({code_type})")
                     return True
-                else:
-                    logger.warning(f"验证码验证失败: {email} - {code} ({code_type})")
-                    return False
+
+                # 记录失败次数，达到上限后作废该邮箱同类型未使用的活跃验证码
+                if row:
+                    if len(self._email_code_failed_attempts) > 10000:
+                        self._email_code_failed_attempts.clear()
+                    failures = self._email_code_failed_attempts.get(attempt_key, 0) + 1
+                    self._email_code_failed_attempts[attempt_key] = failures
+                    if failures >= max(1, int(max_attempts)):
+                        cursor.execute('''
+                        UPDATE email_verifications SET used = TRUE
+                        WHERE email = ? AND type = ? AND used = FALSE
+                        ''', (email, code_type))
+                        self.conn.commit()
+                        self._email_code_failed_attempts.pop(attempt_key, None)
+                        logger.warning(f"邮箱验证码连续失败达到上限({failures}次)，已自动作废: {email} ({code_type})")
+                        return False
+
+                logger.warning(f"验证码验证失败: {email} ({code_type})")
+                return False
             except Exception as e:
                 logger.error(f"验证邮箱验证码失败: {e}")
                 return False
@@ -5311,32 +5723,59 @@ Cookie数量: {cookie_count}
     async def _send_email_via_smtp(self, email: str, subject: str, text_content: str,
                                  smtp_server: str, smtp_port: int, smtp_user: str,
                                  smtp_password: str, smtp_from: str, smtp_use_tls: bool, smtp_use_ssl: bool) -> bool:
-        """使用SMTP方式发送邮件"""
+        """使用SMTP方式发送邮件（严格校验证书、显式超时，并卸载到后台线程避免阻塞事件循环）"""
         try:
+            import asyncio
             import smtplib
+            import ssl
             from email.mime.text import MIMEText
             from email.mime.multipart import MIMEMultipart
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
 
-            msg = MIMEMultipart()
-            msg['Subject'] = subject
-            msg['From'] = smtp_from
-            msg['To'] = email
+            try:
+                validate_outbound_host(smtp_server, int(smtp_port))
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"SMTP 服务器地址被安全策略拦截: {sec_err}")
+                return False
 
-            msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
+            def _send_sync() -> None:
+                msg = MIMEMultipart()
+                msg['Subject'] = subject
+                msg['From'] = smtp_from
+                msg['To'] = email
+                msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
 
-            if smtp_use_ssl:
-                server = smtplib.SMTP_SSL(smtp_server, smtp_port)
-            else:
-                server = smtplib.SMTP(smtp_server, smtp_port)
+                tls_context = ssl.create_default_context()
+                server = None
+                try:
+                    if smtp_use_ssl:
+                        server = smtplib.SMTP_SSL(
+                            smtp_server,
+                            smtp_port,
+                            timeout=30,
+                            context=tls_context,
+                        )
+                    else:
+                        server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
 
-            server.ehlo()
-            if smtp_use_tls and not smtp_use_ssl:
-                server.starttls()
-                server.ehlo()
+                    server.ehlo()
+                    if smtp_use_tls and not smtp_use_ssl:
+                        server.starttls(context=tls_context)
+                        server.ehlo()
 
-            server.login(smtp_user, smtp_password)
-            server.sendmail(smtp_user, [email], msg.as_string())
-            server.quit()
+                    server.login(smtp_user, smtp_password)
+                    server.sendmail(smtp_user, [email], msg.as_string())
+                finally:
+                    if server is not None:
+                        try:
+                            server.quit()
+                        except Exception:
+                            try:
+                                server.close()
+                            except Exception:
+                                pass
+
+            await asyncio.to_thread(_send_sync)
 
             logger.info(f"验证码邮件发送成功(SMTP): {email}")
             return True
@@ -5356,6 +5795,12 @@ Cookie数量: {cookie_count}
             if not api_url:
                 logger.warning(f"未配置 verification_email_api_url，无法通过 API 渠道发送验证码邮件: {email}")
                 return False
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"验证码邮件 API 地址被安全策略拦截: {sec_err}")
+                return False
             params = {
                 'subject': subject,
                 'receiveUser': email,
@@ -5365,7 +5810,7 @@ Cookie数量: {cookie_count}
             async with aiohttp.ClientSession() as session:
                 try:
                     logger.info(f"使用API发送验证码邮件: {email}")
-                    async with session.get(api_url, params=params, timeout=15) as response:
+                    async with session.get(api_url, params=params, timeout=15, allow_redirects=False) as response:
                         response_text = await response.text()
                         logger.info(f"邮件API响应: {response.status}")
 
@@ -5424,14 +5869,8 @@ Cookie数量: {cookie_count}
                     if cursor.fetchone()[0] > 0:
                         raise ValueError(f"卡券名称已存在：{name}")
 
-                # 处理api_config参数 - 如果是字典则转换为JSON字符串
-                api_config_str = None
-                if api_config is not None:
-                    if isinstance(api_config, dict):
-                        import json
-                        api_config_str = json.dumps(api_config)
-                    else:
-                        api_config_str = str(api_config)
+                # 处理api_config参数 - 加密敏感字段并序列化为JSON字符串
+                api_config_str = self._encrypt_api_config_for_storage(api_config)
 
                 cursor.execute('''
                 INSERT INTO cards (name, type, api_config, text_content, data_content, image_url,
@@ -5478,15 +5917,8 @@ Cookie数量: {cookie_count}
 
                 cards = []
                 for row in cursor.fetchall():
-                    # 解析api_config JSON字符串
-                    api_config = row[3]
-                    if api_config:
-                        try:
-                            import json
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            # 如果解析失败，保持原始字符串
-                            pass
+                    # 解析并解密 api_config JSON 字符串
+                    api_config = self._parse_and_decrypt_api_config(row[3])
 
                     cards.append({
                         'id': row[0],
@@ -5535,15 +5967,8 @@ Cookie数量: {cookie_count}
 
                 row = cursor.fetchone()
                 if row:
-                    # 解析api_config JSON字符串
-                    api_config = row[3]
-                    if api_config:
-                        try:
-                            import json
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            # 如果解析失败，保持原始字符串
-                            pass
+                    # 解析并解密 api_config JSON 字符串
+                    api_config = self._parse_and_decrypt_api_config(row[3])
 
                     return {
                         'id': row[0],
@@ -5585,14 +6010,8 @@ Cookie数量: {cookie_count}
 
         with self.lock:
             try:
-                # 处理api_config参数
-                api_config_str = None
-                if api_config is not None:
-                    if isinstance(api_config, dict):
-                        import json
-                        api_config_str = json.dumps(api_config)
-                    else:
-                        api_config_str = str(api_config)
+                # 处理api_config参数 - 加密敏感字段并序列化为JSON字符串
+                api_config_str = self._encrypt_api_config_for_storage(api_config)
 
                 cursor = self.conn.cursor()
 
@@ -5930,12 +6349,7 @@ Cookie数量: {cookie_count}
                     if only_non_multi_spec and spec_fields['has_spec_rules']:
                         continue
 
-                    api_config = row[9]
-                    if api_config:
-                        try:
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    api_config = self._parse_and_decrypt_api_config(row[9])
 
                     rules.append({
                         'id': row[0],
@@ -6018,12 +6432,7 @@ Cookie数量: {cookie_count}
                     )
                     if only_non_multi_spec and spec_fields['has_spec_rules']:
                         continue
-                    api_config = row[9]
-                    if api_config:
-                        try:
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    api_config = self._parse_and_decrypt_api_config(row[9])
                     rules.append({
                         'id': row[0],
                         'keyword': row[1],
@@ -6127,12 +6536,7 @@ Cookie数量: {cookie_count}
                     if not matched:
                         continue
 
-                    api_config = row[9]
-                    if api_config:
-                        try:
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    api_config = self._parse_and_decrypt_api_config(row[9])
 
                     spec_fields = self._build_delivery_rule_spec_fields(
                         row[23], row[22], row[16], row[17], row[18], row[19], row[20],
@@ -6746,12 +7150,7 @@ Cookie数量: {cookie_count}
                     if not matched:
                         continue
 
-                    api_config = row[9]
-                    if api_config:
-                        try:
-                            api_config = json.loads(api_config)
-                        except (json.JSONDecodeError, TypeError):
-                            pass
+                    api_config = self._parse_and_decrypt_api_config(row[9])
 
                     spec_fields = self._build_delivery_rule_spec_fields(
                         row[23], row[22], row[16], row[17], row[18], row[19], row[20],
@@ -8941,58 +9340,134 @@ Cookie数量: {cookie_count}
                 return False
 
     def delete_user_and_data(self, user_id: int):
-        """删除用户及其所有相关数据"""
+        """删除用户及其所有相关数据（先收集 cookie_id/card_id 并清理全部子表，再删除主表，避免孤儿残留）"""
         with self.lock:
+            cursor = self.conn.cursor()
             try:
-                cursor = self.conn.cursor()
-
                 # 开始事务
                 cursor.execute('BEGIN TRANSACTION')
 
-                # 删除用户相关的所有数据
-                # 1. 删除用户设置
-                cursor.execute('DELETE FROM user_settings WHERE user_id = ?', (user_id,))
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                existing_tables = {row[0] for row in cursor.fetchall()}
 
-                # 2. 删除用户的卡券
-                cursor.execute('DELETE FROM cards WHERE user_id = ?', (user_id,))
+                def _delete_where(table_name: str, column_name: str, value: Any) -> None:
+                    if table_name not in existing_tables:
+                        return
+                    cursor.execute(f'DELETE FROM {table_name} WHERE {column_name} = ?', (value,))
 
-                # 3. 删除用户的发货规则
-                cursor.execute('DELETE FROM delivery_rules WHERE user_id = ?', (user_id,))
+                def _delete_in_chunks(table_name: str, column_name: str, values: List[Any], chunk_size: int = 400) -> None:
+                    if table_name not in existing_tables or not values:
+                        return
+                    for idx in range(0, len(values), chunk_size):
+                        batch = values[idx:idx + chunk_size]
+                        placeholders = ','.join(['?'] * len(batch))
+                        cursor.execute(
+                            f'DELETE FROM {table_name} WHERE {column_name} IN ({placeholders})',
+                            batch,
+                        )
 
-                # 4. 删除用户的通知渠道
-                cursor.execute('DELETE FROM notification_channels WHERE user_id = ?', (user_id,))
+                # 先查询用户归属的邮箱、Cookie ID 与卡券 ID，再按依赖顺序清理，避免先删 cookies 导致子查询为空
+                user_email = None
+                if 'users' in existing_tables:
+                    cursor.execute('SELECT email FROM users WHERE id = ?', (user_id,))
+                    user_row = cursor.fetchone()
+                    if user_row and user_row[0]:
+                        user_email = user_row[0]
 
-                # 5. 删除用户的Cookie
-                cursor.execute('DELETE FROM cookies WHERE user_id = ?', (user_id,))
+                user_cookie_ids: List[str] = []
+                if 'cookies' in existing_tables:
+                    cursor.execute('SELECT id FROM cookies WHERE user_id = ?', (user_id,))
+                    user_cookie_ids = [row[0] for row in cursor.fetchall() if row and row[0] is not None]
 
-                # 6. 删除用户的关键字
-                cursor.execute('DELETE FROM keywords WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                user_card_ids: List[int] = []
+                if 'cards' in existing_tables:
+                    cursor.execute('SELECT id FROM cards WHERE user_id = ?', (user_id,))
+                    user_card_ids = [row[0] for row in cursor.fetchall() if row and row[0] is not None]
 
-                # 7. 删除用户的默认回复
-                cursor.execute('DELETE FROM default_replies WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                # 1. 清理按 cookie_id / account_id 归属的全部业务表与日志表
+                for table_name in (
+                    'keywords',
+                    'default_replies',
+                    'default_reply_records',
+                    'item_replay',
+                    'ai_reply_settings',
+                    'ai_conversations',
+                    'ai_manual_pause_settings',
+                    'ai_reply_pauses',
+                    'message_notifications',
+                    'cookie_status',
+                    'orders',
+                    'item_info',
+                    'chat_messages',
+                    'comment_templates',
+                    'risk_control_logs',
+                    'rate_thanks_messages',
+                    'scheduled_rate_logs',
+                    'scheduled_red_flower_logs',
+                    'scheduled_task_logs',
+                    'delivery_finalization_states',
+                    'data_card_reservations',
+                    'delivery_logs',
+                    'external_delivery_requests',
+                    'auto_relist_events',
+                    'auto_relist_rules',
+                    'xy_personal_blacklist',
+                    'xy_message_filter_rules',
+                ):
+                    _delete_in_chunks(table_name, 'cookie_id', user_cookie_ids)
 
-                # 8. 删除用户的AI回复设置
-                cursor.execute('DELETE FROM ai_reply_settings WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                for table_name in ('publish_logs', 'scheduled_tasks'):
+                    _delete_in_chunks(table_name, 'account_id', user_cookie_ids)
 
-                # 9. 删除用户的消息通知
-                cursor.execute('DELETE FROM message_notifications WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                # 2. 清理按 card_id 归属的关联表
+                for table_name in ('data_card_reservations', 'delivery_rules', 'auto_relist_rules'):
+                    _delete_in_chunks(table_name, 'card_id', user_card_ids)
 
-                # 9.5 删除用户的外部授权 Token 与外部发货请求记录
-                cursor.execute('DELETE FROM external_api_tokens WHERE user_id = ?', (user_id,))
-                cursor.execute('DELETE FROM external_delivery_requests WHERE user_id = ?', (user_id,))
+                # 3. 清理按 user_id 归属的全部业务表（注意 ai_conversations.user_id 是买家ID，仅按 cookie_id 删除）
+                for table_name in (
+                    'ai_config_presets',
+                    'product_materials',
+                    'publish_logs',
+                    'scheduled_tasks',
+                    'auto_relist_events',
+                    'auto_relist_rules',
+                    'xy_personal_blacklist',
+                    'xy_platform_blacklist',
+                    'xy_message_filter_rules',
+                    'user_login_audit',
+                    'user_settings',
+                    'delivery_logs',
+                    'external_delivery_requests',
+                    'external_api_tokens',
+                    'delivery_rules',
+                    'cards',
+                    'notification_channels',
+                ):
+                    _delete_where(table_name, 'user_id', user_id)
 
-                # 10. 最后删除用户本身
-                cursor.execute('DELETE FROM users WHERE id = ?', (user_id,))
+                # 4. 清理邮箱验证码记录
+                if user_email:
+                    _delete_where('email_verifications', 'email', user_email)
+
+                # 5. 最后删除 cookies 主表与用户主表
+                _delete_where('cookies', 'user_id', user_id)
+                _delete_where('users', 'id', user_id)
 
                 # 提交事务
                 cursor.execute('COMMIT')
 
-                logger.info(f"用户及相关数据删除成功: user_id={user_id}")
+                logger.info(
+                    f"用户及相关数据删除成功: user_id={user_id}, cookies={len(user_cookie_ids)}, cards={len(user_card_ids)}"
+                )
                 return True
 
             except Exception as e:
                 # 回滚事务
-                cursor.execute('ROLLBACK')
+                try:
+                    if self.conn.in_transaction:
+                        cursor.execute('ROLLBACK')
+                except Exception:
+                    pass
                 logger.error(f"删除用户及相关数据失败: {e}")
                 return False
 

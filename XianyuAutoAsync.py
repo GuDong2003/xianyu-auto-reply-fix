@@ -11903,6 +11903,13 @@ class XianyuLive:
                 logger.warning("邮件通知配置不完整")
                 return False
 
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
+            try:
+                validate_outbound_host(smtp_server, smtp_port)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"邮件通知SMTP服务器地址被安全策略拦截: {sec_err}")
+                return False
+
             # 创建邮件
             msg = MIMEMultipart()
             msg['From'] = email_user
@@ -11934,17 +11941,19 @@ class XianyuLive:
                 except Exception as attach_error:
                     logger.error(f"添加邮件附件失败: {self._safe_str(attach_error)}")
 
-            # 发送邮件
+            # 发送邮件（严格校验证书与主机名）
+            import ssl
+            tls_context = ssl.create_default_context()
             server = None
             try:
                 if smtp_port == 465:
                     # 使用SSL连接（端口465）
-                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+                    server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30, context=tls_context)
                 else:
                     # 使用普通连接，然后升级到TLS（端口587）
                     server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
                     if smtp_use_tls:
-                        server.starttls()
+                        server.starttls(context=tls_context)
                 
                 # 尝试登录
                 try:

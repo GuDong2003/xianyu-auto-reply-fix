@@ -731,5 +731,217 @@ class AccountIdAndWindowsCommandHardeningTests(unittest.TestCase):
                 sub_mock.assert_not_called()
 
 
+class SmtpTlsAndUserDeleteCascadeTests(unittest.TestCase):
+    """验证第 2.5 步：SMTP 证书严格校验、线程卸载及删用户全量级联清理。"""
+
+    def test_smtp_uses_strict_ssl_context_timeout_and_to_thread(self):
+        import asyncio
+        import ssl
+        from db_manager import DBManager
+        from utils.notification_dispatcher import _send_email_notification
+
+        cache_tmp = REPO_ROOT / ".agent-cache" / "test"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(cache_tmp)) as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+                    "SQL_LOG_ENABLED": "false",
+                },
+                clear=False,
+            ):
+                db = DBManager(str(Path(tmp) / "smtp-test.db"))
+            try:
+                fake_server = mock.MagicMock()
+                with mock.patch(
+                    "utils.outbound_guard.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", ("93.184.216.34", 587))],
+                ), mock.patch("smtplib.SMTP", return_value=fake_server) as smtp_cls, mock.patch(
+                    "asyncio.to_thread", wraps=asyncio.to_thread
+                ) as to_thread_spy:
+                    ok = asyncio.run(
+                        db._send_email_via_smtp(
+                            "to@example.com",
+                            "subj",
+                            "body",
+                            "smtp.example.com",
+                            587,
+                            "user@example.com",
+                            "pass123",
+                            "user@example.com",
+                            True,
+                            False,
+                        )
+                    )
+                    self.assertTrue(ok)
+                    to_thread_spy.assert_called_once()
+                    self.assertEqual(smtp_cls.call_args.kwargs.get("timeout"), 30)
+                    starttls_ctx = fake_server.starttls.call_args.kwargs.get("context")
+                    self.assertIsInstance(starttls_ctx, ssl.SSLContext)
+                    self.assertTrue(starttls_ctx.check_hostname)
+                    self.assertEqual(starttls_ctx.verify_mode, ssl.CERT_REQUIRED)
+
+                fake_ssl_server = mock.MagicMock()
+                with mock.patch(
+                    "utils.outbound_guard.socket.getaddrinfo",
+                    return_value=[(2, 1, 6, "", ("93.184.216.34", 465))],
+                ), mock.patch("smtplib.SMTP_SSL", return_value=fake_ssl_server) as ssl_cls:
+                    ok2 = asyncio.run(
+                        _send_email_notification(
+                            {
+                                "smtp_server": "smtp.example.com",
+                                "smtp_port": 465,
+                                "email_user": "user@example.com",
+                                "email_password": "pass",
+                                "recipient_email": "to@example.com",
+                            },
+                            "hello",
+                            title="test",
+                        )
+                    )
+                    self.assertTrue(ok2)
+                    self.assertEqual(ssl_cls.call_args.kwargs.get("timeout"), 30)
+                    ssl_ctx = ssl_cls.call_args.kwargs.get("context")
+                    self.assertIsInstance(ssl_ctx, ssl.SSLContext)
+                    self.assertTrue(ssl_ctx.check_hostname)
+            finally:
+                db.close()
+
+    def test_delete_user_and_data_cleans_all_dependent_tables_without_touching_other_users(self):
+        from db_manager import DBManager
+
+        cache_tmp = REPO_ROOT / ".agent-cache" / "test"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=str(cache_tmp)) as tmp:
+            with mock.patch.dict(
+                os.environ,
+                {
+                    "SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+                    "SQL_LOG_ENABLED": "false",
+                },
+                clear=False,
+            ):
+                db = DBManager(str(Path(tmp) / "cascade-test.db"))
+            try:
+                self.assertTrue(db.create_user("alice_del", "alice_del@example.invalid", "AlicePass123!"))
+                self.assertTrue(db.create_user("bob_keep", "bob_keep@example.invalid", "BobPass123!"))
+                alice = db.get_user_by_username("alice_del")
+                bob = db.get_user_by_username("bob_keep")
+                alice_id, bob_id = alice["id"], bob["id"]
+
+                db.save_cookie("alice_c1", "unb=1001", alice_id)
+                db.save_cookie("bob_c1", "unb=2001", bob_id)
+
+                cur = db.conn.cursor()
+                # 为 Alice 与 Bob 分别写入多种 cookie/card/user 关联数据
+                for uid, cid, email in (
+                    (alice_id, "alice_c1", "alice_del@example.invalid"),
+                    (bob_id, "bob_c1", "bob_keep@example.invalid"),
+                ):
+                    cur.execute("INSERT INTO keywords (cookie_id, keyword, reply) VALUES (?, 'hi', 'hello')", (cid,))
+                    cur.execute("INSERT INTO default_replies (cookie_id, enabled, reply_content) VALUES (?, 1, 'ok')", (cid,))
+                    cur.execute("INSERT INTO ai_reply_settings (cookie_id, ai_enabled, api_key) VALUES (?, 1, 'sk-test')", (cid,))
+                    cur.execute(
+                        "INSERT INTO ai_conversations (cookie_id, chat_id, user_id, item_id, role, content) VALUES (?, 'chat1', 'buyer1', 'item1', 'user', 'hi')",
+                        (cid,),
+                    )
+                    cur.execute("INSERT INTO orders (order_id, cookie_id, item_id) VALUES (?, ?, 'item1')", (f"ord_{cid}", cid))
+                    cur.execute("INSERT INTO item_info (cookie_id, item_id, item_title) VALUES (?, 'item1', 'title')", (cid,))
+                    cur.execute("INSERT INTO cookie_status (cookie_id, enabled) VALUES (?, 1)", (cid,))
+                    cur.execute(
+                        "INSERT INTO chat_messages (cookie_id, chat_id, sender_id, content) VALUES (?, 'chat1', 'buyer1', 'msg')",
+                        (cid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO risk_control_logs (cookie_id, event_type, error_message) VALUES (?, 'slider', 'err')",
+                        (cid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO comment_templates (cookie_id, name, content) VALUES (?, 'tpl', 'good')",
+                        (cid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO ai_config_presets (user_id, preset_name, model_name, api_key) VALUES (?, 'p1', 'gpt-4o', 'sk-p')",
+                        (uid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO xy_personal_blacklist (user_id, cookie_id, buyer_id) VALUES (?, ?, 'bad_buyer')",
+                        (uid, cid),
+                    )
+                    cur.execute(
+                        "INSERT INTO xy_platform_blacklist (user_id, buyer_id) VALUES (?, 'plat_bad')",
+                        (uid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO xy_message_filter_rules (user_id, cookie_id, name, patterns) VALUES (?, ?, 'r1', 'spam')",
+                        (uid, cid),
+                    )
+                    cur.execute(
+                        "INSERT INTO cards (user_id, name, type, text_content) VALUES (?, 'card1', 'text', 'abc')",
+                        (uid,),
+                    )
+                    card_id = cur.lastrowid
+                    cur.execute(
+                        "INSERT INTO delivery_rules (user_id, keyword, card_id) VALUES (?, 'k1', ?)",
+                        (uid, card_id),
+                    )
+                    cur.execute(
+                        "INSERT INTO notification_channels (user_id, name, type, config) VALUES (?, 'ch1', 'webhook', '{}')",
+                        (uid,),
+                    )
+                    cur.execute(
+                        "INSERT INTO email_verifications (email, code, expires_at) VALUES (?, '123456', '2099-01-01 00:00:00')",
+                        (email,),
+                    )
+                db.conn.commit()
+
+                self.assertTrue(db.delete_user_and_data(alice_id))
+
+                # 验证 Alice 及其全部子表记录均已清空
+                self.assertIsNone(db.get_user_by_id(alice_id))
+                for tbl in (
+                    "keywords",
+                    "default_replies",
+                    "ai_reply_settings",
+                    "ai_conversations",
+                    "orders",
+                    "item_info",
+                    "cookie_status",
+                    "chat_messages",
+                    "risk_control_logs",
+                    "comment_templates",
+                    "xy_personal_blacklist",
+                    "xy_message_filter_rules",
+                ):
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE cookie_id = ?", ("alice_c1",))
+                    self.assertEqual(cur.fetchone()[0], 0, f"{tbl} 仍残留已删除用户的 cookie 记录")
+
+                for tbl in (
+                    "ai_config_presets",
+                    "xy_platform_blacklist",
+                    "cards",
+                    "delivery_rules",
+                    "notification_channels",
+                    "cookies",
+                ):
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE user_id = ?", (alice_id,))
+                    self.assertEqual(cur.fetchone()[0], 0, f"{tbl} 仍残留已删除用户的 user_id 记录")
+
+                cur.execute("SELECT COUNT(*) FROM email_verifications WHERE email = ?", ("alice_del@example.invalid",))
+                self.assertEqual(cur.fetchone()[0], 0)
+
+                # 验证 Bob 的全部数据完好无损
+                self.assertIsNotNone(db.get_user_by_id(bob_id))
+                for tbl in ("keywords", "default_replies", "ai_reply_settings", "ai_conversations", "orders", "item_info"):
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE cookie_id = ?", ("bob_c1",))
+                    self.assertEqual(cur.fetchone()[0], 1, f"{tbl} 中未删除用户 Bob 的数据被误删")
+                for tbl in ("cards", "delivery_rules", "notification_channels", "cookies", "ai_config_presets"):
+                    cur.execute(f"SELECT COUNT(*) FROM {tbl} WHERE user_id = ?", (bob_id,))
+                    self.assertEqual(cur.fetchone()[0], 1, f"{tbl} 中未删除用户 Bob 的数据被误删")
+            finally:
+                db.close()
+
+
 if __name__ == "__main__":
     unittest.main()

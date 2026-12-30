@@ -5337,9 +5337,11 @@ Cookie数量: {cookie_count}
     async def _send_email_via_smtp(self, email: str, subject: str, text_content: str,
                                  smtp_server: str, smtp_port: int, smtp_user: str,
                                  smtp_password: str, smtp_from: str, smtp_use_tls: bool, smtp_use_ssl: bool) -> bool:
-        """使用SMTP方式发送邮件"""
+        """使用SMTP方式发送邮件（严格校验证书、显式超时，并卸载到后台线程避免阻塞事件循环）"""
         try:
+            import asyncio
             import smtplib
+            import ssl
             from email.mime.text import MIMEText
             from email.mime.multipart import MIMEMultipart
             from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
@@ -5350,26 +5352,44 @@ Cookie数量: {cookie_count}
                 logger.warning(f"SMTP 服务器地址被安全策略拦截: {sec_err}")
                 return False
 
-            msg = MIMEMultipart()
-            msg['Subject'] = subject
-            msg['From'] = smtp_from
-            msg['To'] = email
+            def _send_sync() -> None:
+                msg = MIMEMultipart()
+                msg['Subject'] = subject
+                msg['From'] = smtp_from
+                msg['To'] = email
+                msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
 
-            msg.attach(MIMEText(text_content, 'plain', 'utf-8'))
+                tls_context = ssl.create_default_context()
+                server = None
+                try:
+                    if smtp_use_ssl:
+                        server = smtplib.SMTP_SSL(
+                            smtp_server,
+                            smtp_port,
+                            timeout=30,
+                            context=tls_context,
+                        )
+                    else:
+                        server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
 
-            if smtp_use_ssl:
-                server = smtplib.SMTP_SSL(smtp_server, smtp_port)
-            else:
-                server = smtplib.SMTP(smtp_server, smtp_port)
+                    server.ehlo()
+                    if smtp_use_tls and not smtp_use_ssl:
+                        server.starttls(context=tls_context)
+                        server.ehlo()
 
-            server.ehlo()
-            if smtp_use_tls and not smtp_use_ssl:
-                server.starttls()
-                server.ehlo()
+                    server.login(smtp_user, smtp_password)
+                    server.sendmail(smtp_user, [email], msg.as_string())
+                finally:
+                    if server is not None:
+                        try:
+                            server.quit()
+                        except Exception:
+                            try:
+                                server.close()
+                            except Exception:
+                                pass
 
-            server.login(smtp_user, smtp_password)
-            server.sendmail(smtp_user, [email], msg.as_string())
-            server.quit()
+            await asyncio.to_thread(_send_sync)
 
             logger.info(f"验证码邮件发送成功(SMTP): {email}")
             return True
@@ -8980,58 +9000,134 @@ Cookie数量: {cookie_count}
                 return False
 
     def delete_user_and_data(self, user_id: int):
-        """删除用户及其所有相关数据"""
+        """删除用户及其所有相关数据（先收集 cookie_id/card_id 并清理全部子表，再删除主表，避免孤儿残留）"""
         with self.lock:
+            cursor = self.conn.cursor()
             try:
-                cursor = self.conn.cursor()
-
                 # 开始事务
                 cursor.execute('BEGIN TRANSACTION')
 
-                # 删除用户相关的所有数据
-                # 1. 删除用户设置
-                cursor.execute('DELETE FROM user_settings WHERE user_id = ?', (user_id,))
+                cursor.execute("SELECT name FROM sqlite_master WHERE type='table'")
+                existing_tables = {row[0] for row in cursor.fetchall()}
 
-                # 2. 删除用户的卡券
-                cursor.execute('DELETE FROM cards WHERE user_id = ?', (user_id,))
+                def _delete_where(table_name: str, column_name: str, value: Any) -> None:
+                    if table_name not in existing_tables:
+                        return
+                    cursor.execute(f'DELETE FROM {table_name} WHERE {column_name} = ?', (value,))
 
-                # 3. 删除用户的发货规则
-                cursor.execute('DELETE FROM delivery_rules WHERE user_id = ?', (user_id,))
+                def _delete_in_chunks(table_name: str, column_name: str, values: List[Any], chunk_size: int = 400) -> None:
+                    if table_name not in existing_tables or not values:
+                        return
+                    for idx in range(0, len(values), chunk_size):
+                        batch = values[idx:idx + chunk_size]
+                        placeholders = ','.join(['?'] * len(batch))
+                        cursor.execute(
+                            f'DELETE FROM {table_name} WHERE {column_name} IN ({placeholders})',
+                            batch,
+                        )
 
-                # 4. 删除用户的通知渠道
-                cursor.execute('DELETE FROM notification_channels WHERE user_id = ?', (user_id,))
+                # 先查询用户归属的邮箱、Cookie ID 与卡券 ID，再按依赖顺序清理，避免先删 cookies 导致子查询为空
+                user_email = None
+                if 'users' in existing_tables:
+                    cursor.execute('SELECT email FROM users WHERE id = ?', (user_id,))
+                    user_row = cursor.fetchone()
+                    if user_row and user_row[0]:
+                        user_email = user_row[0]
 
-                # 5. 删除用户的Cookie
-                cursor.execute('DELETE FROM cookies WHERE user_id = ?', (user_id,))
+                user_cookie_ids: List[str] = []
+                if 'cookies' in existing_tables:
+                    cursor.execute('SELECT id FROM cookies WHERE user_id = ?', (user_id,))
+                    user_cookie_ids = [row[0] for row in cursor.fetchall() if row and row[0] is not None]
 
-                # 6. 删除用户的关键字
-                cursor.execute('DELETE FROM keywords WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                user_card_ids: List[int] = []
+                if 'cards' in existing_tables:
+                    cursor.execute('SELECT id FROM cards WHERE user_id = ?', (user_id,))
+                    user_card_ids = [row[0] for row in cursor.fetchall() if row and row[0] is not None]
 
-                # 7. 删除用户的默认回复
-                cursor.execute('DELETE FROM default_replies WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                # 1. 清理按 cookie_id / account_id 归属的全部业务表与日志表
+                for table_name in (
+                    'keywords',
+                    'default_replies',
+                    'default_reply_records',
+                    'item_replay',
+                    'ai_reply_settings',
+                    'ai_conversations',
+                    'ai_manual_pause_settings',
+                    'ai_reply_pauses',
+                    'message_notifications',
+                    'cookie_status',
+                    'orders',
+                    'item_info',
+                    'chat_messages',
+                    'comment_templates',
+                    'risk_control_logs',
+                    'rate_thanks_messages',
+                    'scheduled_rate_logs',
+                    'scheduled_red_flower_logs',
+                    'scheduled_task_logs',
+                    'delivery_finalization_states',
+                    'data_card_reservations',
+                    'delivery_logs',
+                    'external_delivery_requests',
+                    'auto_relist_events',
+                    'auto_relist_rules',
+                    'xy_personal_blacklist',
+                    'xy_message_filter_rules',
+                ):
+                    _delete_in_chunks(table_name, 'cookie_id', user_cookie_ids)
 
-                # 8. 删除用户的AI回复设置
-                cursor.execute('DELETE FROM ai_reply_settings WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                for table_name in ('publish_logs', 'scheduled_tasks'):
+                    _delete_in_chunks(table_name, 'account_id', user_cookie_ids)
 
-                # 9. 删除用户的消息通知
-                cursor.execute('DELETE FROM message_notifications WHERE cookie_id IN (SELECT id FROM cookies WHERE user_id = ?)', (user_id,))
+                # 2. 清理按 card_id 归属的关联表
+                for table_name in ('data_card_reservations', 'delivery_rules', 'auto_relist_rules'):
+                    _delete_in_chunks(table_name, 'card_id', user_card_ids)
 
-                # 9.5 删除用户的外部授权 Token 与外部发货请求记录
-                cursor.execute('DELETE FROM external_api_tokens WHERE user_id = ?', (user_id,))
-                cursor.execute('DELETE FROM external_delivery_requests WHERE user_id = ?', (user_id,))
+                # 3. 清理按 user_id 归属的全部业务表（注意 ai_conversations.user_id 是买家ID，仅按 cookie_id 删除）
+                for table_name in (
+                    'ai_config_presets',
+                    'product_materials',
+                    'publish_logs',
+                    'scheduled_tasks',
+                    'auto_relist_events',
+                    'auto_relist_rules',
+                    'xy_personal_blacklist',
+                    'xy_platform_blacklist',
+                    'xy_message_filter_rules',
+                    'user_login_audit',
+                    'user_settings',
+                    'delivery_logs',
+                    'external_delivery_requests',
+                    'external_api_tokens',
+                    'delivery_rules',
+                    'cards',
+                    'notification_channels',
+                ):
+                    _delete_where(table_name, 'user_id', user_id)
 
-                # 10. 最后删除用户本身
-                cursor.execute('DELETE FROM users WHERE id = ?', (user_id,))
+                # 4. 清理邮箱验证码记录
+                if user_email:
+                    _delete_where('email_verifications', 'email', user_email)
+
+                # 5. 最后删除 cookies 主表与用户主表
+                _delete_where('cookies', 'user_id', user_id)
+                _delete_where('users', 'id', user_id)
 
                 # 提交事务
                 cursor.execute('COMMIT')
 
-                logger.info(f"用户及相关数据删除成功: user_id={user_id}")
+                logger.info(
+                    f"用户及相关数据删除成功: user_id={user_id}, cookies={len(user_cookie_ids)}, cards={len(user_card_ids)}"
+                )
                 return True
 
             except Exception as e:
                 # 回滚事务
-                cursor.execute('ROLLBACK')
+                try:
+                    if self.conn.in_transaction:
+                        cursor.execute('ROLLBACK')
+                except Exception:
+                    pass
                 logger.error(f"删除用户及相关数据失败: {e}")
                 return False
 

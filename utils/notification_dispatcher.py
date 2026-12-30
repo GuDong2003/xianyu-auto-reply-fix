@@ -6,6 +6,7 @@ import json
 import os
 import re
 import smtplib
+import ssl
 import threading
 import time
 from email.mime.application import MIMEApplication
@@ -433,14 +434,15 @@ async def _send_email_notification(config_data: Dict[str, Any], message: str, *,
             attachment.add_header('Content-Disposition', 'attachment', filename=filename)
             msg.attach(attachment)
 
+        tls_context = ssl.create_default_context()
         server = None
         try:
             if smtp_port == 465:
-                server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30)
+                server = smtplib.SMTP_SSL(smtp_server, smtp_port, timeout=30, context=tls_context)
             else:
                 server = smtplib.SMTP(smtp_server, smtp_port, timeout=30)
                 if smtp_use_tls:
-                    server.starttls()
+                    server.starttls(context=tls_context)
             server.login(email_user, email_password)
             server.send_message(msg)
             return True

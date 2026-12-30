@@ -102,6 +102,7 @@ class ItemPublisher:
     )
     ALLOWED_DELIVERY_CHOICES = {"包邮", "按距离计费", "一口价", "无需邮寄"}
     CATEGORY_PATH_ERROR_CODE = "FAIL_BIZ_CHANNEL_CAT_ID_PATH_QUERY_ERROR"
+    MULTI_INVENTORY_ERROR_CODE = "FAIL_BIZ_ITEM_ERROR_MULTI_INVENTORY_ITEM_CAN_NOT_PUBLISH"
     # kgraph 推荐里承载类目的属性卡片，propertyName 形如「分类」「类目」「品类」。
     CATEGORY_CARD_KEYWORDS = ("类目", "分类", "品类")
 
@@ -392,6 +393,23 @@ class ItemPublisher:
             f"原始错误: {raw_message}"
         )
 
+    @classmethod
+    def is_multi_inventory_error(cls, payload: Dict[str, Any]) -> bool:
+        if not isinstance(payload, dict):
+            return False
+        ret_values = payload.get("ret") or []
+        if not isinstance(ret_values, list):
+            ret_values = [ret_values]
+        return any(cls.MULTI_INVENTORY_ERROR_CODE in str(item) for item in ret_values)
+
+    @classmethod
+    def build_multi_inventory_error_message(cls, payload: Dict[str, Any]) -> str:
+        raw_message = cls.extract_error_message(payload)
+        return (
+            "当前闲鱼账号暂不支持发布多库存宝贝，请将库存数量留空（将自动按单库存 1 发布）或手动改为 1。"
+            f"原始错误: {raw_message}"
+        )
+
     @staticmethod
     def _first_present_value(data: Dict[str, Any], *keys: str) -> Any:
         for key in keys:
@@ -601,9 +619,11 @@ class ItemPublisher:
         can_self_pickup: bool,
         category_hint: Optional[str] = None,
         sku_config: Optional[Dict[str, Any]] = None,
-        quantity: int = DEFAULT_ITEM_QUANTITY,
+        quantity: Optional[int] = None,
     ) -> Dict[str, Any]:
         self.current_step = "校验发布参数"
+        explicit_quantity = quantity is not None
+        effective_quantity = normalize_item_quantity(quantity)
         if delivery_choice not in self.ALLOWED_DELIVERY_CHOICES:
             raise ValueError("不支持的运费方式")
 
@@ -668,11 +688,11 @@ class ItemPublisher:
             can_self_pickup=can_self_pickup,
             category_result=category_result,
             sku_config=uploaded_sku_config,
-            quantity=quantity,
+            quantity=effective_quantity,
         )
 
         self.current_step = "提交商品发布"
-        logger.info(f"【{self.cookie_id}】发布步骤: 提交商品发布请求")
+        logger.info(f"【{self.cookie_id}】发布步骤: 提交商品发布请求 (quantity={effective_quantity})")
         publish_res = await self._post_mtop(
             api_name="mtop.idle.pc.idleitem.publish",
             version="1.0",
@@ -680,22 +700,57 @@ class ItemPublisher:
             spm_cnt="a21ybx.publish.0.0",
             spm_pre="a21ybx.home.sidebar.1.46413da6EPl7v5",
         )
+
+        quantity_fallback_info = None
+        if (
+            not uploaded_sku_config
+            and not explicit_quantity
+            and effective_quantity > 1
+            and not self.is_success_response(publish_res)
+            and self.is_multi_inventory_error(publish_res)
+        ):
+            requested_quantity = effective_quantity
+            logger.warning(
+                f"【{self.cookie_id}】当前账号暂不支持多库存发布 (requested={requested_quantity})，"
+                f"自动降级为单库存 1 重试发布"
+            )
+            fallback_payload = dict(publish_data)
+            fallback_payload["quantity"] = "1"
+            self.current_step = "降级单库存重试发布"
+            publish_res = await self._post_mtop(
+                api_name="mtop.idle.pc.idleitem.publish",
+                version="1.0",
+                payload=fallback_payload,
+                spm_cnt="a21ybx.publish.0.0",
+                spm_pre="a21ybx.home.sidebar.1.46413da6EPl7v5",
+            )
+            effective_quantity = 1
+            quantity_fallback_info = {
+                "requested": requested_quantity,
+                "actual": 1,
+                "reason": self.MULTI_INVENTORY_ERROR_CODE,
+            }
+
         self.current_step = None
         logger.info(
             f"【{self.cookie_id}】发布步骤: 发布接口已响应 "
-            f"(success={self.is_success_response(publish_res)})"
+            f"(success={self.is_success_response(publish_res)}, quantity={effective_quantity})"
         )
 
-        publish_res["_uploaded_images"] = uploaded_images
-        publish_res["_category_debug"] = category_debug
-        publish_res["_multi_sku"] = bool(uploaded_sku_config)
-        if sku_capability is not None:
-            publish_res["_sku_capability"] = {
-                "supportSkuOrInventory": bool(
-                    isinstance(sku_capability.get("data"), dict)
-                    and sku_capability["data"].get("supportSkuOrInventory") is True
-                )
-            }
+        if isinstance(publish_res, dict):
+            publish_res["_uploaded_images"] = uploaded_images
+            publish_res["_category_debug"] = category_debug
+            publish_res["_multi_sku"] = bool(uploaded_sku_config)
+            publish_res["_effective_quantity"] = effective_quantity
+            if quantity_fallback_info is not None:
+                publish_res["_quantity_fallback"] = quantity_fallback_info
+            if sku_capability is not None:
+                publish_res["_sku_capability"] = {
+                    "supportSkuOrInventory": bool(
+                        isinstance(sku_capability.get("data"), dict)
+                        and sku_capability["data"].get("supportSkuOrInventory") is True
+                    )
+                }
         return publish_res
 
     async def get_publish_capabilities(self) -> Dict[str, Any]:

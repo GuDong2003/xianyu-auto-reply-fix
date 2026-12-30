@@ -1804,6 +1804,7 @@ Cookie数量: {cookie_count}
             condition TEXT DEFAULT '全新',
             remark TEXT,
             sku_config TEXT,
+            quantity INTEGER,
             created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             updated_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
             FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
@@ -1814,6 +1815,9 @@ Cookie数量: {cookie_count}
         if 'sku_config' not in product_material_columns:
             self._execute_sql(cursor, "ALTER TABLE product_materials ADD COLUMN sku_config TEXT")
             logger.info("数据库迁移完成：product_materials 添加 sku_config 列")
+        if 'quantity' not in product_material_columns:
+            self._execute_sql(cursor, "ALTER TABLE product_materials ADD COLUMN quantity INTEGER")
+            logger.info("数据库迁移完成：product_materials 添加 quantity 列")
         self._execute_sql(cursor, "CREATE INDEX IF NOT EXISTS idx_product_materials_user_time ON product_materials(user_id, created_at DESC)")
 
         self._execute_sql(cursor, '''
@@ -12627,8 +12631,8 @@ Cookie数量: {cookie_count}
                 cursor.execute('''
                     INSERT INTO product_materials (
                         user_id, title, description, price, original_price, category, images,
-                        delivery_method, postage, can_self_pickup, brand, condition, remark, sku_config
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        delivery_method, postage, can_self_pickup, brand, condition, remark, sku_config, quantity
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ''', (
                     user_id,
                     str(data.get('title') or '').strip(),
@@ -12644,6 +12648,7 @@ Cookie数量: {cookie_count}
                     data.get('condition') or '全新',
                     data.get('remark'),
                     sku_config_text,
+                    data.get('quantity'),
                 ))
                 material_id = cursor.lastrowid
                 self.conn.commit()
@@ -12670,8 +12675,9 @@ Cookie数量: {cookie_count}
             'condition': row[12],
             'remark': row[13],
             'sku_config': self._json_loads_safe(row[14], None),
-            'created_at': row[15],
-            'updated_at': row[16],
+            'quantity': row[15],
+            'created_at': row[16],
+            'updated_at': row[17],
         }
 
     def get_product_material(self, material_id: int, user_id: int = None) -> Optional[Dict[str, Any]]:
@@ -12683,7 +12689,7 @@ Cookie数量: {cookie_count}
                 sql = '''
                     SELECT id, user_id, title, description, price, original_price, category, images,
                            delivery_method, postage, can_self_pickup, brand, condition, remark, sku_config,
-                           created_at, updated_at
+                           quantity, created_at, updated_at
                     FROM product_materials
                     WHERE id = ?
                 '''
@@ -12716,7 +12722,7 @@ Cookie数量: {cookie_count}
                 cursor.execute(f'''
                     SELECT id, user_id, title, description, price, original_price, category, images,
                            delivery_method, postage, can_self_pickup, brand, condition, remark, sku_config,
-                           created_at, updated_at
+                           quantity, created_at, updated_at
                     FROM product_materials
                     {where_sql}
                     ORDER BY datetime(created_at) DESC, id DESC
@@ -12754,7 +12760,7 @@ Cookie数量: {cookie_count}
                 sql = f'''
                     SELECT id, user_id, title, description, price, original_price, category, images,
                            delivery_method, postage, can_self_pickup, brand, condition, remark, sku_config,
-                           created_at, updated_at
+                           quantity, created_at, updated_at
                     FROM product_materials
                     WHERE id IN ({placeholders})
                 '''
@@ -12773,7 +12779,7 @@ Cookie数量: {cookie_count}
         allowed_fields = {
             'title', 'description', 'price', 'original_price', 'category', 'images',
             'delivery_method', 'postage', 'can_self_pickup', 'brand', 'condition', 'remark',
-            'sku_config'
+            'sku_config', 'quantity'
         }
         update_fields = []
         params = []

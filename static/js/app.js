@@ -13967,6 +13967,7 @@ function renderItemPublishSkuEditor() {
     const modeBadge = document.getElementById('publishSkuModeBadge');
     const currentPriceWrap = document.getElementById('publishCurrentPriceWrap');
     const originalPriceWrap = document.getElementById('publishOriginalPriceWrap');
+    const quantityWrap = document.getElementById('publishQuantityWrap');
     if (!editor || !propertyList) return;
 
     const enabled = Boolean(itemPublishSkuState.enabled);
@@ -13974,6 +13975,7 @@ function renderItemPublishSkuEditor() {
     editor.style.display = enabled ? '' : 'none';
     if (currentPriceWrap) currentPriceWrap.style.display = enabled ? 'none' : '';
     if (originalPriceWrap) originalPriceWrap.style.display = enabled ? 'none' : '';
+    if (quantityWrap) quantityWrap.style.display = enabled ? 'none' : '';
     if (modeBadge) {
         modeBadge.className = enabled ? 'badge text-bg-primary' : 'badge text-bg-light border';
         modeBadge.textContent = enabled ? '多规格商品' : '普通商品';
@@ -14527,6 +14529,12 @@ function renderItemPublishResult(data, isSuccess) {
     if (data.log_id) {
         metaRows.push({ label: '发布日志', value: `#${data.log_id}` });
     }
+    if (isSuccess && data.quantity !== null && data.quantity !== undefined) {
+        const fallbackNote = data.quantity_fallback
+            ? `（原默认 ${data.quantity_fallback.requested}，账号暂不支持多库存，已自动降级）`
+            : '';
+        metaRows.push({ label: '发布库存', value: `${data.quantity}${fallbackNote}` });
+    }
 
     const syncResult = data.sync_result || {};
     if (syncResult.message) {
@@ -14601,6 +14609,21 @@ function parseOptionalPublishNumber(value, label) {
     return number;
 }
 
+function parseOptionalPublishQuantity(rawValue) {
+    const trimmed = String(rawValue ?? '').trim();
+    if (!trimmed) {
+        return null;
+    }
+    if (!/^[+-]?\d+$/.test(trimmed)) {
+        throw new Error('库存数量必须是 1 到 9999 之间的整数');
+    }
+    const quantity = Number.parseInt(trimmed, 10);
+    if (!Number.isInteger(quantity) || quantity < 1 || quantity > 9999) {
+        throw new Error('库存数量必须在 1 到 9999 之间');
+    }
+    return quantity;
+}
+
 function getItemPublishFormValues() {
     return {
         accountId: document.getElementById('publishCookieId')?.value || '',
@@ -14609,6 +14632,7 @@ function getItemPublishFormValues() {
         description: document.getElementById('publishDescription')?.value.trim() || '',
         currentPrice: document.getElementById('publishCurrentPrice')?.value.trim() || '',
         originalPrice: document.getElementById('publishOriginalPrice')?.value.trim() || '',
+        quantity: document.getElementById('publishQuantity')?.value.trim() || '',
         deliveryChoice: document.getElementById('publishDeliveryChoice')?.value || '包邮',
         postPrice: document.getElementById('publishPostPrice')?.value.trim() || '',
         canSelfPickup: document.getElementById('publishCanSelfPickup')?.checked || false,
@@ -14640,6 +14664,9 @@ function validateItemPublishValues(values, { requireAccount = true, requireImage
     parseOptionalPublishNumber(values.currentPrice, '现价');
     parseOptionalPublishNumber(values.originalPrice, '原价');
     parseOptionalPublishNumber(values.postPrice, '邮费');
+    if (!values.skuConfig) {
+        parseOptionalPublishQuantity(values.quantity);
+    }
 
     const imageCount = values.files.length || itemPublishLoadedMaterialImages.length;
     if (requireImages && imageCount === 0) {
@@ -14681,6 +14708,7 @@ function buildItemPublishJsonPayload(values, images) {
         category: values.category,
         price: isMultiSku ? null : parseOptionalPublishNumber(values.currentPrice, '现价'),
         original_price: isMultiSku ? null : parseOptionalPublishNumber(values.originalPrice, '原价'),
+        quantity: isMultiSku ? null : parseOptionalPublishQuantity(values.quantity),
         images,
         delivery_method: values.deliveryChoice,
         postage: parseOptionalPublishNumber(values.postPrice, '邮费'),
@@ -14856,13 +14884,16 @@ function renderItemPublishMaterials() {
             ? `多规格 ¥${Math.min(...skuPrices)}${Math.min(...skuPrices) === Math.max(...skuPrices) ? '' : `～${Math.max(...skuPrices)}`}`
             : (material.price !== null && material.price !== undefined ? `¥${material.price}` : '默认价');
         const categoryText = material.category ? ` · ${material.category}` : '';
+        const quantityText = (!skuItems.length && material.quantity !== null && material.quantity !== undefined)
+            ? ` · 库存 ${material.quantity}`
+            : '';
         const imageCount = Array.isArray(material.images) ? material.images.length : 0;
         return `
             <div class="item-publish-side-item ${itemPublishLoadedMaterialId === material.id ? 'is-active' : ''}">
                 ${imageSrc ? `<img class="item-publish-side-thumb" src="${escapeHtml(imageSrc)}" alt="素材图">` : '<div class="item-publish-side-thumb is-empty"><i class="bi bi-image"></i></div>'}
                 <div class="item-publish-side-main">
                     <div class="item-publish-side-title" title="${escapeHtml(material.title || '')}">${escapeHtml(material.title || '未命名素材')}</div>
-                    <div class="item-publish-side-meta">${escapeHtml(priceText)} · ${imageCount} 张图${escapeHtml(categoryText)}</div>
+                    <div class="item-publish-side-meta">${escapeHtml(priceText)}${escapeHtml(quantityText)} · ${imageCount} 张图${escapeHtml(categoryText)}</div>
                     <div class="item-publish-side-actions">
                         <button type="button" class="btn btn-sm btn-outline-primary" onclick="loadItemPublishMaterialToForm(${material.id})">载入</button>
                         <button type="button" class="btn btn-sm btn-outline-danger" onclick="deleteItemPublishMaterial(${material.id})">删除</button>
@@ -14885,6 +14916,10 @@ function loadItemPublishMaterialToForm(materialId) {
     document.getElementById('publishDescription').value = material.description || '';
     document.getElementById('publishCurrentPrice').value = material.price ?? '';
     document.getElementById('publishOriginalPrice').value = material.original_price ?? '';
+    const quantityInput = document.getElementById('publishQuantity');
+    if (quantityInput) {
+        quantityInput.value = material.quantity ?? '';
+    }
     document.getElementById('publishDeliveryChoice').value = material.delivery_method || '包邮';
     document.getElementById('publishPostPrice').value = material.postage ?? '';
     document.getElementById('publishCanSelfPickup').checked = Boolean(material.can_self_pickup);
@@ -15011,6 +15046,7 @@ async function submitItemPublishForm() {
             formData.append('description', values.description);
             formData.append('current_price', values.currentPrice);
             formData.append('original_price', values.originalPrice);
+            formData.append('quantity', values.skuConfig ? '' : values.quantity);
             formData.append('delivery_choice', values.deliveryChoice);
             formData.append('post_price', values.postPrice);
             formData.append('can_self_pickup', values.canSelfPickup ? 'true' : 'false');

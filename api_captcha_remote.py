@@ -83,6 +83,8 @@ async def slider_solve(request: SliderSolveRequest):
     target_url = str(request.url or "").strip()
     if not target_url:
         return {"success": False, "message": "punish 链接不能为空", "data": None}
+    if not target_url.lower().startswith(("http://", "https://")):
+        return {"success": False, "message": "punish 链接必须以 http:// 或 https:// 开头", "data": None}
     try:
         validate_outbound_url(target_url, allowed_domains=SLIDER_ALLOWED_DOMAINS)
     except OutboundURLBlockedError as sec_err:

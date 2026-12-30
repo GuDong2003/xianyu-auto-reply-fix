@@ -23,10 +23,10 @@ mkdir -p /app/data /app/logs /app/backups /app/static/uploads/images
 mkdir -p /app/trajectory_history
 echo "✓ 目录创建完成"
 
-# 设置目录权限
+# 设置目录权限（收紧其他用户写权限，与 Dockerfile 的 750 保持一致）
 echo "设置目录权限..."
-chmod 777 /app/data /app/logs /app/backups /app/static/uploads /app/static/uploads/images
-chmod 777 /app/trajectory_history 2>/dev/null || true
+chmod 750 /app/data /app/logs /app/backups /app/static/uploads /app/static/uploads/images 2>/dev/null || true
+chmod 750 /app/trajectory_history 2>/dev/null || true
 echo "✓ 权限设置完成"
 
 # 检查关键文件
@@ -141,34 +141,56 @@ if [ "${USE_XVFB}" = "true" ] || [ "${ENABLE_HEADFUL}" = "true" ]; then
             echo "⚠ fluxbox 未安装，跳过窗口管理器"
         fi
 
-        # 可选：启动 VNC 服务器用于远程查看（如果需要）
+        # 可选：启动 VNC 服务器用于远程查看（默认必须配置 VNC_PASSWORD，禁止公网无密码裸奔）
         if [ "${ENABLE_VNC}" = "true" ]; then
-            echo "启动 VNC 服务器..."
-            x11vnc -display $DISPLAY -forever -shared -rfbport 5900 -nopw > /tmp/x11vnc.log 2>&1 &
-            VNC_PID=$!
-            sleep 1
-            
-            if ps -p $VNC_PID > /dev/null 2>&1; then
-                echo "✓ VNC 服务器启动成功 (PID: $VNC_PID, 端口: 5900)"
-                echo "  可以通过 VNC 客户端连接到 <容器IP>:5900 查看浏览器界面"
+            VNC_AUTH_ARGS=()
+            VNC_START_ALLOWED=false
+            if [ -n "${VNC_PASSWORD:-}" ]; then
+                VNC_PASSWD_FILE="/tmp/.x11vnc.passwd"
+                rm -f "$VNC_PASSWD_FILE"
+                umask 077
+                if x11vnc -storepasswd "$VNC_PASSWORD" "$VNC_PASSWD_FILE" >/dev/null 2>&1; then
+                    chmod 600 "$VNC_PASSWD_FILE" 2>/dev/null || true
+                    VNC_AUTH_ARGS=(-rfbauth "$VNC_PASSWD_FILE")
+                    VNC_START_ALLOWED=true
+                else
+                    echo "⚠ 无法生成 VNC 密码文件，跳过 VNC/noVNC 启动"
+                fi
+                umask 022
+            elif [ "${ALLOW_UNAUTHENTICATED_VNC:-false}" = "true" ]; then
+                echo "⚠ 安全警告: ALLOW_UNAUTHENTICATED_VNC=true 已启用，将仅允许容器回环无密码连接 VNC"
+                VNC_AUTH_ARGS=(-localhost -nopw)
+                VNC_START_ALLOWED=true
             else
-                echo "⚠ VNC 服务器启动失败，查看日志: /tmp/x11vnc.log"
+                echo "⚠ 已拒绝无密码启动 VNC：ENABLE_VNC=true 时必须配置 VNC_PASSWORD 环境变量"
             fi
 
-            if command -v websockify >/dev/null 2>&1 && [ -d "/usr/share/novnc" ]; then
-                echo "启动 noVNC Web 代理..."
-                websockify --web=/usr/share/novnc 6080 localhost:5900 > /tmp/novnc.log 2>&1 &
-                NOVNC_PID=$!
+            if [ "$VNC_START_ALLOWED" = "true" ]; then
+                echo "启动 VNC 服务器..."
+                x11vnc -display "$DISPLAY" -forever -shared -rfbport 5900 "${VNC_AUTH_ARGS[@]}" > /tmp/x11vnc.log 2>&1 &
+                VNC_PID=$!
                 sleep 1
-
-                if ps -p $NOVNC_PID > /dev/null 2>&1; then
-                    echo "✓ noVNC 启动成功 (PID: $NOVNC_PID, 端口: 6080)"
-                    echo "  可通过浏览器访问 http://localhost:6080/vnc.html?autoconnect=1&resize=scale"
+                
+                if ps -p $VNC_PID > /dev/null 2>&1; then
+                    echo "✓ VNC 服务器启动成功 (PID: $VNC_PID, 端口: 5900)"
                 else
-                    echo "⚠ noVNC 启动失败，查看日志: /tmp/novnc.log"
+                    echo "⚠ VNC 服务器启动失败，查看日志: /tmp/x11vnc.log"
                 fi
-            else
-                echo "⚠ noVNC 未安装，跳过 Web VNC 代理"
+
+                if command -v websockify >/dev/null 2>&1 && [ -d "/usr/share/novnc" ]; then
+                    echo "启动 noVNC Web 代理..."
+                    websockify --web=/usr/share/novnc 6080 localhost:5900 > /tmp/novnc.log 2>&1 &
+                    NOVNC_PID=$!
+                    sleep 1
+
+                    if ps -p $NOVNC_PID > /dev/null 2>&1; then
+                        echo "✓ noVNC 启动成功 (PID: $NOVNC_PID, 端口: 6080)"
+                    else
+                        echo "⚠ noVNC 启动失败，查看日志: /tmp/novnc.log"
+                    fi
+                else
+                    echo "⚠ noVNC 未安装，跳过 Web VNC 代理"
+                fi
             fi
         fi
     else

@@ -1,6 +1,7 @@
 import os
 import uuid
 import hashlib
+from urllib.parse import urlparse
 from PIL import Image
 from typing import Optional, Tuple
 from loguru import logger
@@ -174,53 +175,107 @@ class ImageManager:
         # 统一使用正斜杠
         return rel_path.replace('\\', '/')
     
-    def delete_image(self, image_path: str) -> bool:
-        """删除图片文件
-        
-        Args:
-            image_path: 图片相对路径
-            
-        Returns:
-            删除成功返回True，失败返回False
-        """
+    def resolve_managed_image_path(
+        self,
+        image_path: str,
+        *,
+        allow_verification_screenshots: bool = True,
+    ) -> Optional[str]:
+        """将图片路径规范化并严格限制在 upload_dir 内部，防止路径穿越与任意文件访问。"""
+        raw = str(image_path or "").strip()
+        if not raw or "\x00" in raw:
+            return None
+
+        parsed = urlparse(raw)
+        if parsed.scheme and parsed.scheme.lower() in {"http", "https", "data", "javascript", "file", "ftp"}:
+            return None
+
+        normalized = raw.replace("\\", "/")
+        base_dir = os.path.realpath(self.upload_dir)
+        upload_prefix = self.upload_dir.replace("\\", "/").strip("/")
+
+        if upload_prefix and normalized.startswith(f"/{upload_prefix}/"):
+            candidate = os.path.join(os.getcwd(), normalized.lstrip("/"))
+        elif os.path.isabs(normalized):
+            candidate = normalized
+        else:
+            candidate = os.path.join(os.getcwd(), normalized)
+
+        if os.path.islink(candidate):
+            return None
+
+        resolved = os.path.realpath(candidate)
         try:
-            # 构建完整路径
-            if not image_path.startswith(self.upload_dir):
-                full_path = os.path.join(os.getcwd(), image_path)
-            else:
-                full_path = image_path
-            
-            if os.path.exists(full_path):
+            if os.path.commonpath([base_dir, resolved]) != base_dir or resolved == base_dir:
+                return None
+        except ValueError:
+            return None
+
+        if not allow_verification_screenshots:
+            if os.path.basename(resolved).lower().startswith("face_verify_"):
+                return None
+
+        return resolved
+
+    def is_valid_user_image_reference(
+        self,
+        image_url: str,
+        *,
+        allow_remote_http: bool = True,
+    ) -> bool:
+        """校验用户提交的图片引用是否为合法远程 HTTP(S) URL 或受控上传目录内路径。"""
+        raw = str(image_url or "").strip()
+        if not raw or "\x00" in raw:
+            return False
+
+        if allow_remote_http:
+            parsed = urlparse(raw)
+            if parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc):
+                return True
+
+        return self.resolve_managed_image_path(
+            raw,
+            allow_verification_screenshots=False,
+        ) is not None
+
+    def delete_image(
+        self,
+        image_path: str,
+        *,
+        allow_verification_screenshots: bool = True,
+    ) -> bool:
+        """安全删除受控上传目录内的图片文件。"""
+        try:
+            full_path = self.resolve_managed_image_path(
+                image_path,
+                allow_verification_screenshots=allow_verification_screenshots,
+            )
+            if not full_path:
+                logger.warning(f"拒绝删除非受控路径图片: {image_path}")
+                return False
+
+            if os.path.isfile(full_path) and not os.path.islink(full_path):
                 os.remove(full_path)
-                logger.info(f"图片删除成功: {image_path}")
+                logger.info(f"图片删除成功: {os.path.basename(full_path)}")
                 return True
             else:
-                logger.warning(f"图片文件不存在: {image_path}")
+                logger.warning(f"图片文件不存在: {os.path.basename(full_path)}")
                 return False
-                
+
         except Exception as e:
             logger.error(f"删除图片失败: {e}")
             return False
-    
+
     def get_image_info(self, image_path: str) -> Optional[dict]:
-        """获取图片信息
-        
-        Args:
-            image_path: 图片相对路径
-            
-        Returns:
-            图片信息字典或None
-        """
+        """获取受控上传目录内图片的信息。"""
         try:
-            # 构建完整路径
-            if not image_path.startswith(self.upload_dir):
-                full_path = os.path.join(os.getcwd(), image_path)
-            else:
-                full_path = image_path
-            
-            if not os.path.exists(full_path):
+            full_path = self.resolve_managed_image_path(
+                image_path,
+                allow_verification_screenshots=True,
+            )
+            if not full_path or not os.path.isfile(full_path):
                 return None
-            
+
             with Image.open(full_path) as img:
                 return {
                     'width': img.width,
@@ -229,7 +284,7 @@ class ImageManager:
                     'mode': img.mode,
                     'size': os.path.getsize(full_path)
                 }
-                
+
         except Exception as e:
             logger.error(f"获取图片信息失败: {e}")
             return None

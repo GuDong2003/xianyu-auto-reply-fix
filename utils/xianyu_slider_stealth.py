@@ -3130,6 +3130,14 @@ class XianyuSliderStealth:
     def _save_debug_snapshot(self, reason: str, search_target=None):
         """保存失败现场，方便比对页面状态和风控返回。"""
         try:
+            from utils.slider_debug_cleanup import (
+                is_slider_debug_snapshot_enabled,
+                maybe_cleanup_slider_debug_snapshots,
+            )
+
+            if not is_slider_debug_snapshot_enabled():
+                return
+
             debug_dir = os.path.join("logs", "slider_debug")
             os.makedirs(debug_dir, exist_ok=True)
 
@@ -3197,6 +3205,7 @@ class XianyuSliderStealth:
                 json.dump(meta, f, ensure_ascii=False, indent=2)
 
             logger.info(f"【{self.pure_user_id}】已保存调试快照: {os.path.join(debug_dir, base_name)}")
+            maybe_cleanup_slider_debug_snapshots(debug_dir=debug_dir)
         except Exception as e:
             logger.debug(f"【{self.pure_user_id}】保存调试快照失败: {e}")
     

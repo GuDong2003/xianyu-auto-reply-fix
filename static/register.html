@@ -382,19 +382,31 @@
 
         function showAlert(message, type = 'danger') {
             const alertContainer = document.getElementById('alertContainer');
-            const alertHtml = `
-                <div class="alert alert-${type} alert-dismissible fade show" role="alert">
-                    <i class="bi bi-${type === 'success' ? 'check-circle' : 'exclamation-triangle'}-fill me-2"></i>
-                    ${message}
-                    <button type="button" class="btn-close" data-bs-dismiss="alert"></button>
-                </div>
-            `;
-            alertContainer.innerHTML = alertHtml;
+            const allowedTypes = new Set(['success', 'danger', 'warning', 'info']);
+            const safeType = allowedTypes.has(type) ? type : 'danger';
+            alertContainer.innerHTML = '';
+
+            const alertDiv = document.createElement('div');
+            alertDiv.className = `alert alert-${safeType} alert-dismissible fade show`;
+            alertDiv.setAttribute('role', 'alert');
+
+            const icon = document.createElement('i');
+            icon.className = `bi bi-${safeType === 'success' ? 'check-circle' : 'exclamation-triangle'}-fill me-2`;
+            alertDiv.appendChild(icon);
+            alertDiv.appendChild(document.createTextNode(String(message || '')));
+
+            const closeBtn = document.createElement('button');
+            closeBtn.type = 'button';
+            closeBtn.className = 'btn-close';
+            closeBtn.setAttribute('data-bs-dismiss', 'alert');
+            alertDiv.appendChild(closeBtn);
+
+            alertContainer.appendChild(alertDiv);
         }
 
         function validateEmail(email) {
-            const re = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
-            return re.test(email);
+            const re = /^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$/;
+            return re.test(String(email || '').trim());
         }
 
         async function loadCaptcha() {

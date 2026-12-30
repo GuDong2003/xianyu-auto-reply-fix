@@ -1499,6 +1499,12 @@ async def start_scheduled_task_checker():
         logger.info("自动求小红花任务已启动")
     except Exception as exc:
         logger.error(f"自动求小红花任务启动失败: {exc}")
+    try:
+        from utils.slider_debug_cleanup import slider_debug_cleanup_loop
+        asyncio.create_task(slider_debug_cleanup_loop())
+        logger.info("滑块调试快照定期清理任务已启动")
+    except Exception as exc:
+        logger.error(f"滑块调试快照定期清理任务启动失败: {exc}")
 
 
 # 添加请求日志中间件
@@ -2827,64 +2833,89 @@ async def send_verification_code(request: SendCodeRequest):
 
 
 # 用户注册接口
+_REGISTER_USERNAME_RE = re.compile(r'^[A-Za-z0-9_-]{3,32}$')
+_REGISTER_EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+
+
 @app.post('/register')
 async def register(request: RegisterRequest):
     from db_manager import db_manager
 
+    username = str(request.username or '').strip()
+    email = str(request.email or '').strip()
+    password = str(request.password or '')
+
     # 检查注册是否开启（同时受环境变量与数据库设置约束）
     registration_enabled = db_manager.get_system_setting('registration_enabled')
     if not is_registration_enabled(registration_enabled):
-        logger.warning(f"【{request.username}】注册失败: 注册功能已关闭")
+        logger.warning(f"【{username}】注册失败: 注册功能已关闭")
         return RegisterResponse(
             success=False,
             message="注册功能已关闭，请联系管理员"
         )
 
+    # 严格校验用户名、邮箱与密码格式，防止在管理界面持久化脚本/HTML 字符
+    if not _REGISTER_USERNAME_RE.fullmatch(username):
+        return RegisterResponse(
+            success=False,
+            message="用户名仅支持 3-32 位字母、数字、下划线或连字符"
+        )
+    if len(email) > 254 or not _REGISTER_EMAIL_RE.fullmatch(email):
+        return RegisterResponse(
+            success=False,
+            message="请输入有效的邮箱地址"
+        )
+    if len(password) < 6:
+        return RegisterResponse(
+            success=False,
+            message="密码长度至少为 6 个字符"
+        )
+
     try:
-        logger.info(f"【{request.username}】尝试注册，邮箱: {request.email}")
+        logger.info(f"【{username}】尝试注册，邮箱: {email}")
 
         # 验证邮箱验证码
-        if not db_manager.verify_email_code(request.email, request.verification_code):
-            logger.warning(f"【{request.username}】注册失败: 验证码错误或已过期")
+        if not db_manager.verify_email_code(email, request.verification_code):
+            logger.warning(f"【{username}】注册失败: 验证码错误或已过期")
             return RegisterResponse(
                 success=False,
                 message="验证码错误或已过期"
             )
 
         # 检查用户名是否已存在
-        existing_user = db_manager.get_user_by_username(request.username)
+        existing_user = db_manager.get_user_by_username(username)
         if existing_user:
-            logger.warning(f"【{request.username}】注册失败: 用户名已存在")
+            logger.warning(f"【{username}】注册失败: 用户名已存在")
             return RegisterResponse(
                 success=False,
                 message="用户名已存在"
             )
 
         # 检查邮箱是否已注册
-        existing_email = db_manager.get_user_by_email(request.email)
+        existing_email = db_manager.get_user_by_email(email)
         if existing_email:
-            logger.warning(f"【{request.username}】注册失败: 邮箱已被注册")
+            logger.warning(f"【{username}】注册失败: 邮箱已被注册")
             return RegisterResponse(
                 success=False,
                 message="该邮箱已被注册"
             )
 
         # 创建用户
-        if db_manager.create_user(request.username, request.email, request.password):
-            logger.info(f"【{request.username}】注册成功")
+        if db_manager.create_user(username, email, password):
+            logger.info(f"【{username}】注册成功")
             return RegisterResponse(
                 success=True,
                 message="注册成功，请登录"
             )
         else:
-            logger.error(f"【{request.username}】注册失败: 数据库操作失败")
+            logger.error(f"【{username}】注册失败: 数据库操作失败")
             return RegisterResponse(
                 success=False,
                 message="注册失败，请稍后重试"
             )
 
     except Exception as e:
-        logger.error(f"【{request.username}】注册异常: {e}")
+        logger.error(f"【{username}】注册异常: {e}")
         return RegisterResponse(
             success=False,
             message="注册失败，请稍后重试"
@@ -7152,6 +7183,12 @@ async def password_login(
 
         user_id = current_user['user_id']
 
+        # 无论是否处于 refresh_mode，若 account_id 已存在且归属其他用户，一律拒绝跨租户操作
+        if account_id:
+            existing_cookie_info = db_manager.get_cookie_details(account_id)
+            if existing_cookie_info and existing_cookie_info.get('user_id') != user_id:
+                raise HTTPException(status_code=403, detail='无权操作此账号')
+
         # 刷新模式：从数据库读取已保存的账号密码
         if refresh_mode and account_id:
             from XianyuAutoAsync import XianyuLive
@@ -7161,7 +7198,7 @@ async def password_login(
 
             # 验证账号归属
             if cookie_info.get('user_id') != user_id:
-                return {'success': False, 'message': '无权操作此账号'}
+                raise HTTPException(status_code=403, detail='无权操作此账号')
 
             account = cookie_info.get('username')
             password = cookie_info.get('password')
@@ -7244,6 +7281,8 @@ async def password_login(
             'message': '登录任务已启动，请等待...'
         }
         
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"账号密码登录异常: {str(e)}", current_user)
         import traceback
@@ -7585,7 +7624,7 @@ async def generate_qr_code(current_user: Dict[str, Any] = Depends(get_current_us
     try:
         log_with_user('info', "请求生成扫码登录二维码", current_user)
 
-        result = await qr_login_manager.generate_qr_code()
+        result = await qr_login_manager.generate_qr_code(user_id=current_user['user_id'])
 
         if result['success']:
             log_with_user('info', f"扫码登录二维码生成成功: {result['session_id']}", current_user)
@@ -7606,9 +7645,17 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
         # 清理过期记录
         cleanup_qr_check_records()
 
+        # 强制校验扫码会话归属，防止跨租户劫持他人扫码结果
+        session_owner_id = qr_login_manager.get_session_owner(session_id)
+        if session_owner_id is not None and session_owner_id != current_user['user_id']:
+            raise HTTPException(status_code=403, detail="无权访问该扫码会话")
+
         # 检查是否已经处理过
         if session_id in qr_check_processed:
             record = qr_check_processed[session_id]
+            record_owner_id = record.get('user_id')
+            if record_owner_id is not None and record_owner_id != current_user['user_id']:
+                raise HTTPException(status_code=403, detail="无权访问该扫码会话")
             if record['processed']:
                 log_with_user('debug', f"扫码登录session {session_id} 已处理过，直接返回", current_user)
                 if record.get('error'):
@@ -7634,10 +7681,17 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
             return {'status': 'processing', 'message': '正在处理中，请稍候...'}
 
         async with session_lock:
+            session_owner_id = qr_login_manager.get_session_owner(session_id)
+            if session_owner_id is not None and session_owner_id != current_user['user_id']:
+                raise HTTPException(status_code=403, detail="无权访问该扫码会话")
+
             # 再次检查是否已处理（双重检查）
             if session_id in qr_check_processed and qr_check_processed[session_id]['processed']:
-                log_with_user('debug', f"扫码登录session {session_id} 在获取锁后发现已处理，直接返回", current_user)
                 record = qr_check_processed[session_id]
+                record_owner_id = record.get('user_id')
+                if record_owner_id is not None and record_owner_id != current_user['user_id']:
+                    raise HTTPException(status_code=403, detail="无权访问该扫码会话")
+                log_with_user('debug', f"扫码登录session {session_id} 在获取锁后发现已处理，直接返回", current_user)
                 if record.get('error'):
                     return {'status': 'error', 'message': record['error']}
 
@@ -7657,10 +7711,8 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
 
             # 获取会话状态
             status_info = qr_login_manager.get_session_status(session_id)
-            log_with_user('info', f"获取会话状态1111111: {status_info}", current_user)
+            log_with_user('debug', f"扫码会话状态检查: session_id={session_id}, status={status_info.get('status')}", current_user)
             if status_info['status'] == 'success':
-                log_with_user('info', f"获取会话状态22222222: {status_info}", current_user)
-
                 # 检查是否已经在后台处理中
                 if session_id in qr_check_processed and qr_check_processed[session_id].get('processing'):
                     return {'status': 'confirmed', 'message': '已确认，正在获取Cookie...'}
@@ -7669,12 +7721,17 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                 qr_check_processed[session_id] = {
                     'processed': False,
                     'processing': True,
+                    'user_id': current_user['user_id'],
                     'timestamp': time.time()
                 }
 
-                # 获取 Cookie 信息
+                # 获取 Cookie 信息（仅记录非敏感摘要，不输出明文 Cookie）
                 cookies_info = qr_login_manager.get_session_cookies(session_id)
-                log_with_user('info', f"获取会话Cookie: {cookies_info}", current_user)
+                log_with_user(
+                    'info',
+                    f"扫码会话已获取Cookie: session_id={session_id}, has_cookies={bool(cookies_info and cookies_info.get('cookies'))}, unb={cookies_info.get('unb') if cookies_info else None}",
+                    current_user,
+                )
 
                 if cookies_info:
                     # 异步处理 Cookie（不阻塞当前请求）
@@ -7689,6 +7746,7 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                             qr_check_processed[session_id] = {
                                 'processed': True,
                                 'processing': False,
+                                'user_id': current_user['user_id'],
                                 'timestamp': time.time(),
                                 'account_info': account_info
                             }
@@ -7697,6 +7755,7 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
                             qr_check_processed[session_id] = {
                                 'processed': True,
                                 'processing': False,
+                                'user_id': current_user['user_id'],
                                 'timestamp': time.time(),
                                 'error': str(bg_e)
                             }
@@ -7720,6 +7779,8 @@ async def check_qr_code_status(session_id: str, current_user: Dict[str, Any] = D
 
             return status_info
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"检查扫码登录状态异常: {str(e)}", current_user)
         return {'status': 'error', 'message': str(e)}
@@ -8186,6 +8247,9 @@ async def refresh_cookies_from_qr_login(
         if not cookie_id:
             return {'success': False, 'message': '缺少cookie_id'}
 
+        # 校验账号归属，防止跨租户覆盖他人账号 Cookie
+        cookie_id = _ensure_cookie_access(cookie_id, current_user)
+
         log_with_user('info', f"开始使用扫码cookie刷新真实cookie: {cookie_id}", current_user)
 
         # 记录扫码刷新Cookie到风控日志
@@ -8276,6 +8340,8 @@ async def refresh_cookies_from_qr_login(
                     pass
             return {'success': False, 'message': '获取真实cookie失败'}
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"扫码cookie刷新异常: {str(e)}", current_user)
         # 更新风控日志状态
@@ -8305,10 +8371,12 @@ async def reset_qr_cookie_refresh_cooldown(
     try:
         log_with_user('info', f"重置扫码登录Cookie刷新冷却时间: {cookie_id}", current_user)
 
-        # 检查cookie是否存在
-        cookie_info = db_manager.get_cookie_by_id(cookie_id)
+        # 检查cookie是否存在且归属当前用户
+        cookie_info = db_manager.get_cookie_details(cookie_id)
         if not cookie_info:
             return {'success': False, 'message': '账号不存在'}
+        if cookie_info.get('user_id') != current_user['user_id']:
+            raise HTTPException(status_code=403, detail='无权限操作该Cookie')
 
         # 如果cookie_manager中有对应的实例，直接重置
         instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None
@@ -8333,6 +8401,8 @@ async def reset_qr_cookie_refresh_cooldown(
                 'cookie_id': cookie_id
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"重置扫码登录冷却时间异常: {str(e)}", current_user)
         return {'success': False, 'message': f'重置冷却时间失败: {str(e)}'}
@@ -8345,10 +8415,12 @@ async def get_qr_cookie_refresh_cooldown_status(
 ):
     """获取指定账号的扫码登录Cookie刷新冷却状态"""
     try:
-        # 检查cookie是否存在
-        cookie_info = db_manager.get_cookie_by_id(cookie_id)
+        # 检查cookie是否存在且归属当前用户
+        cookie_info = db_manager.get_cookie_details(cookie_id)
         if not cookie_info:
             return {'success': False, 'message': '账号不存在'}
+        if cookie_info.get('user_id') != current_user['user_id']:
+            raise HTTPException(status_code=403, detail='无权限操作该Cookie')
 
         # 如果cookie_manager中有对应的实例，获取冷却状态
         instance = cookie_manager.manager.get_xianyu_instance(cookie_id) if cookie_manager.manager else None
@@ -8378,6 +8450,8 @@ async def get_qr_cookie_refresh_cooldown_status(
                 'message': '账号没有活跃实例'
             }
 
+    except HTTPException:
+        raise
     except Exception as e:
         log_with_user('error', f"获取扫码登录冷却状态异常: {str(e)}", current_user)
         return {'success': False, 'message': f'获取冷却状态失败: {str(e)}'}
@@ -8737,11 +8811,13 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
         if data.template_type not in SUPPORTED_NOTIFICATION_TEMPLATE_TYPES:
             raise HTTPException(status_code=400, detail='无效的模板类型')
 
-        # 获取所有已启用的通知渠道
+        # 获取所有已启用的通知渠道（不记录渠道 config 里的密钥/Token）
         channels = db_manager.get_notification_channels(current_user['user_id'])
-        logger.info(f"获取到的通知渠道: {channels}")
         enabled_channels = [c for c in channels if c.get('enabled', False)]
-        logger.info(f"已启用的通知渠道: {enabled_channels}")
+        logger.info(
+            f"测试通知渠道统计: total={len(channels)}, enabled={len(enabled_channels)}, "
+            f"types={[c.get('type') for c in enabled_channels]}"
+        )
 
         if not enabled_channels:
             raise HTTPException(status_code=400, detail='没有已启用的通知渠道，请先在「通知渠道」页面配置')
@@ -8818,18 +8894,17 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
             channel_type = channel.get('type', '')
             channel_name = channel.get('name', channel_type)
             config_str = channel.get('config', '{}')
-            logger.info(f"处理通知渠道: name={channel_name}, type={channel_type}, config={config_str}")
+            logger.info(f"处理测试通知渠道: name={channel_name}, type={channel_type}")
 
             try:
                 import json
                 config_data = json.loads(config_str) if isinstance(config_str, str) else config_str
-                logger.info(f"解析后的配置: {config_data}")
 
                 # 根据渠道类型发送通知
                 if channel_type == 'feishu' or channel_type == 'lark':
                     webhook_url = config_data.get('webhook_url', '')
                     secret = config_data.get('secret', '')
-                    logger.info(f"飞书渠道配置: webhook_url={webhook_url}, has_secret={bool(secret)}")
+                    logger.info(f"飞书渠道测试: has_webhook={bool(webhook_url)}, has_secret={bool(secret)}")
                     if webhook_url:
                         import hmac
                         import hashlib
@@ -8861,7 +8936,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         if sign:
                             payload["sign"] = sign
 
-                        logger.info(f"发送飞书通知: {payload}")
+                        logger.info(f"发送飞书测试通知: channel={channel_name}, signed={bool(sign)}")
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
                             async with session.post(webhook_url, json=payload) as resp:
@@ -9010,23 +9085,24 @@ class NotificationTemplateIn(BaseModel):
 
 
 @app.put('/notification-templates/{template_type}')
-def update_notification_template(template_type: str, data: NotificationTemplateIn, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """更新通知模板"""
+def update_notification_template(template_type: str, data: NotificationTemplateIn, admin_user: Dict[str, Any] = Depends(require_admin)):
+    """更新全局通知模板（仅管理员）"""
     from db_manager import db_manager
     try:
         if template_type not in SUPPORTED_NOTIFICATION_TEMPLATE_TYPES:
             raise HTTPException(status_code=400, detail='无效的模板类型')
 
-        # 如果模板不存在，先插入默认值
+        # 如果模板不存在，在锁内插入默认值
         existing = db_manager.get_notification_template(template_type)
         if not existing:
-            cursor = db_manager.conn.cursor()
             default_template = db_manager.get_default_notification_template(template_type)
-            cursor.execute(
-                'INSERT INTO notification_templates (type, template) VALUES (?, ?)',
-                (template_type, default_template)
-            )
-            db_manager.conn.commit()
+            with db_manager.lock:
+                cursor = db_manager.conn.cursor()
+                cursor.execute(
+                    'INSERT OR IGNORE INTO notification_templates (type, template) VALUES (?, ?)',
+                    (template_type, default_template)
+                )
+                db_manager.conn.commit()
 
         success = db_manager.update_notification_template(template_type, data.template)
         if success:
@@ -9040,8 +9116,8 @@ def update_notification_template(template_type: str, data: NotificationTemplateI
 
 
 @app.post('/notification-templates/{template_type}/reset')
-def reset_notification_template(template_type: str, current_user: Dict[str, Any] = Depends(get_current_user)):
-    """重置通知模板为默认值"""
+def reset_notification_template(template_type: str, admin_user: Dict[str, Any] = Depends(require_admin)):
+    """重置全局通知模板为默认值（仅管理员）"""
     from db_manager import db_manager
     try:
         if template_type not in SUPPORTED_NOTIFICATION_TEMPLATE_TYPES:
@@ -9663,10 +9739,11 @@ def update_comment_template(cid: str, template_id: int, template_data: CommentTe
             template_id,
             name=template_data.name,
             content=template_data.content,
-            is_active=template_data.is_active
+            is_active=template_data.is_active,
+            cookie_id=cid,
         )
         if not success:
-            raise HTTPException(status_code=500, detail="更新好评模板失败")
+            raise HTTPException(status_code=404, detail="好评模板不存在或无权限操作")
 
         return {
             "msg": "success",
@@ -9692,9 +9769,9 @@ def delete_comment_template(cid: str, template_id: int, current_user: Dict[str, 
         if cid not in user_cookies:
             raise HTTPException(status_code=403, detail="无权限操作该Cookie")
 
-        success = db_manager.delete_comment_template(template_id)
+        success = db_manager.delete_comment_template(template_id, cookie_id=cid)
         if not success:
-            raise HTTPException(status_code=500, detail="删除好评模板失败")
+            raise HTTPException(status_code=404, detail="好评模板不存在或无权限操作")
 
         return {
             "msg": "success",
@@ -10415,6 +10492,8 @@ async def add_image_keyword_batch(
 
         if not image_url:
             raise HTTPException(status_code=400, detail="图片URL不能为空")
+        if not image_manager.is_valid_user_image_reference(image_url, allow_remote_http=True):
+            raise HTTPException(status_code=400, detail="图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
 
         if not keywords or len(keywords) == 0:
             raise HTTPException(status_code=400, detail="关键词列表不能为空")
@@ -10551,9 +10630,12 @@ def delete_keyword_by_index(cid: str, index: int, current_user: Dict[str, Any] =
             if not success:
                 raise HTTPException(status_code=400, detail="删除关键词失败")
 
-            # 如果是图片关键词，删除对应的图片文件
+            # 如果是图片关键词，仅删除受控上传目录内的图片文件（禁止删除验证截图与目录外文件）
             if keyword_data.get('type') == 'image' and keyword_data.get('image_url'):
-                image_manager.delete_image(keyword_data['image_url'])
+                image_manager.delete_image(
+                    keyword_data['image_url'],
+                    allow_verification_screenshots=False,
+                )
 
             log_with_user('info', f"删除关键词成功: {cid}, 索引: {index}, 关键词: {keyword_data.get('keyword')}", current_user)
 
@@ -10569,8 +10651,8 @@ def delete_keyword_by_index(cid: str, index: int, current_user: Dict[str, Any] =
 
 
 @app.get("/debug/keywords-table-info")
-def debug_keywords_table_info(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """调试：检查keywords表结构"""
+def debug_keywords_table_info(admin_user: Dict[str, Any] = Depends(require_admin)):
+    """调试：检查keywords表结构（仅管理员）"""
     try:
         import sqlite3
         conn = sqlite3.connect(db_manager.db_path)
@@ -10671,13 +10753,18 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_
                     detail="外部授权 API Token 缺少所需权限: delivery:write",
                 )
 
+        incoming_image_url = card_data.get('image_url')
+        if incoming_image_url is not None and str(incoming_image_url).strip():
+            if not image_manager.is_valid_user_image_reference(str(incoming_image_url).strip(), allow_remote_http=True):
+                raise HTTPException(status_code=400, detail="卡券图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
+
         card_id = db_manager.create_card(
             name=card_data.get('name'),
             card_type=card_data.get('type'),
             api_config=card_data.get('api_config'),
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
-            image_url=card_data.get('image_url'),
+            image_url=incoming_image_url,
             description=card_data.get('description'),
             enabled=card_data.get('enabled', True),
             delay_seconds=card_data.get('delay_seconds', 0),
@@ -10761,6 +10848,11 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
                     existing_card.get('api_config'),
                 )
 
+        incoming_image_url = card_data.get('image_url')
+        if incoming_image_url is not None and str(incoming_image_url).strip():
+            if not image_manager.is_valid_user_image_reference(str(incoming_image_url).strip(), allow_remote_http=True):
+                raise HTTPException(status_code=400, detail="卡券图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
+
         success = db_manager.update_card(
             card_id=card_id,
             name=card_data.get('name'),
@@ -10768,7 +10860,7 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
             api_config=incoming_api_config,
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
-            image_url=card_data.get('image_url'),
+            image_url=incoming_image_url,
             description=card_data.get('description'),
             enabled=card_data.get('enabled', True),
             delay_seconds=card_data.get('delay_seconds'),
@@ -11294,8 +11386,8 @@ def import_backup(file: UploadFile = File(...), current_user: Dict[str, Any] = D
 
 
 @app.post("/system/reload-cache")
-def reload_cache(current_user: Dict[str, Any] = Depends(get_current_user)):
-    """重新加载系统缓存（用于手动刷新数据）"""
+def reload_cache(admin_user: Dict[str, Any] = Depends(require_admin)):
+    """重新加载系统缓存（仅管理员）"""
     try:
         import cookie_manager
         if cookie_manager.manager:
@@ -11306,6 +11398,8 @@ def reload_cache(current_user: Dict[str, Any] = Depends(get_current_user)):
                 raise HTTPException(status_code=500, detail="缓存刷新失败")
         else:
             raise HTTPException(status_code=500, detail="CookieManager 未初始化")
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"刷新缓存失败: {str(e)}")
 
@@ -12856,6 +12950,12 @@ def batch_delete_items(
         if not request.items:
             raise HTTPException(status_code=400, detail="删除列表不能为空")
 
+        user_cookies = db_manager.get_all_cookies(current_user['user_id'])
+        for entry in request.items:
+            cid = entry.get('cookie_id') if isinstance(entry, dict) else getattr(entry, 'cookie_id', None)
+            if not cid or cid not in user_cookies:
+                raise HTTPException(status_code=403, detail="无权限删除其他用户的商品")
+
         success_count = db_manager.batch_delete_item_info(request.items)
         total_count = len(request.items)
 
@@ -12865,6 +12965,8 @@ def batch_delete_items(
             "total_count": total_count,
             "failed_count": total_count - success_count
         }
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"批量删除商品信息异常: {e}")
         raise HTTPException(status_code=500, detail=f"服务器错误: {str(e)}")
@@ -14580,6 +14682,7 @@ def update_item_multi_spec(cookie_id: str, item_id: str, spec_data: dict, curren
     """更新商品的多规格状态"""
     try:
         from db_manager import db_manager
+        cookie_id = _ensure_cookie_access(cookie_id, current_user)
 
         is_multi_spec = spec_data.get('is_multi_spec', False)
 
@@ -14590,6 +14693,8 @@ def update_item_multi_spec(cookie_id: str, item_id: str, spec_data: dict, curren
         else:
             raise HTTPException(status_code=404, detail="商品不存在")
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -14600,6 +14705,7 @@ def update_item_multi_quantity_delivery(cookie_id: str, item_id: str, delivery_d
     """更新商品的多数量发货状态"""
     try:
         from db_manager import db_manager
+        cookie_id = _ensure_cookie_access(cookie_id, current_user)
 
         multi_quantity_delivery = delivery_data.get('multi_quantity_delivery', False)
 
@@ -14610,6 +14716,8 @@ def update_item_multi_quantity_delivery(cookie_id: str, item_id: str, delivery_d
         else:
             raise HTTPException(status_code=404, detail="商品不存在")
 
+    except HTTPException:
+        raise
     except Exception as e:
         raise HTTPException(status_code=500, detail=str(e))
 
@@ -19148,6 +19256,8 @@ async def create_scheduled_task(request: dict, current_user: Dict[str, Any] = De
         if not account_id:
             return {"success": False, "message": "账号ID不能为空"}
 
+        account_id = _ensure_cookie_access(account_id, current_user)
+
         name = f"每日擦亮-{account_id}"
         next_run_at = db_manager.calculate_next_daily_run(run_hour, random_delay_max, include_today=True)
 
@@ -19191,6 +19301,8 @@ async def create_scheduled_task(request: dict, current_user: Dict[str, Any] = De
             return {"success": True, "message": "定时擦亮任务创建成功", "task_id": task_id, "task": task}
         else:
             return {"success": False, "message": "创建定时任务失败"}
+    except HTTPException:
+        raise
     except Exception as e:
         logger.error(f"创建定时任务异常: {str(e)}")
         return {"success": False, "message": f"创建定时任务异常: {str(e)}"}
@@ -19339,12 +19451,15 @@ async def scheduled_task_checker():
                     logger.info(f"执行定时任务: {task['name']} (ID: {task_id}, 账号: {account_id})")
 
                     if task_type == 'item_polish':
-                        cookie_info = db_manager.get_cookie_by_id(account_id)
-                        if not cookie_info:
+                        cookie_details = db_manager.get_cookie_details(account_id)
+                        if not cookie_details:
                             logger.warning(f"定时任务 {task_id} 账号 {account_id} 不存在，跳过")
                             result = {"success": False, "message": "账号不存在"}
+                        elif task.get('user_id') is not None and cookie_details.get('user_id') != task.get('user_id'):
+                            logger.warning(f"定时任务 {task_id} 账号 {account_id} 归属不匹配，拒绝执行")
+                            result = {"success": False, "message": "账号归属不匹配"}
                         else:
-                            cookies_str = cookie_info.get('cookies_str', '')
+                            cookies_str = cookie_details.get('value', '') or ''
                             if not cookies_str:
                                 result = {"success": False, "message": "账号cookie为空"}
                             else:

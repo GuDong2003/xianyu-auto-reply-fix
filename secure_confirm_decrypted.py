@@ -171,7 +171,8 @@ class SecureConfirm:
         token = trans_cookies(self.cookies_str).get('_m_h5_tk', '').split('_')[0] if trans_cookies(self.cookies_str).get('_m_h5_tk') else ''
 
         if token:
-            logger.info(f"使用cookies中的_m_h5_tk token: {token}")
+            masked_token = f"{token[:4]}***{token[-2:]}" if len(token) > 6 else "***"
+            logger.info(f"使用cookies中的_m_h5_tk token: {masked_token}")
         else:
             logger.warning("cookies中没有找到_m_h5_tk token")
 

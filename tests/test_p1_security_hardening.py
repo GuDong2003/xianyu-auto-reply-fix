@@ -15,6 +15,8 @@ from cryptography.fernet import Fernet
 from fastapi.testclient import TestClient
 from loguru import logger
 
+REPO_ROOT = Path(__file__).resolve().parents[1]
+
 
 class DependencyBaselineAndDeadDepTests(unittest.TestCase):
     def setUp(self):
@@ -575,6 +577,158 @@ class OutboundSSRFAndPlaceholderHardeningTests(unittest.TestCase):
                 r5 = asyncio.run(api_captcha_remote.slider_solve(req_valid))
                 self.assertFalse(r5["success"])
                 self.assertNotIn("INTERNAL_SECRET_TRACEBACK_999", r5["message"])
+
+
+class AccountIdAndWindowsCommandHardeningTests(unittest.TestCase):
+    """验证第 2.4 步：账号 ID 校验、glob 通配符转义与 Windows 命令注入/全局 taskkill 移除。"""
+
+    def test_account_id_validation_and_filename_sanitization(self):
+        from utils.security_helpers import is_safe_account_id, sanitize_account_id_for_filename
+
+        for valid_id in ("acc_1", "221234567890", "shop-01.main", "主号_01"):
+            with self.subTest(valid_id=valid_id):
+                self.assertTrue(is_safe_account_id(valid_id, allow_cjk=True))
+                self.assertEqual(sanitize_account_id_for_filename(valid_id), valid_id)
+
+        self.assertFalse(is_safe_account_id("主号_01", allow_cjk=False))
+
+        for bad_id in (
+            "",
+            ".",
+            "..",
+            "../victim",
+            "a/../b",
+            "a\\b",
+            "acc*",
+            "acc?",
+            "acc[0]",
+            "acc 1",
+            "<script>",
+            "a" * 65,
+        ):
+            with self.subTest(bad_id=bad_id):
+                self.assertFalse(is_safe_account_id(bad_id, allow_cjk=True))
+                sanitized = sanitize_account_id_for_filename(bad_id)
+                self.assertNotIn("..", sanitized)
+                self.assertNotIn("/", sanitized)
+                self.assertNotIn("\\", sanitized)
+                self.assertNotIn("*", sanitized)
+                self.assertNotIn("?", sanitized)
+
+    def test_cookies_and_face_verify_screenshot_endpoints_reject_traversal_and_wildcards(self):
+        with ExitStack() as stack:
+            cache_tmp = REPO_ROOT / ".agent-cache" / "test"
+            cache_tmp.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=str(cache_tmp))))
+            stack.enter_context(mock.patch.object(sys, "path", [str(REPO_ROOT), *sys.path]))
+            stack.enter_context(chdir(temp_dir))
+            stack.enter_context(
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DB_PATH": str(temp_dir / "p1-step24.db"),
+                        "SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+                        "SQL_LOG_ENABLED": "false",
+                    },
+                    clear=False,
+                )
+            )
+            stack.enter_context(mock.patch("file_log_collector.setup_file_logging"))
+            stack.enter_context(mock.patch("utils.node_runtime.configure_playwright_node"))
+
+            db_module = importlib.import_module("db_manager")
+            server = importlib.import_module("reply_server")
+            cm_module = importlib.import_module("cookie_manager")
+
+            db = db_module.DBManager(str(temp_dir / "p1-step24.db"))
+            stack.callback(db.close)
+            stack.enter_context(mock.patch.object(db_module, "db_manager", db))
+            stack.enter_context(mock.patch.object(server, "db_manager", db))
+            fake_mgr = mock.MagicMock()
+            stack.enter_context(mock.patch.object(cm_module, "manager", fake_mgr))
+            stack.enter_context(mock.patch.object(server, "static_dir", str(temp_dir / "static")))
+
+            db.create_user("alice24", "alice24@example.invalid", "AlicePass123!")
+            alice = db.get_user_by_username("alice24")
+            tok = secrets.token_urlsafe(24)
+            server.SESSION_TOKENS[tok] = {
+                "username": alice["username"],
+                "user_id": alice["id"],
+                "is_admin": False,
+                "db_backed": True,
+                "timestamp": time.time(),
+            }
+            stack.callback(server.SESSION_TOKENS.pop, tok, None)
+
+            client = TestClient(server.app)
+            stack.callback(client.close)
+            headers = {"Authorization": f"Bearer {tok}"}
+
+            # 非法账号 ID 建号被拒
+            for bad_cid in ("../escape", "acc*", "acc?1", "a/b", "acc[0]"):
+                r = client.post("/cookies", json={"id": bad_cid, "value": "unb=1"}, headers=headers)
+                self.assertEqual(r.status_code, 400, f"bad_cid={bad_cid} should be rejected")
+
+            # 合法账号建号放行
+            r_ok = client.post("/cookies", json={"id": "acc_valid_24", "value": "unb=100"}, headers=headers)
+            self.assertEqual(r_ok.status_code, 200)
+
+            # 截图目录内放置本人与他人的截图，验证通配符参数被 400 拦截、不误删他人截图
+            img_dir = temp_dir / "static" / "uploads" / "images"
+            img_dir.mkdir(parents=True, exist_ok=True)
+            victim_shot = img_dir / "face_verify_victim_acc_20261230_100000.jpg"
+            own_shot_jpg = img_dir / "face_verify_acc_valid_24_20261230_100001.jpg"
+            own_shot_png = img_dir / "face_verify_acc_valid_24_20261230_100002.png"
+            victim_shot.write_bytes(b"victim")
+            own_shot_jpg.write_bytes(b"own1")
+            own_shot_png.write_bytes(b"own2")
+
+            self.assertEqual(
+                client.get("/face-verification/screenshot/acc*", headers=headers).status_code,
+                400,
+            )
+            self.assertEqual(
+                client.delete("/face-verification/screenshot/*", headers=headers).status_code,
+                400,
+            )
+            self.assertTrue(victim_shot.exists())
+
+            # 删除本人合法账号截图时仅删本人 .jpg 与 .png，不影响他人截图
+            r_del = client.delete("/face-verification/screenshot/acc_valid_24", headers=headers)
+            self.assertEqual(r_del.status_code, 200)
+            self.assertEqual(r_del.json().get("deleted_count"), 2)
+            self.assertFalse(own_shot_jpg.exists())
+            self.assertFalse(own_shot_png.exists())
+            self.assertTrue(victim_shot.exists())
+
+    def test_slider_stealth_removes_powershell_wmic_and_global_taskkill(self):
+        source = (REPO_ROOT / "utils" / "xianyu_slider_stealth.py").read_text(encoding="utf-8")
+        self.assertNotIn('"powershell"', source)
+        self.assertNotIn("'powershell'", source)
+        self.assertNotIn('"wmic"', source)
+        self.assertNotIn("'wmic'", source)
+        self.assertNotIn("['taskkill', '/F', '/IM', 'chrome.exe']", source)
+
+        from utils.xianyu_slider_stealth import XianyuSliderStealth
+
+        slider = object.__new__(XianyuSliderStealth)
+        slider.pure_user_id = "../../evil*acc"
+        safe_uid = slider._fs_user_id()
+        self.assertNotIn("..", safe_uid)
+        self.assertNotIn("/", safe_uid)
+        self.assertNotIn("*", safe_uid)
+
+        # 模拟 Windows 平台调用 _read_local_browser_version，验证仅走原生 PE API，不触发 powershell/cmd
+        with tempfile.TemporaryDirectory(dir=str(REPO_ROOT / ".agent-cache" / "test")) as tmp:
+            fake_exe = Path(tmp) / "chrome'; calc.exe & whoami.exe"
+            fake_exe.write_bytes(b"MZ")
+            with mock.patch("utils.xianyu_slider_stealth.os.name", "nt"), mock.patch.object(
+                XianyuSliderStealth, "_read_windows_pe_version", return_value="131.0.6778.86"
+            ) as pe_mock, mock.patch("utils.xianyu_slider_stealth.subprocess.check_output") as sub_mock:
+                ver = slider._read_local_browser_version(str(fake_exe))
+                self.assertEqual(ver, "131.0.6778.86")
+                pe_mock.assert_called_once_with(str(fake_exe))
+                sub_mock.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ except ImportError:
     patchright_sync_playwright = None
 
 from utils.playwright_cleanup import PlaywrightProcessTree
+from utils.security_helpers import sanitize_account_id_for_filename
 
 _PLAYWRIGHT_BROWSER_INSTALL_LOCK = threading.Lock()
 _PASSWORD_LOGIN_CLOSE_TIMEOUT = 8.0
@@ -1085,15 +1086,17 @@ class XianyuSliderStealth:
         self._post_recovery_cookies = None
         self._concurrency_slot_registered = False
         
-        # 提取纯用户ID（移除时间戳部分）
+        # 提取纯用户ID（移除时间戳部分），并构造可用于文件系统路径的安全单段标识
         self.pure_user_id = concurrency_manager._extract_pure_user_id(user_id)
+        self._safe_fs_user_id = sanitize_account_id_for_filename(self.pure_user_id)
+        self._safe_fs_session_id = sanitize_account_id_for_filename(self.user_id)
         
         # 检查日期限制
         if not self._check_date_validity():
             raise Exception(f"【{self.pure_user_id}】日期验证失败，功能已过期")
         
         # 为每个实例创建独立的临时目录
-        self.temp_dir = tempfile.mkdtemp(prefix=f"slider_{user_id}_")
+        self.temp_dir = tempfile.mkdtemp(prefix=f"slider_{self._safe_fs_session_id}_")
         logger.debug(f"【{self.pure_user_id}】创建临时目录: {self.temp_dir}")
         
         # 等待可用槽位（排队机制）
@@ -1112,9 +1115,9 @@ class XianyuSliderStealth:
         
         # 轨迹学习相关属性
         
-        self.success_history_file = f"trajectory_history/{self.pure_user_id}_success.json"
-        self.failure_history_file = f"trajectory_history/{self.pure_user_id}_failure.json"
-        self.browser_profile_file = f"trajectory_history/{self.pure_user_id}_browser_profile.json"
+        self.success_history_file = f"trajectory_history/{self._safe_fs_user_id}_success.json"
+        self.failure_history_file = f"trajectory_history/{self._safe_fs_user_id}_failure.json"
+        self.browser_profile_file = f"trajectory_history/{self._safe_fs_user_id}_browser_profile.json"
         self.last_verification_feedback = {}
         self.last_login_error = ""
         self.last_browser_cookie_warmup_verification_hint = None
@@ -1336,6 +1339,13 @@ class XianyuSliderStealth:
     def _should_abort_slider_retry_after_failure(self) -> Tuple[bool, str]:
         return self._should_abort_token_refresh_slider_flow_after_failure()
 
+    def _fs_user_id(self) -> str:
+        """返回经路径净化的单段账号标识，兼容未走 __init__ 的测试实例。"""
+        cached = getattr(self, "_safe_fs_user_id", None)
+        if isinstance(cached, str) and cached:
+            return cached
+        return sanitize_account_id_for_filename(getattr(self, "pure_user_id", ""))
+
     def _capture_verification_screenshot(self, page, frame=None, iframe_selector: Optional[str] = None) -> Optional[str]:
         """截取验证页面截图，多种方式逐级回退"""
         try:
@@ -1344,11 +1354,13 @@ class XianyuSliderStealth:
             screenshots_dir = "static/uploads/images"
             os.makedirs(screenshots_dir, exist_ok=True)
 
+            safe_uid = self._fs_user_id()
+            escaped_uid = glob.escape(safe_uid)
             existing_screenshots = glob.glob(
-                os.path.join(screenshots_dir, f"face_verify_{self.pure_user_id}_*.jpg")
+                os.path.join(screenshots_dir, f"face_verify_{escaped_uid}_*.jpg")
             )
             existing_screenshots += glob.glob(
-                os.path.join(screenshots_dir, f"face_verify_{self.pure_user_id}_*.png")
+                os.path.join(screenshots_dir, f"face_verify_{escaped_uid}_*.png")
             )
 
             detection_text = ""
@@ -1425,7 +1437,7 @@ class XianyuSliderStealth:
                 return None
 
             timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
-            filename = f"face_verify_{self.pure_user_id}_{timestamp}.jpg"
+            filename = f"face_verify_{safe_uid}_{timestamp}.jpg"
             file_path = os.path.join(screenshots_dir, filename)
 
             with open(file_path, 'wb') as f:
@@ -1874,55 +1886,88 @@ class XianyuSliderStealth:
             logger.info(f"【{self.pure_user_id}】Playwright 浏览器下载完成: {existing_executable}")
             return existing_executable
 
+    @staticmethod
+    def _read_windows_pe_version(file_path: str) -> Optional[str]:
+        """使用 Win32 Version API 原生读取可执行文件 PE 版本号，避免拼接 PowerShell/cmd 命令注入。"""
+        if os.name != 'nt' or not file_path:
+            return None
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            class _VS_FIXEDFILEINFO(ctypes.Structure):
+                _fields_ = [
+                    ("dwSignature", wintypes.DWORD),
+                    ("dwStrucVersion", wintypes.DWORD),
+                    ("dwFileVersionMS", wintypes.DWORD),
+                    ("dwFileVersionLS", wintypes.DWORD),
+                    ("dwProductVersionMS", wintypes.DWORD),
+                    ("dwProductVersionLS", wintypes.DWORD),
+                    ("dwFileFlagsMask", wintypes.DWORD),
+                    ("dwFileFlags", wintypes.DWORD),
+                    ("dwFileOS", wintypes.DWORD),
+                    ("dwFileType", wintypes.DWORD),
+                    ("dwFileSubtype", wintypes.DWORD),
+                    ("dwFileDateMS", wintypes.DWORD),
+                    ("dwFileDateLS", wintypes.DWORD),
+                ]
+
+            version_dll = ctypes.WinDLL("version", use_last_error=True)
+            get_size = version_dll.GetFileVersionInfoSizeW
+            get_size.argtypes = [wintypes.LPCWSTR, ctypes.POINTER(wintypes.DWORD)]
+            get_size.restype = wintypes.DWORD
+
+            get_info = version_dll.GetFileVersionInfoW
+            get_info.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID]
+            get_info.restype = wintypes.BOOL
+
+            ver_query = version_dll.VerQueryValueW
+            ver_query.argtypes = [
+                wintypes.LPCVOID,
+                wintypes.LPCWSTR,
+                ctypes.POINTER(ctypes.c_void_p),
+                ctypes.POINTER(wintypes.UINT),
+            ]
+            ver_query.restype = wintypes.BOOL
+
+            handle = wintypes.DWORD(0)
+            size = get_size(file_path, ctypes.byref(handle))
+            if not size:
+                return None
+
+            buf = ctypes.create_string_buffer(size)
+            if not get_info(file_path, 0, size, buf):
+                return None
+
+            ptr = ctypes.c_void_p()
+            length = wintypes.UINT(0)
+            if not ver_query(buf, "\\", ctypes.byref(ptr), ctypes.byref(length)):
+                return None
+            if not ptr.value or length.value < ctypes.sizeof(_VS_FIXEDFILEINFO):
+                return None
+
+            info = ctypes.cast(ptr, ctypes.POINTER(_VS_FIXEDFILEINFO)).contents
+            if info.dwSignature != 0xFEEF04BD:
+                return None
+
+            ms, ls = info.dwProductVersionMS, info.dwProductVersionLS
+            if ms == 0 and ls == 0:
+                ms, ls = info.dwFileVersionMS, info.dwFileVersionLS
+            version_text = f"{(ms >> 16) & 0xFFFF}.{ms & 0xFFFF}.{(ls >> 16) & 0xFFFF}.{ls & 0xFFFF}"
+            if version_text != "0.0.0.0":
+                return version_text
+        except Exception:
+            return None
+        return None
+
     def _read_local_browser_version(self, browser_path: str) -> Optional[str]:
         if not browser_path or not os.path.exists(browser_path):
             return None
 
         if os.name == 'nt':
-            try:
-                output = subprocess.check_output(
-                    [
-                        "powershell",
-                        "-NoProfile",
-                        "-Command",
-                        f"(Get-Item -LiteralPath '{browser_path}').VersionInfo.ProductVersion",
-                    ],
-                    timeout=3,
-                    encoding="utf-8",
-                    errors="ignore",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                ).strip()
-                version_match = re.search(r"(\d+\.\d+\.\d+\.\d+)", output)
-                version_text = version_match.group(1) if version_match else ""
-                if re.fullmatch(r"\d+\.\d+\.\d+\.\d+", version_text):
-                    return version_text
-            except Exception:
-                pass
-
-            try:
-                escaped_browser_path = browser_path.replace("\\", "\\\\")
-                output = subprocess.check_output(
-                    [
-                        "cmd",
-                        "/c",
-                        "wmic",
-                        "datafile",
-                        "where",
-                        f"name='{escaped_browser_path}'",
-                        "get",
-                        "Version",
-                        "/value",
-                    ],
-                    timeout=3,
-                    encoding="utf-8",
-                    errors="ignore",
-                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-                ).strip()
-                version_match = re.search(r"Version=(\d+\.\d+\.\d+\.\d+)", output)
-                if version_match:
-                    return version_match.group(1)
-            except Exception:
-                pass
+            pe_version = self._read_windows_pe_version(browser_path)
+            if pe_version and re.fullmatch(r"\d+\.\d+\.\d+\.\d+", pe_version):
+                return pe_version
 
         try:
             output = subprocess.check_output(
@@ -2258,7 +2303,7 @@ class XianyuSliderStealth:
     def _resolve_account_persistent_profile_dir(self) -> str:
         profile_dir = str(getattr(self, "account_persistent_profile_dir", None) or "").strip()
         if not profile_dir:
-            profile_dir = os.path.join(os.getcwd(), 'browser_data', f'user_{self.pure_user_id}')
+            profile_dir = os.path.join(os.getcwd(), 'browser_data', f'user_{self._fs_user_id()}')
         os.makedirs(profile_dir, exist_ok=True)
         return profile_dir
 
@@ -3146,7 +3191,7 @@ class XianyuSliderStealth:
                 ch if ch.isalnum() or ch in "._-" else "_"
                 for ch in str(reason or "snapshot")
             ).strip("._") or "snapshot"
-            base_name = f"{self.pure_user_id}_{safe_reason}_{timestamp}"
+            base_name = f"{self._fs_user_id()}_{safe_reason}_{timestamp}"
 
             page_url = ""
             page_title = ""
@@ -3667,12 +3712,13 @@ class XianyuSliderStealth:
     def _save_cookies_to_file(self, cookies):
         """保存cookie到文件"""
         try:
-            # 确保目录存在
-            cookie_dir = f"slider_cookies/{self.user_id}"
+            # 确保目录存在（使用净化后的单段目录名防止路径穿越）
+            safe_session_id = sanitize_account_id_for_filename(self.user_id)
+            cookie_dir = os.path.join("slider_cookies", safe_session_id)
             os.makedirs(cookie_dir, exist_ok=True)
 
             # 保存cookie到JSON文件
-            cookie_file = f"{cookie_dir}/cookies_{int(time.time())}.json"
+            cookie_file = os.path.join(cookie_dir, f"cookies_{int(time.time())}.json")
             with open(cookie_file, 'w', encoding='utf-8') as f:
                 json.dump(cookies, f, ensure_ascii=False, indent=2)
 
@@ -5676,13 +5722,20 @@ class XianyuSliderStealth:
             import glob
 
             screenshots_dir = 'static/uploads/images'
-            all_screenshots = glob.glob(os.path.join(screenshots_dir, f'face_verify_{self.pure_user_id}_*.jpg'))
-            all_screenshots += glob.glob(os.path.join(screenshots_dir, f'face_verify_{self.pure_user_id}_*.png'))
+            real_screenshots_dir = os.path.realpath(screenshots_dir)
+            escaped_uid = glob.escape(self._fs_user_id())
+            all_screenshots = glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_uid}_*.jpg'))
+            all_screenshots += glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_uid}_*.png'))
             for screenshot_file in all_screenshots:
                 try:
-                    if os.path.exists(screenshot_file):
-                        os.remove(screenshot_file)
-                        logger.info(f"【{self.pure_user_id}】✅ 已删除验证截图: {screenshot_file}")
+                    if not os.path.exists(screenshot_file) or os.path.islink(screenshot_file):
+                        continue
+                    real_file = os.path.realpath(screenshot_file)
+                    if os.path.commonpath([real_screenshots_dir, real_file]) != real_screenshots_dir:
+                        logger.warning(f"【{self.pure_user_id}】拒绝删除受控目录外的验证截图: {screenshot_file}")
+                        continue
+                    os.remove(real_file)
+                    logger.info(f"【{self.pure_user_id}】✅ 已删除验证截图: {screenshot_file}")
                 except Exception as e:
                     logger.warning(f"【{self.pure_user_id}】⚠️ 删除截图失败: {e}")
         except Exception as e:
@@ -11533,7 +11586,7 @@ class XianyuSliderStealth:
             if force_clean_context:
                 logger.warning(f"【{self.pure_user_id}】刷新模式启用干净上下文，不复用历史浏览器会话")
             else:
-                user_data_dir = os.path.join(os.getcwd(), 'browser_data', f'user_{self.pure_user_id}')
+                user_data_dir = os.path.join(os.getcwd(), 'browser_data', f'user_{self._fs_user_id()}')
                 os.makedirs(user_data_dir, exist_ok=True)
                 logger.info(f"【{self.pure_user_id}】使用用户数据目录: {user_data_dir}")
             
@@ -12664,16 +12717,8 @@ class XianyuSliderStealth:
                         logger.error(f"【{self.pure_user_id}】- 检查任务管理器中是否有残留的chrome.exe进程")
                         raise
                     
-                    # 尝试清理可能残留的Chrome进程
-                    try:
-                        import subprocess
-                        import platform
-                        if platform.system() == 'Windows':
-                            subprocess.run(['taskkill', '/F', '/IM', 'chrome.exe'], 
-                                         capture_output=True, timeout=5)
-                            logger.info(f"【{self.pure_user_id}】已尝试清理残留Chrome进程")
-                    except Exception as cleanup_error:
-                        logger.debug(f"【{self.pure_user_id}】清理进程时出错: {cleanup_error}")
+                    # 不再执行全局 `taskkill /F /IM chrome.exe`，避免误杀用户正常浏览器或并发滑块实例
+                    logger.warning(f"【{self.pure_user_id}】浏览器启动失败，稍后重试（不终止宿主机其他 Chrome 进程）")
             
             if page is None:
                 logger.error(f"【{self.pure_user_id}】无法启动浏览器")

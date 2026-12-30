@@ -37,6 +37,35 @@ _SENSITIVE_HEADER_SUBSTRINGS = (
 
 _LOOPBACK_HOSTS = frozenset({"localhost", "127.0.0.1", "::1", "0.0.0.0"})
 
+_SAFE_ACCOUNT_ID_ASCII_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
+_SAFE_ACCOUNT_ID_UNICODE_RE = re.compile(r"^[A-Za-z0-9_.\-\u4e00-\u9fff]{1,64}$")
+_UNSAFE_FS_ACCOUNT_CHARS_RE = re.compile(r"[^A-Za-z0-9_.\-\u4e00-\u9fff]+")
+
+
+def is_safe_account_id(account_id: Any, *, allow_cjk: bool = True) -> bool:
+    """校验账号/Cookie ID 是否合法，拦截路径穿越、通配符与控制/注入字符。"""
+    if not isinstance(account_id, str):
+        return False
+    value = account_id.strip()
+    if not value or value != account_id:
+        return False
+    if value in (".", "..") or ".." in value:
+        return False
+    pattern = _SAFE_ACCOUNT_ID_UNICODE_RE if allow_cjk else _SAFE_ACCOUNT_ID_ASCII_RE
+    return bool(pattern.fullmatch(value))
+
+
+def sanitize_account_id_for_filename(account_id: Any, *, fallback: str = "account") -> str:
+    """将账号 ID 净化为可安全拼接文件/目录名的单段标识符，保留合法账号原样。"""
+    raw = str(account_id or "").strip()
+    if is_safe_account_id(raw, allow_cjk=True):
+        return raw
+    cleaned = _UNSAFE_FS_ACCOUNT_CHARS_RE.sub("_", raw).strip("._-")
+    while ".." in cleaned:
+        cleaned = cleaned.replace("..", "_")
+    cleaned = cleaned[:64].strip("._-")
+    return cleaned or fallback
+
 
 def parse_env_bool(name: str) -> Optional[bool]:
     """解析环境变量布尔值；未设置或无法识别时返回 None。"""

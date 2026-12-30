@@ -18,12 +18,12 @@ from utils.outbound_guard import (
     SLIDER_ALLOWED_DOMAINS,
     validate_outbound_url,
 )
+from utils.security_helpers import is_safe_account_id
 
 
 # 创建路由器
 router = APIRouter(prefix="/api/captcha", tags=["captcha"])
 
-_SAFE_REMOTE_ACCOUNT_ID_RE = re.compile(r"^[A-Za-z0-9_.-]{1,64}$")
 _SLIDER_SEMAPHORE_STATE: Optional[Tuple[int, int, asyncio.Semaphore]] = None
 
 
@@ -51,9 +51,7 @@ def _get_slider_semaphore() -> asyncio.Semaphore:
 
 
 def _is_valid_remote_account_id(account_id: str) -> bool:
-    if not account_id or account_id in (".", "..") or ".." in account_id:
-        return False
-    return bool(_SAFE_REMOTE_ACCOUNT_ID_RE.fullmatch(account_id))
+    return is_safe_account_id(account_id, allow_cjk=False)
 
 
 class SliderSolveRequest(BaseModel):

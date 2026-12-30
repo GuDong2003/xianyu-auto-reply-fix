@@ -5617,6 +5617,13 @@ def get_dashboard_announcement(current_user: Dict[str, Any] = Depends(get_curren
 def add_cookie(item: CookieIn, current_user: Dict[str, Any] = Depends(get_current_user)):
     if cookie_manager.manager is None:
         raise HTTPException(status_code=500, detail="CookieManager 未就绪")
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(item.id, allow_cjk=True):
+        raise HTTPException(
+            status_code=400,
+            detail="账号 ID 格式不合法，仅允许字母、数字、中文及 _ . -，且不能包含路径穿越或通配符",
+        )
     try:
         # 添加cookie时绑定到当前用户
         user_id = current_user['user_id']
@@ -7624,6 +7631,10 @@ async def get_account_face_verification_screenshot(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """获取指定账号的人脸验证截图"""
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(account_id, allow_cjk=True):
+        raise HTTPException(status_code=400, detail="账号 ID 格式不合法")
     try:
         import glob
         
@@ -7699,12 +7710,23 @@ async def get_account_face_verification_screenshot(
                     'message': '最近一次验证已完成，当前没有待处理的验证'
                 }
 
-        # 获取该账号的验证截图
+        # 获取该账号的验证截图（转义通配符并校验路径收敛在上传目录内）
         screenshots_dir = os.path.join(static_dir, 'uploads', 'images')
-        pattern_jpg = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.jpg')
-        pattern_png = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.png')
-        screenshot_files = glob.glob(pattern_jpg) + glob.glob(pattern_png)
-        screenshot_files = [file_path for file_path in screenshot_files if os.path.exists(file_path)]
+        real_screenshots_dir = os.path.realpath(screenshots_dir)
+        escaped_account_id = glob.escape(account_id)
+        pattern_jpg = os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.jpg')
+        pattern_png = os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.png')
+        raw_files = glob.glob(pattern_jpg) + glob.glob(pattern_png)
+        screenshot_files = []
+        for file_path in raw_files:
+            if not os.path.exists(file_path) or os.path.islink(file_path):
+                continue
+            try:
+                real_file = os.path.realpath(file_path)
+                if os.path.commonpath([real_screenshots_dir, real_file]) == real_screenshots_dir:
+                    screenshot_files.append(file_path)
+            except ValueError:
+                continue
         
         log_with_user(
             'debug',
@@ -7761,6 +7783,10 @@ async def delete_account_face_verification_screenshot(
     current_user: Dict[str, Any] = Depends(get_current_user)
 ):
     """删除指定账号的人脸验证截图"""
+    from utils.security_helpers import is_safe_account_id
+
+    if not is_safe_account_id(account_id, allow_cjk=True):
+        raise HTTPException(status_code=400, detail="账号 ID 格式不合法")
     try:
         import glob
         
@@ -7773,18 +7799,27 @@ async def delete_account_face_verification_screenshot(
                 'message': '无权访问该账号'
             }
         
-        # 删除该账号的所有验证截图
+        # 删除该账号的所有验证截图（转义通配符并校验路径收敛在上传目录内）
         screenshots_dir = os.path.join(static_dir, 'uploads', 'images')
-        pattern = os.path.join(screenshots_dir, f'face_verify_{account_id}_*.jpg')
-        screenshot_files = glob.glob(pattern)
+        real_screenshots_dir = os.path.realpath(screenshots_dir)
+        escaped_account_id = glob.escape(account_id)
+        screenshot_files = (
+            glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.jpg'))
+            + glob.glob(os.path.join(screenshots_dir, f'face_verify_{escaped_account_id}_*.png'))
+        )
         
         deleted_count = 0
         for file_path in screenshot_files:
             try:
-                if os.path.exists(file_path):
-                    os.remove(file_path)
-                    deleted_count += 1
-                    log_with_user('info', f"删除账号 {account_id} 的验证截图: {os.path.basename(file_path)}", current_user)
+                if not os.path.exists(file_path) or os.path.islink(file_path):
+                    continue
+                real_file = os.path.realpath(file_path)
+                if os.path.commonpath([real_screenshots_dir, real_file]) != real_screenshots_dir:
+                    log_with_user('warning', f"拒绝删除受控目录外的验证截图: {file_path}", current_user)
+                    continue
+                os.remove(real_file)
+                deleted_count += 1
+                log_with_user('info', f"删除账号 {account_id} 的验证截图: {os.path.basename(real_file)}", current_user)
             except Exception as e:
                 log_with_user('error', f"删除截图失败 {file_path}: {str(e)}", current_user)
         

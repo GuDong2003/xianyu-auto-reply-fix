@@ -42,12 +42,70 @@ function sanitizeExternalUrl(raw) {
 if (typeof document !== 'undefined' && !window.__xianyuSafeOpenUrlBound) {
     window.__xianyuSafeOpenUrlBound = true;
     document.addEventListener('click', (event) => {
-        const trigger = event.target && event.target.closest ? event.target.closest('[data-open-url]') : null;
-        if (!trigger) return;
-        const safeUrl = sanitizeExternalUrl(trigger.getAttribute('data-open-url'));
-        if (!safeUrl) return;
-        event.preventDefault();
-        window.open(safeUrl, '_blank', 'noopener,noreferrer');
+        const target = event.target && event.target.closest ? event.target : null;
+        if (!target) return;
+
+        const openTrigger = target.closest('[data-open-url]');
+        if (openTrigger) {
+            const safeUrl = sanitizeExternalUrl(openTrigger.getAttribute('data-open-url'));
+            if (!safeUrl) return;
+            event.preventDefault();
+            window.open(safeUrl, '_blank', 'noopener,noreferrer');
+            return;
+        }
+
+        const previewTrigger = target.closest('[data-preview-image-url]');
+        if (previewTrigger && typeof showImageModal === 'function') {
+            const safeImgUrl = sanitizeExternalUrl(previewTrigger.getAttribute('data-preview-image-url'));
+            if (!safeImgUrl) return;
+            event.preventDefault();
+            showImageModal(safeImgUrl);
+            return;
+        }
+
+        const resolveBtn = target.closest('[data-resolve-review-id]');
+        if (resolveBtn && typeof resolveExternalDeliveryReview === 'function') {
+            event.preventDefault();
+            const recId = Number(resolveBtn.getAttribute('data-resolve-review-id') || 0);
+            const ordId = resolveBtn.getAttribute('data-resolve-order-id') || '';
+            resolveExternalDeliveryReview(recId, ordId);
+            return;
+        }
+
+        const filterEditBtn = target.closest('[data-edit-filter-rule-id]');
+        if (filterEditBtn && typeof editMessageFilterRule === 'function') {
+            event.preventDefault();
+            const rid = Number(filterEditBtn.getAttribute('data-edit-filter-rule-id') || 0);
+            const record = window.__messageFilterRecordMap && window.__messageFilterRecordMap.get(rid);
+            if (record) {
+                editMessageFilterRule(record);
+            }
+            return;
+        }
+
+        const specBtn = target.closest('[data-spec-action]');
+        if (specBtn) {
+            event.preventDefault();
+            const action = specBtn.getAttribute('data-spec-action');
+            const modalKey = specBtn.getAttribute('data-modal-key') || '';
+            const itemId = specBtn.getAttribute('data-item-id') || '';
+            if (action === 'toggle-all' && typeof toggleAllDeliveryRuleSpecsForItem === 'function') {
+                toggleAllDeliveryRuleSpecsForItem(modalKey, itemId);
+            } else if (action === 'refresh' && typeof refreshDeliveryRuleItemSpecs === 'function') {
+                refreshDeliveryRuleItemSpecs(modalKey, itemId);
+            } else if (action === 'add-manual' && typeof addManualDeliveryRuleSpec === 'function') {
+                addManualDeliveryRuleSpec(modalKey, itemId);
+            }
+        }
+    });
+
+    document.addEventListener('change', (event) => {
+        const el = event.target && event.target.closest ? event.target.closest('[data-spec-choice]') : null;
+        if (!el || typeof toggleDeliveryRuleSpecChoice !== 'function') return;
+        const modalKey = el.getAttribute('data-modal-key') || '';
+        const itemId = el.getAttribute('data-item-id') || '';
+        const idx = Number(el.getAttribute('data-spec-idx') || 0);
+        toggleDeliveryRuleSpecChoice(modalKey, itemId, idx, Boolean(el.checked));
     });
 }
 let keywordsData = {};
@@ -503,9 +561,9 @@ function handleDashboardAnnouncementAction(announcement) {
     }
 
     if (actionType === 'url') {
-        const targetUrl = String(announcement?.action_url || '').trim();
-        if (targetUrl) {
-            window.open(targetUrl, '_blank', 'noopener,noreferrer');
+        const safeTargetUrl = sanitizeExternalUrl(announcement?.action_url);
+        if (safeTargetUrl) {
+            window.open(safeTargetUrl, '_blank', 'noopener,noreferrer');
         }
     }
 }
@@ -2959,11 +3017,12 @@ function renderKeywordsList(keywords) {
         // 回复内容显示
         let replyDisplay = '';
     if (isImageType) {
-            const imageUrl = group.reply || group.image_url || '';
+            const safeImageUrl = sanitizeExternalUrl(group.reply || group.image_url || '');
+            const escapedImgUrl = escapeHtml(safeImageUrl);
             replyDisplay = `
                 <div class="keyword-group-reply">
                     <div class="d-flex align-items-center gap-3">
-                <img src="${imageUrl}" alt="关键词图片" class="keyword-image-preview" onclick="showImageModal('${imageUrl}')">
+                <img src="${escapedImgUrl}" alt="关键词图片" class="keyword-image-preview" data-preview-image-url="${escapedImgUrl}" style="cursor: pointer;">
                 <div class="flex-grow-1">
                             <strong>回复图片：</strong>
                             <small class="text-muted d-block">点击图片查看大图</small>
@@ -2976,7 +3035,7 @@ function renderKeywordsList(keywords) {
                 <div class="keyword-group-reply" id="reply-display-${groupIndex}">
                     <div class="d-flex align-items-center">
                         <strong>回复内容：</strong>
-                        <span class="reply-text-content">${group.reply || '<span class="text-muted">（空回复，不自动回复）</span>'}</span>
+                        <span class="reply-text-content">${group.reply ? escapeHtml(group.reply) : '<span class="text-muted">（空回复，不自动回复）</span>'}</span>
                         <button class="reply-edit-btn" onclick="editGroupReply(${groupIndex})" title="编辑回复内容">
                             <i class="bi bi-pencil"></i> 编辑
                         </button>
@@ -2989,8 +3048,8 @@ function renderKeywordsList(keywords) {
         const keywordsList = group.keywords.map((kw, kwIndex) => `
             <span class="keyword-chip">
             <i class="bi bi-tag-fill"></i>
-                ${kw}
-                <button class="chip-remove-btn" onclick="deleteSpecificKeyword('${group.id}', ${kwIndex})" title="删除此关键词">
+                ${escapeHtml(kw)}
+                <button class="chip-remove-btn" onclick="deleteSpecificKeyword('${escapeHtml(group.id)}', ${kwIndex})" title="删除此关键词">
                     <i class="bi bi-x"></i>
             </button>
             </span>
@@ -3007,8 +3066,8 @@ function renderKeywordsList(keywords) {
             return `
                 <span class="item-chip">
                     <i class="bi ${icon}"></i>
-                    ${displayText}
-                    <button class="chip-remove-btn" onclick="deleteSpecificItem('${group.id}', ${itemIndex})" title="删除此商品配置">
+                    ${escapeHtml(displayText)}
+                    <button class="chip-remove-btn" onclick="deleteSpecificItem('${escapeHtml(group.id)}', ${itemIndex})" title="删除此商品配置">
                         <i class="bi bi-x"></i>
             </button>
                 </span>
@@ -3140,13 +3199,12 @@ function editGroupReply(groupIndex) {
     const container = document.getElementById(`reply-display-${groupIndex}`);
     if (!container) return;
 
-    // 转义HTML用于textarea
     const replyText = group.reply || '';
 
     container.innerHTML = `
         <strong>回复内容：</strong>
         <div class="reply-edit-area">
-            <textarea class="reply-edit-textarea" id="reply-edit-input-${groupIndex}" rows="3" placeholder="请输入回复内容">${replyText}</textarea>
+            <textarea class="reply-edit-textarea" id="reply-edit-input-${groupIndex}" rows="3" placeholder="请输入回复内容"></textarea>
             <div class="reply-edit-actions">
                 <button class="reply-cancel-btn" onclick="cancelGroupReplyEdit(${groupIndex})">
                     <i class="bi bi-x-lg"></i> 取消
@@ -3158,8 +3216,9 @@ function editGroupReply(groupIndex) {
         </div>
     `;
 
-    // 聚焦并将光标移到末尾
+    // 通过 DOM 属性赋值并聚焦将光标移到末尾，避免 </textarea> 标签逃逸
     const textarea = document.getElementById(`reply-edit-input-${groupIndex}`);
+    textarea.value = replyText;
     textarea.focus();
     textarea.setSelectionRange(textarea.value.length, textarea.value.length);
 }
@@ -3747,8 +3806,10 @@ function renderMessageFilters(records) {
         return;
     }
 
+    window.__messageFilterRecordMap = new Map();
     tableBody.innerHTML = records.map(record => {
         const ruleId = Number(record.id || 0);
+        window.__messageFilterRecordMap.set(ruleId, record);
         const name = String(record.name || '').trim();
         const patterns = Array.isArray(record.patterns) ? record.patterns : [];
         const patternPreview = patterns.slice(0, 3).join(' / ');
@@ -3759,7 +3820,6 @@ function renderMessageFilters(records) {
         const targetParts = [];
         targetParts.push(cookieId ? `账号 ${cookieId}` : '全部账号');
         if (itemId) targetParts.push(`商品 ${itemId}`);
-        const encodedRecord = encodeURIComponent(JSON.stringify(record));
         return `
             <tr>
                 <td>
@@ -3783,7 +3843,7 @@ function renderMessageFilters(records) {
                 <td><small class="text-muted text-nowrap">${escapeHtml(updatedAt)}</small></td>
                 <td>
                     <div class="btn-group btn-group-sm" role="group">
-                        <button type="button" class="btn btn-outline-primary" onclick="editMessageFilterRule('${encodedRecord}')" title="编辑">
+                        <button type="button" class="btn btn-outline-primary" data-edit-filter-rule-id="${ruleId}" title="编辑">
                             <i class="bi bi-pencil"></i>
                         </button>
                         <button type="button" class="btn btn-outline-danger" onclick="deleteMessageFilter(${ruleId})" title="删除">
@@ -3885,9 +3945,14 @@ async function saveMessageFilterRule() {
     }
 }
 
-function editMessageFilterRule(encodedRecord) {
+function editMessageFilterRule(recordOrEncoded) {
     try {
-        const record = JSON.parse(decodeURIComponent(encodedRecord));
+        const record = typeof recordOrEncoded === 'string'
+            ? JSON.parse(decodeURIComponent(recordOrEncoded))
+            : recordOrEncoded;
+        if (!record || typeof record !== 'object') {
+            throw new Error('无效规则对象');
+        }
         messageFilterState.editingId = Number(record.id || 0);
         const formTitle = document.getElementById('messageFilterFormTitle');
         if (formTitle) formTitle.textContent = '编辑过滤规则';
@@ -5214,28 +5279,32 @@ async function loadCookies() {
 
         // 自动求小红花状态（默认关闭）
         const autoRedFlower = cookie.auto_red_flower === undefined ? false : cookie.auto_red_flower;
+        const safeCookieId = escapeHtml(cookie.id);
+        const safeCookieValue = escapeHtml(cookie.value || '未设置');
+        const safeRemark = escapeHtml(cookie.remark || '');
+        const pauseMinutes = cookie.pause_duration !== undefined ? Number(cookie.pause_duration) : 10;
 
         tr.innerHTML = `
         <td class="align-middle">
             <div class="cookie-id">
-            <strong class="text-primary">${cookie.id}</strong>
+            <strong class="text-primary">${safeCookieId}</strong>
             </div>
         </td>
         <td class="align-middle">
             <div class="cookie-value" title="点击复制Cookie" style="font-family: monospace; font-size: 0.875rem; max-width: 200px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap;">
-            ${cookie.value || '未设置'}
+            ${safeCookieValue}
             </div>
         </td>
         <td class="align-middle">
             <span class="badge ${cookie.keywordCount > 0 ? 'bg-success' : 'bg-secondary'}">
-            ${cookie.keywordCount} 个关键词
+            ${Number(cookie.keywordCount || 0)} 个关键词
             </span>
         </td>
         <td class="align-middle">
             <div class="account-status-cell">
             <div class="account-status-main">
                 <label class="status-toggle" title="${isEnabled ? '点击禁用' : '点击启用'}">
-                    <input type="checkbox" ${isEnabled ? 'checked' : ''} onchange="toggleAccountStatus('${cookie.id}', this.checked)">
+                    <input type="checkbox" ${isEnabled ? 'checked' : ''} data-acc-change="status">
                     <span class="status-slider"></span>
                 </label>
                 <span class="status-badge ${isEnabled ? 'enabled' : 'disabled'}" title="${isEnabled ? '账号已启用' : '账号已禁用'}">
@@ -5254,7 +5323,7 @@ async function loadCookies() {
         <td class="align-middle">
             <div class="d-flex align-items-center gap-2">
             <label class="status-toggle" title="${autoConfirm ? '点击关闭自动确认发货' : '点击开启自动确认发货'}">
-                <input type="checkbox" ${autoConfirm ? 'checked' : ''} onchange="toggleAutoConfirm('${cookie.id}', this.checked)">
+                <input type="checkbox" ${autoConfirm ? 'checked' : ''} data-acc-change="auto-confirm">
                 <span class="status-slider"></span>
             </label>
             <span class="status-badge ${autoConfirm ? 'enabled' : 'disabled'}" title="${autoConfirm ? '自动确认发货已开启' : '自动确认发货已关闭'}">
@@ -5265,28 +5334,28 @@ async function loadCookies() {
         <td class="align-middle">
             <div class="d-flex align-items-center gap-2">
             <label class="status-toggle" title="${autoComment ? '点击关闭自动好评' : '点击开启自动好评'}">
-                <input type="checkbox" ${autoComment ? 'checked' : ''} onchange="toggleAutoComment('${cookie.id}', this.checked)">
+                <input type="checkbox" ${autoComment ? 'checked' : ''} data-acc-change="auto-comment">
                 <span class="status-slider"></span>
             </label>
             <span class="status-badge ${autoComment ? 'enabled' : 'disabled'}" title="${autoComment ? '自动好评已开启' : '自动好评已关闭'}">
                 <i class="bi bi-${autoComment ? 'star-fill' : 'star'}"></i>
             </span>
-            <button class="btn btn-sm btn-outline-warning ms-1" onclick="showCommentTemplates('${cookie.id}')" title="管理好评模板">
+            <button class="btn btn-sm btn-outline-warning ms-1" data-acc-click="comment-templates" title="管理好评模板">
                 <i class="bi bi-card-text"></i>
             </button>
             </div>
         </td>
         <td class="align-middle">
-            <div class="remark-cell" data-cookie-id="${cookie.id}">
-                <span class="remark-display" onclick="editRemark('${cookie.id}', '${(cookie.remark || '').replace(/'/g, '&#39;')}')" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                    ${cookie.remark || '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
+            <div class="remark-cell" data-cookie-id="${safeCookieId}">
+                <span class="remark-display" data-remark="${safeRemark}" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
+                    ${cookie.remark ? safeRemark : '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
                 </span>
             </div>
         </td>
         <td class="align-middle">
-            <div class="pause-duration-cell" data-cookie-id="${cookie.id}">
-                <span class="pause-duration-display" onclick="editPauseDuration('${cookie.id}', ${cookie.pause_duration !== undefined ? cookie.pause_duration : 10})" title="点击编辑暂停时间" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                    <i class="bi bi-clock me-1"></i>${cookie.pause_duration === 0 ? '不暂停' : (cookie.pause_duration || 10) + '分钟'}
+            <div class="pause-duration-cell" data-cookie-id="${safeCookieId}">
+                <span class="pause-duration-display" data-acc-click="pause-duration" title="点击编辑暂停时间" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
+                    <i class="bi bi-clock me-1"></i>${pauseMinutes === 0 ? '不暂停' : (pauseMinutes || 10) + '分钟'}
                 </span>
             </div>
         </td>
@@ -5294,52 +5363,82 @@ async function loadCookies() {
             <div class="account-actions-toolbar" role="group" aria-label="账号操作">
             <div class="account-action-group account-action-group-basic" aria-label="基础操作">
                 <span class="account-action-group-label">基础</span>
-                <button class="btn btn-sm btn-outline-secondary account-action-btn" onclick="showFaceVerification('${cookie.id}')" title="查看验证截图" data-action="face-verification">
+                <button class="btn btn-sm btn-outline-secondary account-action-btn" data-acc-click="face-verification" title="查看验证截图" data-action="face-verification">
                     <i class="bi bi-shield-check"></i><span class="action-text">验证</span>
                 </button>
-                <button class="btn btn-sm btn-outline-primary account-action-btn" onclick="editCookieInline('${cookie.id}', '${cookie.value}')" title="修改账号信息与Cookie" data-action="edit-cookie" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-primary account-action-btn" data-acc-click="edit-cookie" title="修改账号信息与Cookie" data-action="edit-cookie" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-pencil"></i><span class="action-text">编辑</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-reply" aria-label="回复配置">
                 <span class="account-action-group-label">回复</span>
-                <button class="btn btn-sm btn-outline-success account-action-btn" onclick="goToAutoReply('${cookie.id}')" title="${isEnabled ? '设置自动回复' : '配置关键词 (账号已禁用)'}" data-action="auto-reply">
+                <button class="btn btn-sm btn-outline-success account-action-btn" data-acc-click="auto-reply" title="${isEnabled ? '设置自动回复' : '配置关键词 (账号已禁用)'}" data-action="auto-reply">
                     <i class="bi bi-chat-dots"></i><span class="action-text">规则</span>
                 </button>
-                <button class="btn btn-sm btn-outline-warning account-action-btn" onclick="configAIReply('${cookie.id}')" title="配置AI回复" data-action="ai-reply" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-warning account-action-btn" data-acc-click="ai-reply" title="配置AI回复" data-action="ai-reply" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-robot"></i><span class="action-text">AI</span>
                 </button>
-                <button class="btn btn-sm btn-outline-danger account-action-btn" onclick="runHistoricalAutoCommentForAccount('${cookie.id}')" title="历史订单补评价" data-action="history-rate" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-danger account-action-btn" data-acc-click="history-rate" title="历史订单补评价" data-action="history-rate" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-star-fill"></i><span class="action-text">补评</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-item" aria-label="商品操作">
                 <span class="account-action-group-label">商品</span>
-                <button class="btn btn-sm btn-outline-secondary account-action-btn" onclick="polishAccountItems('${cookie.id}')" title="立即擦亮全部商品" data-action="polish-items" data-polish-account="${escapeHtml(cookie.id)}" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-secondary account-action-btn" data-acc-click="polish-items" title="立即擦亮全部商品" data-action="polish-items" data-polish-account="${safeCookieId}" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-stars"></i><span class="action-text">擦亮</span>
                 </button>
-                <button class="btn btn-sm btn-outline-info account-action-btn" onclick="openPolishScheduleModal('${cookie.id}')" title="设置定时擦亮" data-action="polish-schedule" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-info account-action-btn" data-acc-click="polish-schedule" title="设置定时擦亮" data-action="polish-schedule" data-requires-enabled="true" ${!isEnabled ? 'disabled' : ''}>
                     <i class="bi bi-clock"></i><span class="action-text">定时</span>
                 </button>
-                <span class="small text-muted" data-polish-progress="${escapeHtml(cookie.id)}" aria-live="polite"></span>
+                <span class="small text-muted" data-polish-progress="${safeCookieId}" aria-live="polite"></span>
             </div>
             <div class="account-action-group account-action-group-flower" aria-label="小红花操作">
                 <span class="account-action-group-label">小红花</span>
-                <button class="btn btn-sm ${autoRedFlower ? 'btn-outline-danger' : 'btn-outline-secondary'} account-action-btn" onclick="toggleAutoRedFlower('${cookie.id}', ${!autoRedFlower})" title="${autoRedFlower ? '关闭自动求小红花' : '开启自动求小红花'}" data-auto-red-flower-toggle="${cookie.id}" data-auto-red-flower-active="${autoRedFlower ? 'true' : 'false'}">
+                <button class="btn btn-sm ${autoRedFlower ? 'btn-outline-danger' : 'btn-outline-secondary'} account-action-btn" data-acc-click="toggle-red-flower" title="${autoRedFlower ? '关闭自动求小红花' : '开启自动求小红花'}" data-auto-red-flower-toggle="${safeCookieId}" data-auto-red-flower-active="${autoRedFlower ? 'true' : 'false'}">
                     <i class="bi bi-flower${autoRedFlower ? '1' : '2'}"></i><span class="action-text">${autoRedFlower ? '已开' : '开启'}</span>
                 </button>
-                <button class="btn btn-sm btn-outline-danger account-action-btn" onclick="runAutoRedFlowerForAccount('${cookie.id}')" title="立即执行求小红花" data-red-flower-run="${cookie.id}" data-red-flower-active="${autoRedFlower ? 'true' : 'false'}" ${(!isEnabled || !autoRedFlower) ? 'disabled' : ''}>
+                <button class="btn btn-sm btn-outline-danger account-action-btn" data-acc-click="run-red-flower" title="立即执行求小红花" data-red-flower-run="${safeCookieId}" data-red-flower-active="${autoRedFlower ? 'true' : 'false'}" ${(!isEnabled || !autoRedFlower) ? 'disabled' : ''}>
                     <i class="bi bi-send-fill"></i><span class="action-text">执行</span>
                 </button>
             </div>
             <div class="account-action-group account-action-group-danger" aria-label="危险操作">
-                <button class="btn btn-sm btn-outline-danger account-action-btn account-action-delete" onclick="delCookie('${cookie.id}')" title="删除账号" data-action="delete-account">
+                <button class="btn btn-sm btn-outline-danger account-action-btn account-action-delete" data-acc-click="delete-account" title="删除账号" data-action="delete-account">
                     <i class="bi bi-trash"></i><span class="action-text">删除</span>
                 </button>
             </div>
             </div>
         </td>
         `;
+        // 通过闭包绑定事件，避免将 cookie.id / cookie.value / cookie.remark 拼入内联 JS
+        const cid = cookie.id;
+        tr.querySelector('[data-acc-change="status"]')?.addEventListener('change', (e) => toggleAccountStatus(cid, e.target.checked));
+        tr.querySelector('[data-acc-change="auto-confirm"]')?.addEventListener('change', (e) => toggleAutoConfirm(cid, e.target.checked));
+        tr.querySelector('[data-acc-change="auto-comment"]')?.addEventListener('change', (e) => toggleAutoComment(cid, e.target.checked));
+        tr.querySelector('[data-acc-click="comment-templates"]')?.addEventListener('click', () => showCommentTemplates(cid));
+        const remarkDisplayEl = tr.querySelector('.remark-display');
+        if (remarkDisplayEl) {
+            remarkDisplayEl.addEventListener('click', () => {
+                if (remarkDisplayEl.querySelector('input')) return;
+                editRemark(cid, remarkDisplayEl.dataset.remark || '');
+            });
+        }
+        tr.querySelector('[data-acc-click="pause-duration"]')?.addEventListener('click', () => editPauseDuration(cid, pauseMinutes));
+        tr.querySelector('[data-acc-click="face-verification"]')?.addEventListener('click', () => showFaceVerification(cid));
+        tr.querySelector('[data-acc-click="edit-cookie"]')?.addEventListener('click', () => editCookieInline(cid));
+        tr.querySelector('[data-acc-click="auto-reply"]')?.addEventListener('click', () => goToAutoReply(cid));
+        tr.querySelector('[data-acc-click="ai-reply"]')?.addEventListener('click', () => configAIReply(cid));
+        tr.querySelector('[data-acc-click="history-rate"]')?.addEventListener('click', () => runHistoricalAutoCommentForAccount(cid));
+        tr.querySelector('[data-acc-click="polish-items"]')?.addEventListener('click', () => polishAccountItems(cid));
+        tr.querySelector('[data-acc-click="polish-schedule"]')?.addEventListener('click', () => openPolishScheduleModal(cid));
+        const redFlowerBtn = tr.querySelector('[data-acc-click="toggle-red-flower"]');
+        if (redFlowerBtn) {
+            redFlowerBtn.addEventListener('click', () => {
+                const currentlyActive = redFlowerBtn.getAttribute('data-auto-red-flower-active') === 'true';
+                toggleAutoRedFlower(cid, !currentlyActive);
+            });
+        }
+        tr.querySelector('[data-acc-click="run-red-flower"]')?.addEventListener('click', () => runAutoRedFlowerForAccount(cid));
+        tr.querySelector('[data-acc-click="delete-account"]')?.addEventListener('click', () => delCookie(cid));
         tbody.appendChild(tr);
     });
 
@@ -7013,31 +7112,34 @@ function renderDefaultRepliesList(accounts, defaultReplies) {
 
     tr.innerHTML = `
         <td>
-        <strong class="text-primary">${accountId}</strong>
+        <strong class="text-primary">${escapeHtml(accountId)}</strong>
         </td>
         <td>${statusBadge}</td>
         <td>${replyOnceBadge}</td>
         <td>
-        <div class="text-truncate" style="max-width: 300px;" title="${replySettings.reply_content || ''}">
-            ${contentPreview}
+        <div class="text-truncate" style="max-width: 300px;" title="${escapeHtml(replySettings.reply_content || '')}">
+            ${escapeHtml(contentPreview)}
         </div>
         </td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editDefaultReply('${accountId}')" title="编辑">
+            <button class="btn btn-sm btn-outline-primary" data-dr-action="edit" title="编辑">
             <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-info" onclick="testDefaultReply('${accountId}')" title="测试">
+            <button class="btn btn-sm btn-outline-info" data-dr-action="test" title="测试">
             <i class="bi bi-play"></i>
             </button>
             ${replySettings.reply_once ? `
-            <button class="btn btn-sm btn-outline-warning" onclick="clearDefaultReplyRecords('${accountId}')" title="清空记录">
+            <button class="btn btn-sm btn-outline-warning" data-dr-action="clear" title="清空记录">
             <i class="bi bi-arrow-clockwise"></i>
             </button>
             ` : ''}
         </div>
         </td>
     `;
+    tr.querySelector('[data-dr-action="edit"]')?.addEventListener('click', () => editDefaultReply(accountId));
+    tr.querySelector('[data-dr-action="test"]')?.addEventListener('click', () => testDefaultReply(accountId));
+    tr.querySelector('[data-dr-action="clear"]')?.addEventListener('click', () => clearDefaultReplyRecords(accountId));
 
     tbody.appendChild(tr);
     });
@@ -9883,7 +9985,7 @@ function renderMessageNotifications(accounts, notifications) {
     let channelsList = '';
     if (accountNotifications.length > 0) {
         channelsList = accountNotifications.map(n =>
-        `<span class="badge bg-${n.enabled ? 'success' : 'secondary'} me-1">${n.channel_name}</span>`
+        `<span class="badge bg-${n.enabled ? 'success' : 'secondary'} me-1">${escapeHtml(n.channel_name)}</span>`
         ).join('');
     } else {
         channelsList = '<span class="text-muted">未配置</span>';
@@ -9894,22 +9996,24 @@ function renderMessageNotifications(accounts, notifications) {
         '<span class="badge bg-secondary">禁用</span>';
 
     tr.innerHTML = `
-        <td><strong class="text-primary">${accountId}</strong></td>
+        <td><strong class="text-primary">${escapeHtml(accountId)}</strong></td>
         <td>${channelsList}</td>
         <td>${status}</td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="configAccountNotification('${accountId}')" title="配置">
+            <button class="btn btn-sm btn-outline-primary" data-notif-action="config" title="配置">
             <i class="bi bi-gear"></i> 配置
             </button>
             ${accountNotifications.length > 0 ? `
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteAccountNotification('${accountId}')" title="删除配置">
+            <button class="btn btn-sm btn-outline-danger" data-notif-action="delete" title="删除配置">
             <i class="bi bi-trash"></i>
             </button>
             ` : ''}
         </div>
         </td>
     `;
+    tr.querySelector('[data-notif-action="config"]')?.addEventListener('click', () => configAccountNotification(accountId));
+    tr.querySelector('[data-notif-action="delete"]')?.addEventListener('click', () => deleteAccountNotification(accountId));
 
     tbody.appendChild(tr);
     });
@@ -10151,10 +10255,11 @@ function renderCardsList(cards) {
         specDisplay = `<span class="badge bg-warning-subtle text-warning border" title="历史遗留规格标记，规格现已统一在发货规则管理">旧规格<br>${specInfo}</span>`;
     }
 
+    const safeCardId = Number(card.id || 0);
     tr.innerHTML = `
         <td>
-        <div class="fw-bold">${card.name}</div>
-        ${card.description ? `<small class="text-muted">${card.description}</small>` : ''}
+        <div class="fw-bold">${escapeHtml(card.name)}</div>
+        ${card.description ? `<small class="text-muted">${escapeHtml(card.description)}</small>` : ''}
         </td>
         <td>${typeBadge}</td>
         <td>${specDisplay}</td>
@@ -10162,17 +10267,17 @@ function renderCardsList(cards) {
         <td>${delayDisplay}</td>
         <td>${statusBadge}</td>
         <td>
-        <small class="text-muted">${formatDateTime(card.created_at)}</small>
+        <small class="text-muted">${escapeHtml(formatDateTime(card.created_at))}</small>
         </td>
         <td>
         <div class="btn-group" role="group">
-            <button class="btn btn-sm btn-outline-primary" onclick="editCard(${card.id})" title="编辑">
+            <button class="btn btn-sm btn-outline-primary" onclick="editCard(${safeCardId})" title="编辑">
             <i class="bi bi-pencil"></i>
             </button>
-            <button class="btn btn-sm btn-outline-info" onclick="testCard(${card.id})" title="测试">
+            <button class="btn btn-sm btn-outline-info" onclick="testCard(${safeCardId})" title="测试">
             <i class="bi bi-play"></i>
             </button>
-            <button class="btn btn-sm btn-outline-danger" onclick="deleteCard(${card.id})" title="删除">
+            <button class="btn btn-sm btn-outline-danger" onclick="deleteCard(${safeCardId})" title="删除">
             <i class="bi bi-trash"></i>
             </button>
         </div>
@@ -11543,7 +11648,7 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                 return `
                     <label class="delivery-spec-chip ${isChecked ? 'is-checked' : ''}">
                         <input type="checkbox" class="form-check-input mt-0" ${isChecked ? 'checked' : ''}
-                            onchange="toggleDeliveryRuleSpecChoice('${modalKey}', '${escapeHtml(itemId)}', ${idx}, this.checked)">
+                            data-spec-choice="1" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}" data-spec-idx="${idx}">
                         <span class="delivery-spec-chip-body">
                             <span class="d-block"><strong>${escapeHtml(s.spec_name)}</strong>: ${escapeHtml(s.spec_value)}</span>
                             ${s.spec_name_2 ? `<span class="d-block"><strong>${escapeHtml(s.spec_name_2)}</strong>: ${escapeHtml(s.spec_value_2)}</span>` : ''}
@@ -11562,8 +11667,8 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                         <div class="text-muted" style="font-size: 0.75rem;">${escapeHtml(subtitle)} ${sourceBadge}</div>
                     </div>
                     <div class="d-flex gap-1 flex-shrink-0">
-                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" onclick="toggleAllDeliveryRuleSpecsForItem('${modalKey}', '${escapeHtml(itemId)}')">${allChecked ? '取消全选' : '全选'}</button>` : ''}
-                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} onclick="refreshDeliveryRuleItemSpecs('${modalKey}', '${escapeHtml(itemId)}')">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
+                        ${specs.length > 0 ? `<button type="button" class="btn btn-outline-secondary btn-sm py-0 px-2" data-spec-action="toggle-all" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">${allChecked ? '取消全选' : '全选'}</button>` : ''}
+                        ${showRefresh ? `<button type="button" class="btn btn-outline-primary btn-sm py-0 px-2" ${isRefreshing ? 'disabled' : ''} data-spec-action="refresh" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">${isRefreshing ? '<span class="spinner-border spinner-border-sm me-1"></span>拉取中...' : '<i class="bi bi-arrow-clockwise me-1"></i>刷新规格'}</button>` : ''}
                     </div>
                 </div>
                 ${chipsHtml}
@@ -11572,7 +11677,7 @@ function renderDeliveryRuleSpecPicker(modalKey) {
                     <input type="text" class="form-control form-control-sm" id="manualSpec1Val_${domSuffix}" placeholder="规格1值(如 win 版)">
                     <input type="text" class="form-control form-control-sm" id="manualSpec2Name_${domSuffix}" placeholder="规格2名(可选)">
                     <input type="text" class="form-control form-control-sm" id="manualSpec2Val_${domSuffix}" placeholder="规格2值(可选)">
-                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" onclick="addManualDeliveryRuleSpec('${modalKey}', '${escapeHtml(itemId)}')">+添加</button>
+                    <button type="button" class="btn btn-outline-primary btn-sm text-nowrap" data-spec-action="add-manual" data-modal-key="${escapeHtml(modalKey)}" data-item-id="${escapeHtml(itemId)}">+添加</button>
                 </div>
             </div>
         `;
@@ -12601,7 +12706,7 @@ function renderExternalDeliveryRequests(requests) {
             ? `<div class="small text-success mt-1">已放行</div>`
             : '';
         const actionHtml = needsAction
-            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" onclick="resolveExternalDeliveryReview(${item.id}, '${escapeHtml(item.order_id || '')}')">核查放行</button>`
+            ? `<button class="btn btn-sm btn-outline-warning text-nowrap" data-resolve-review-id="${Number(item.id || 0)}" data-resolve-order-id="${escapeHtml(item.order_id || '')}">核查放行</button>`
             : '<span class="text-muted small">-</span>';
         const msgText = item.message || item.error_code || '-';
         return `
@@ -17867,15 +17972,22 @@ function showPasswordLoginQRCode(verificationUrl, screenshotPath, verificationTy
                 : `需要闲鱼${verificationTypeLabel}，请根据下方验证信息在手机闲鱼APP中完成操作`;
         }
     } else if (verificationUrl) {
+        const safeVerificationUrl = sanitizeExternalUrl(verificationUrl);
         // 隐藏截图
         if (screenshotImg) {
             screenshotImg.style.display = 'none';
         }
         
-        // 显示链接按钮
+        // 显示链接按钮（校验协议，防 javascript: XSS）
         if (linkButton) {
-            linkButton.href = verificationUrl;
-            linkButton.style.display = 'inline-block';
+            if (safeVerificationUrl) {
+                linkButton.href = safeVerificationUrl;
+                linkButton.rel = 'noopener noreferrer';
+                linkButton.style.display = 'inline-block';
+            } else {
+                linkButton.href = '#';
+                linkButton.style.display = 'none';
+            }
         }
         
         // 更新状态文本
@@ -18215,7 +18327,7 @@ function showQRCodeError(message) {
     document.getElementById('qrCodeContainer').innerHTML = `
     <div class="text-danger">
         <i class="bi bi-exclamation-triangle fs-1 mb-3"></i>
-        <p>${message}</p>
+        <p>${escapeHtml(message)}</p>
     </div>
     `;
     document.getElementById('qrCodeImage').style.display = 'none';
@@ -18370,7 +18482,7 @@ function showVerificationRequired(data) {
         </div>
         <div class="mb-4">
             <p class="text-muted mb-3">请使用手机闲鱼 APP 扫描下方二维码完成验证：</p>
-            <img src="${normalizeStaticAssetPath(screenshotPath)}?t=${Date.now()}" alt="闲鱼验证二维码" class="img-fluid rounded border" style="max-width: 360px; width: 100%; height: auto;">
+            <img src="${escapeHtml(normalizeStaticAssetPath(screenshotPath))}?t=${Date.now()}" alt="闲鱼验证二维码" class="img-fluid rounded border" style="max-width: 360px; width: 100%; height: auto;">
         </div>
         <div class="alert alert-info border-0">
             <i class="bi bi-lightbulb me-2"></i>
@@ -18384,6 +18496,7 @@ function showVerificationRequired(data) {
         </div>
     `;
     } else if (verificationUrl) {
+    const safeVerificationUrl = sanitizeExternalUrl(verificationUrl);
     verificationHtml = `
         <div class="text-center">
         <div class="mb-4">
@@ -18396,10 +18509,10 @@ function showVerificationRequired(data) {
         </div>
         <div class="mb-4">
             <p class="text-muted mb-3">二维码通常会自动出现；如果长时间未出现，可尝试使用兜底入口：</p>
-            <a href="${verificationUrl}" target="_blank" class="btn btn-outline-warning">
+            ${safeVerificationUrl ? `<a href="${escapeHtml(safeVerificationUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-outline-warning">
             <i class="bi bi-box-arrow-up-right me-2"></i>
             打开兜底验证页面
-            </a>
+            </a>` : '<span class="text-muted small">当前验证链接不可用，请等待二维码刷新</span>'}
         </div>
         <div class="alert alert-info border-0">
             <i class="bi bi-lightbulb me-2"></i>
@@ -18941,7 +19054,9 @@ async function exportKeywords() {
 // 编辑备注
 function editRemark(cookieId, currentRemark) {
     console.log('editRemark called:', cookieId, currentRemark); // 调试信息
-    const remarkCell = document.querySelector(`[data-cookie-id="${cookieId}"] .remark-display`);
+    const remarkWrapper = Array.from(document.querySelectorAll('.remark-cell[data-cookie-id]'))
+        .find((el) => el.dataset.cookieId === String(cookieId));
+    const remarkCell = remarkWrapper ? remarkWrapper.querySelector('.remark-display') : null;
     if (!remarkCell) {
         console.log('remarkCell not found'); // 调试信息
         return;
@@ -18991,7 +19106,7 @@ function editRemark(cookieId, currentRemark) {
         isProcessing = true;
 
         try {
-            const response = await fetch(`${apiBase}/cookies/${cookieId}/remark`, {
+            const response = await fetch(`${apiBase}/cookies/${encodeURIComponent(cookieId)}/remark`, {
                 method: 'PUT',
                 headers: {
                     'Content-Type': 'application/json',
@@ -19001,12 +19116,13 @@ function editRemark(cookieId, currentRemark) {
             });
 
             if (response.ok) {
-                // 更新显示
-                remarkCell.innerHTML = `
-                    <span class="remark-display" onclick="editRemark('${cookieId}', '${newRemark.replace(/'/g, '&#39;')}')" title="点击编辑备注" style="cursor: pointer; color: #6c757d; font-size: 0.875rem;">
-                        ${newRemark || '<i class="bi bi-plus-circle text-muted"></i> 添加备注'}
-                    </span>
-                `;
+                // 更新显示（使用 textContent / escapeHtml，避免拼接内联 onclick）
+                remarkCell.dataset.remark = newRemark;
+                if (newRemark) {
+                    remarkCell.textContent = newRemark;
+                } else {
+                    remarkCell.innerHTML = '<i class="bi bi-plus-circle text-muted"></i> 添加备注';
+                }
                 showToast('备注更新成功', 'success');
             } else {
                 const errorData = await response.json();
@@ -19693,26 +19809,29 @@ function renderOutgoingConfigs(settings) {
 
 // 生成外发配置字段HTML
 function generateOutgoingFieldHtml(field, value) {
+    const safeId = escapeHtml(field.id);
+    const safeVal = escapeHtml(value ?? '');
+    const safePlaceholder = escapeHtml(field.placeholder ?? '');
     switch (field.type) {
         case 'select':
             let options = '';
             field.options.forEach(option => {
                 const selected = value === option.value ? 'selected' : '';
-                options += `<option value="${option.value}" ${selected}>${option.text}</option>`;
+                options += `<option value="${escapeHtml(option.value)}" ${selected}>${escapeHtml(option.text)}</option>`;
             });
-            return `<select class="form-select" id="${field.id}" name="${field.id}" ${field.required ? 'required' : ''}>${options}</select>`;
+            return `<select class="form-select" id="${safeId}" name="${safeId}" ${field.required ? 'required' : ''}>${options}</select>`;
         
         case 'password':
-            return `<input type="password" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="password" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         case 'number':
-            return `<input type="number" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="number" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         case 'email':
-            return `<input type="email" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="email" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
         
         default:
-            return `<input type="text" class="form-control" id="${field.id}" name="${field.id}" value="${value}" placeholder="${field.placeholder}" ${field.required ? 'required' : ''}>`;
+            return `<input type="text" class="form-control" id="${safeId}" name="${safeId}" value="${safeVal}" placeholder="${safePlaceholder}" ${field.required ? 'required' : ''}>`;
     }
 }
 
@@ -23935,7 +24054,7 @@ function refreshHotUpdateButtonState(updateInfo = remoteVersionInfo) {
     }
 
     dashboardHotUpdateGroup.classList.add('has-update');
-    dashboardHotUpdateBtn.innerHTML = `<i class="bi bi-cloud-download me-1"></i>有新版本 ${getHotUpdateTargetVersion(updateInfo)}`;
+    dashboardHotUpdateBtn.innerHTML = `<i class="bi bi-cloud-download me-1"></i>有新版本 ${escapeHtml(getHotUpdateTargetVersion(updateInfo))}`;
 }
 
 function updateHotUpdatePreferenceStatus(message = '', type = 'info') {
@@ -24157,7 +24276,7 @@ async function showUpdateInfo(newVersion) {
     // 构建更新内容列表
     let updateList = '';
     if (updateInfo.updates && updateInfo.updates.length > 0) {
-        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${item}</li>`).join('');
+        updateList = updateInfo.updates.map(item => `<li style="color: var(--text-color); margin-bottom: 8px; line-height: 1.5; font-size: 15px;"><i class="bi bi-check-circle-fill me-2" style="color: #28a745;"></i>${escapeHtml(item)}</li>`).join('');
     }
     
     // 构建安装方式区域
@@ -24170,30 +24289,34 @@ async function showUpdateInfo(newVersion) {
             if (method.steps && method.steps.length > 0) {
                 content = `
                     <div style="background: #1e293b; color: #e2e8f0; padding: 12px 14px; border-radius: 6px; font-family: 'Consolas', 'Monaco', monospace; font-size: 13px; line-height: 1.6;">
-                        ${method.steps.map(step => `<div style="margin-bottom: 6px;">${step}</div>`).join('')}
+                        ${method.steps.map(step => `<div style="margin-bottom: 6px;">${escapeHtml(step)}</div>`).join('')}
                     </div>
                 `;
             }
             
             // 如果有下载链接（如EXE下载）
             if (method.downloads && method.downloads.length > 0) {
-                content = `
-                    <div class="d-flex flex-wrap gap-2">
-                        ${method.downloads.map(dl => `
-                            <a href="${dl.url}" target="_blank" class="btn btn-sm" style="background: #5a67d8; color: #fff; border: none; font-size: 14px; padding: 8px 16px;">
-                                <i class="bi bi-cloud-download me-1"></i>${dl.name}
-                                ${dl.extra ? `<small style="margin-left: 4px; opacity: 0.85;">(${dl.extra})</small>` : ''}
-                            </a>
-                        `).join('')}
-                    </div>
-                `;
+                const safeDownloadLinks = method.downloads.map(dl => {
+                    const safeUrl = sanitizeExternalUrl(dl.url);
+                    if (!safeUrl) return '';
+                    return `
+                        <a href="${escapeHtml(safeUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-sm" style="background: #5a67d8; color: #fff; border: none; font-size: 14px; padding: 8px 16px;">
+                            <i class="bi bi-cloud-download me-1"></i>${escapeHtml(dl.name)}
+                            ${dl.extra ? `<small style="margin-left: 4px; opacity: 0.85;">(${escapeHtml(dl.extra)})</small>` : ''}
+                        </a>
+                    `;
+                }).filter(Boolean).join('');
+                if (safeDownloadLinks) {
+                    content = `<div class="d-flex flex-wrap gap-2">${safeDownloadLinks}</div>`;
+                }
             }
             
+            const safeIcon = /^[A-Za-z0-9_-]+$/.test(String(method.icon || '')) ? method.icon : 'bi-box';
             return `
                 <div style="margin-bottom: 10px; border-radius: 8px; overflow: hidden; border: 1px solid var(--border-color);">
                     <div class="d-flex align-items-center justify-content-between" style="background: #5a67d8; color: #fff; padding: 8px 12px;">
-                        <span style="font-size: 14px; font-weight: 600;"><i class="bi ${method.icon || 'bi-box'} me-1"></i>${method.name}</span>
-                        ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${method.description}</small>` : ''}
+                        <span style="font-size: 14px; font-weight: 600;"><i class="bi ${safeIcon} me-1"></i>${escapeHtml(method.name)}</span>
+                        ${method.description ? `<small style="opacity: 0.85; font-size: 13px;">${escapeHtml(method.description)}</small>` : ''}
                     </div>
                     <div style="background: var(--card-bg); color: var(--text-color); padding: 12px;">${content}</div>
                 </div>
@@ -24203,10 +24326,11 @@ async function showUpdateInfo(newVersion) {
     
     // 兼容旧格式：构建下载按钮（如果有下载地址）
     let downloadSection = '';
-    if (!installSection && updateInfo.downloadUrl) {
+    const safeDownloadUrl = sanitizeExternalUrl(updateInfo.downloadUrl);
+    if (!installSection && safeDownloadUrl) {
         downloadSection = `
             <div class="d-grid gap-2 mt-4">
-                <a href="${updateInfo.downloadUrl}" target="_blank" class="btn btn-success btn-lg">
+                <a href="${escapeHtml(safeDownloadUrl)}" target="_blank" rel="noopener noreferrer" class="btn btn-success btn-lg">
                     <i class="bi bi-download me-2"></i>立即下载新版本
                 </a>
             </div>
@@ -24215,10 +24339,11 @@ async function showUpdateInfo(newVersion) {
     
     // 兼容旧格式：构建备用下载地址
     let altDownloadSection = '';
-    if (!installSection && updateInfo.altDownloadUrl) {
+    const safeAltDownloadUrl = sanitizeExternalUrl(updateInfo.altDownloadUrl);
+    if (!installSection && safeAltDownloadUrl) {
         altDownloadSection = `
             <div class="text-center mt-2">
-                <a href="${updateInfo.altDownloadUrl}" target="_blank" class="text-muted small">
+                <a href="${escapeHtml(safeAltDownloadUrl)}" target="_blank" rel="noopener noreferrer" class="text-muted small">
                     <i class="bi bi-link-45deg me-1"></i>备用下载地址
                 </a>
             </div>
@@ -24242,20 +24367,20 @@ async function showUpdateInfo(newVersion) {
                         <div class="d-flex align-items-center justify-content-center gap-4 mb-4 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                             <div class="text-center">
                                 <div style="color: var(--text-secondary); font-size: 14px; margin-bottom: 4px;">当前</div>
-                                <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${LOCAL_VERSION}</span></div>
+                                <div><span class="badge" style="background: #6c757d; color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(LOCAL_VERSION)}</span></div>
                             </div>
                             <i class="bi bi-arrow-right" style="color: #28a745; font-size: 1.5rem;"></i>
                             <div class="text-center">
                                 <div style="color: var(--success-color); font-size: 14px; margin-bottom: 4px;">最新</div>
-                                <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${updateInfo.version}</span></div>
+                                <div><span class="badge" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(updateInfo.version)}</span></div>
                             </div>
-                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${updateInfo.releaseDate}</span>` : ''}
+                            ${updateInfo.releaseDate ? `<span style="color: var(--text-secondary); font-size: 14px; margin-left: 12px;"><i class="bi bi-calendar3 me-1"></i>${escapeHtml(updateInfo.releaseDate)}</span>` : ''}
                         </div>
                         
                         <!-- 版本简介 -->
                         ${updateInfo.description ? `
                         <div class="alert alert-info rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
-                            <i class="bi bi-info-circle me-2"></i>${updateInfo.description}
+                            <i class="bi bi-info-circle me-2"></i>${escapeHtml(updateInfo.description)}
                         </div>
                         ` : ''}
                         
@@ -24270,7 +24395,7 @@ async function showUpdateInfo(newVersion) {
                         <!-- 重要提示 -->
                         ${updateInfo.notice ? `
                         <div class="alert alert-warning rounded-3 p-3 mb-3" style="font-size: 15px; line-height: 1.5;">
-                            <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${updateInfo.notice}
+                            <i class="bi bi-exclamation-triangle me-2"></i><strong>注意：</strong>${escapeHtml(updateInfo.notice)}
                         </div>
                         ` : ''}
                         
@@ -24720,140 +24845,7 @@ async function showChangelogModal() {
     }
 }
 
-/**
- * 显示最新权益弹窗
- */
-async function showBenefitsModal() {
-    try {
-        // 获取权益信息（使用缓存或重新请求）
-        const benefitsData = await getBenefitsInfo();
-        
-        if (!benefitsData || !benefitsData.benefits || benefitsData.benefits.length === 0) {
-            showToast('暂无权益信息', 'info');
-            return;
-        }
-        
-        // 构建权益列表
-        const benefitsList = benefitsData.benefits.map(benefit => `
-            <a href="${benefit.url}" target="_blank" class="benefit-item" style="text-decoration: none; display: block; margin-bottom: 12px; border-radius: 12px; overflow: hidden; border: 1px solid var(--border-color); background: var(--card-bg); transition: all 0.3s ease; box-shadow: var(--shadow-sm);">
-                <div style="background: linear-gradient(135deg, ${benefit.color || '#667eea'}20, ${benefit.color || '#667eea'}10); padding: 16px; display: flex; align-items: center; gap: 16px;">
-                    <div style="width: 50px; height: 50px; border-radius: 12px; background: ${benefit.color || '#667eea'}; display: flex; align-items: center; justify-content: center; flex-shrink: 0;">
-                        <i class="bi ${benefit.icon || 'bi-gift'}" style="font-size: 24px; color: #fff;"></i>
-                    </div>
-                    <div style="flex: 1;">
-                        <div style="font-size: 16px; font-weight: 600; color: var(--text-color); margin-bottom: 4px;">${benefit.name}</div>
-                        <div style="font-size: 14px; color: var(--text-secondary);">${benefit.description || ''}</div>
-                    </div>
-                    <i class="bi bi-arrow-right-circle" style="font-size: 20px; color: ${benefit.color || '#667eea'};"></i>
-                </div>
-            </a>
-        `).join('');
-        
-        const modalHtml = `
-            <div class="modal fade" id="benefitsModal" tabindex="-1">
-                <div class="modal-dialog modal-dialog-centered modal-dialog-scrollable">
-                    <div class="modal-content" style="border: none; border-radius: 16px; overflow: hidden; box-shadow: 0 12px 40px rgba(0,0,0,0.15);">
-                        <!-- 头部 -->
-                        <div class="modal-header py-3" style="background: linear-gradient(135deg, #ff6b6b 0%, #feca57 50%, #48dbfb 100%); border: none;">
-                            <h5 class="modal-title mb-0" style="color: #fff; font-weight: 700; font-size: 20px; text-shadow: 0 1px 2px rgba(0,0,0,0.1);">
-                                <i class="bi bi-gift me-2"></i>最新权益 · 薅羊毛专区
-                            </h5>
-                            <button type="button" class="btn-close btn-close-white" data-bs-dismiss="modal"></button>
-                        </div>
-                        <!-- 内容 -->
-                        <div class="modal-body py-4 px-4" style="background: var(--bg-color); color: var(--text-color);">
-                            <!-- 提示区域 -->
-                            <div class="alert alert-warning rounded-3 p-3 mb-4" style="font-size: 14px; line-height: 1.6;">
-                                <i class="bi bi-lightbulb me-2"></i>
-                                <strong>温馨提示：</strong>以下是精选的优质权益资源，点击即可跳转查看详情。持续更新中~
-                            </div>
-                            
-                            <!-- 权益列表 -->
-                            <div class="benefits-list">
-                                ${benefitsList}
-                            </div>
-                            
-                            <!-- 底部说明 -->
-                            <div class="text-center mt-3" style="color: var(--text-secondary); font-size: 13px;">
-                                <i class="bi bi-info-circle me-1"></i>
-                                以上权益由系统推荐，如有问题请联系管理员
-                            </div>
-                        </div>
-                        <!-- 底部 -->
-                        <div class="modal-footer py-3" style="background: var(--card-bg); border-top: 1px solid var(--border-color);">
-                            <button type="button" class="btn" style="background: linear-gradient(135deg, #667eea, #764ba2); color: #fff; border: none; font-size: 15px; padding: 10px 24px; border-radius: 8px;" data-bs-dismiss="modal">
-                                <i class="bi bi-x-lg me-1"></i>关闭
-                            </button>
-                        </div>
-                    </div>
-                </div>
-            </div>
-            <style>
-                .benefit-item:hover {
-                    transform: translateX(5px);
-                    box-shadow: 0 4px 16px rgba(0,0,0,0.1) !important;
-                }
-            </style>
-        `;
-        
-        // 移除已存在的模态框
-        const existingModal = document.getElementById('benefitsModal');
-        if (existingModal) {
-            existingModal.remove();
-        }
-        
-        // 添加新的模态框
-        document.body.insertAdjacentHTML('beforeend', modalHtml);
-        
-        // 显示模态框
-        const modal = new bootstrap.Modal(document.getElementById('benefitsModal'));
-        modal.show();
-        
-    } catch (error) {
-        console.error('显示权益弹窗失败:', error);
-        showToast('获取权益信息失败', 'danger');
-    }
-}
-
-/**
- * 获取权益信息（使用缓存或重新请求）
- */
-async function getBenefitsInfo() {
-    // 如果已有缓存的远程版本信息并包含权益，直接使用
-    if (remoteVersionInfo && remoteVersionInfo.benefits) {
-        return remoteVersionInfo;
-    }
-
-    // 从远程获取权益信息
-    try {
-        const response = await fetch('http://116.196.116.76/version.php', {
-            method: 'GET',
-            headers: {
-                'Accept': 'application/json'
-            }
-        });
-
-        if (!response.ok) {
-            showToast('获取权益信息失败: 网络错误', 'danger');
-            return null;
-        }
-
-        const result = await response.json();
-
-        if (result.error || !result.success) {
-            showToast('获取权益信息失败: ' + (result.message || '未知错误'), 'danger');
-            return null;
-        }
-
-        remoteVersionInfo = result.data;
-        return remoteVersionInfo;
-
-    } catch (error) {
-        console.error('获取权益信息失败:', error);
-        showToast('获取权益信息失败: ' + error.message, 'danger');
-        return null;
-    }
-}
+// 已移除遗留明文 HTTP 远程权益查询代码（原 version.php 入口已废弃）
 
 // ========================= 验证截图相关功能 =========================
 
@@ -25143,7 +25135,7 @@ async function showVersionInfo(version) {
             <div class="mb-3 p-3 rounded-3" style="background: color-mix(in srgb, var(--success-color) 12%, var(--card-bg)); border-left: 4px solid var(--success-color);">
                 <div class="d-flex align-items-center justify-content-between mb-2">
                     <div>
-                        <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${version}</span>
+                        <span class="badge me-2" style="background: linear-gradient(135deg, #28a745, #20c997); color: #fff; font-size: 14px; padding: 6px 12px;">${escapeHtml(version)}</span>
                         <span class="badge bg-success" style="font-size: 12px;">当前</span>
                     </div>
                 </div>
@@ -25169,7 +25161,7 @@ async function showVersionInfo(version) {
                         <div class="mb-4">
                             <h6 style="color: var(--text-color); font-size: 16px; font-weight: 600;"><i class="bi bi-tag me-2"></i>当前版本</h6>
                             <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
-                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${version}</h4>
+                                <h4 class="mb-0" style="color: var(--primary-light); font-size: 24px;">${escapeHtml(version)}</h4>
                             </div>
                         </div>
                         
@@ -25179,7 +25171,7 @@ async function showVersionInfo(version) {
                             <div class="p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div style="font-size: 15px; line-height: 1.7; color: var(--text-color);">
                                     <i class="bi bi-check-circle-fill text-success me-2"></i>
-                                    <strong>说明</strong>：${intro}
+                                    <strong>说明</strong>：${escapeHtml(intro)}
                                 </div>
                             </div>
                         </div>
@@ -25406,10 +25398,10 @@ function setHotUpdateButtonsLoading() {
 async function showHotUpdateConfirmDialog(updateInfo) {
     return new Promise((resolve) => {
         const filesInfo = updateInfo.files && updateInfo.files.length > 0
-            ? updateInfo.files.map(f => `<li><code>${f.path}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
+            ? updateInfo.files.map(f => `<li><code>${escapeHtml(f.path)}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
             : '<li>本次无新增或覆盖文件</li>';
         const deletedFilesInfo = updateInfo.deleted_files && updateInfo.deleted_files.length > 0
-            ? updateInfo.deleted_files.map(f => `<li><code>${f.path}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
+            ? updateInfo.deleted_files.map(f => `<li><code>${escapeHtml(f.path)}</code> ${f.requires_restart ? '<span class="badge bg-warning">需重启</span>' : ''}</li>`).join('')
             : '';
         
         const totalSizeKB = (updateInfo.total_size / 1024).toFixed(2);
@@ -25441,12 +25433,12 @@ async function showHotUpdateConfirmDialog(updateInfo) {
                             <div class="d-flex align-items-center justify-content-between mb-3 p-3 rounded-3" style="background: var(--card-bg); border: 1px solid var(--border-color); box-shadow: var(--shadow-sm);">
                                 <div>
                                     <div style="color: var(--text-secondary); font-size: 14px;">当前版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${updateInfo.current_version}</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--text-secondary);">${escapeHtml(updateInfo.current_version)}</div>
                                 </div>
                                 <i class="bi bi-arrow-right" style="color: var(--success-color); font-size: 1.5rem;"></i>
                                 <div>
                                     <div style="color: var(--success-color); font-size: 14px;">目标版本</div>
-                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${updateInfo.new_version}</div>
+                                    <div style="font-size: 18px; font-weight: 600; color: var(--success-color);">${escapeHtml(updateInfo.new_version)}</div>
                                 </div>
                             </div>
                             
@@ -25612,7 +25604,7 @@ function showHotUpdateRestartDialog(updateData) {
                                 <strong>更新成功！</strong>
                             </p>
                             <p style="color: var(--text-secondary); font-size: 14px; margin-bottom: 0;">
-                                共更新 <strong>${updateData.updated_files.length}</strong> 个文件到版本 <strong>${updateData.new_version}</strong>
+                                共更新 <strong>${Number(updateData.updated_files?.length || 0)}</strong> 个文件到版本 <strong>${escapeHtml(updateData.new_version)}</strong>
                             </p>
                         </div>
                         

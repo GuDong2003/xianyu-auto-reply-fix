@@ -1637,6 +1637,11 @@ async def log_requests(request, call_next):
 
     response = await call_next(request)
 
+    # 统一附加基础安全响应头（不覆盖路由已显式声明的响应头）
+    response.headers.setdefault("X-Content-Type-Options", "nosniff")
+    response.headers.setdefault("X-Frame-Options", "DENY")
+    response.headers.setdefault("Referrer-Policy", "same-origin")
+
     process_time = time.time() - start_time
     logger.info(f"✅ {user_info} API响应: {request.method} {request.url.path} - {response.status_code} ({process_time:.3f}s)")
 

@@ -1112,5 +1112,171 @@ class SecretAtRestEncryptionTests(unittest.TestCase):
                     db2.close()
 
 
+class FrontendCdnXssAndSecurityHeadersTests(unittest.TestCase):
+    """验证第 2.7 步：Chart.js 本地化、移除遗留明文外链、前端高危 XSS 汇点收口与安全响应头。"""
+
+    def test_chart_js_vendored_and_legacy_http_endpoints_removed(self):
+        chart_path = REPO_ROOT / "static" / "lib" / "chart.js" / "chart.umd.min.js"
+        self.assertTrue(chart_path.is_file())
+        self.assertGreater(chart_path.stat().st_size, 50_000)
+
+        index_html = (REPO_ROOT / "static" / "index.html").read_text(encoding="utf-8")
+        self.assertIn('/static/lib/chart.js/chart.umd.min.js', index_html)
+        self.assertNotIn("cdn.jsdelivr.net/npm/chart.js", index_html)
+        self.assertNotIn("116.196.116.76", index_html)
+        self.assertNotIn("showBenefitsModal", index_html)
+
+        app_js = (REPO_ROOT / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("116.196.116.76", app_js)
+        self.assertNotIn("function showBenefitsModal", app_js)
+        self.assertNotIn("function getBenefitsInfo", app_js)
+        # 确认原先把不可信数据拼进内联 onclick 的高危模式已移除
+        self.assertNotIn("onclick=\"editCookieInline(", app_js)
+        self.assertNotIn("onclick=\"editMessageFilterRule(", app_js)
+        self.assertNotIn("onclick=\"editRemark(", app_js)
+        self.assertNotIn("onclick=\"resolveExternalDeliveryReview(", app_js)
+        self.assertNotIn("onclick=\"showImageModal('${imageUrl}')\"", app_js)
+
+        login_html = (REPO_ROOT / "static" / "login.html").read_text(encoding="utf-8")
+        self.assertIn("/^\\/(?!\\/)/", login_html)
+
+    def test_frontend_xss_sinks_escape_payloads_in_node_runtime(self):
+        import shutil
+        import subprocess
+
+        node_bin = shutil.which("node")
+        if not node_bin:
+            self.skipTest("node 不可用")
+
+        # 先校验两个 JS 文件语法完全合法
+        for js_file in (
+            REPO_ROOT / "static" / "js" / "app.js",
+            REPO_ROOT / "static" / "lib" / "chart.js" / "chart.umd.min.js",
+        ):
+            chk = subprocess.run([node_bin, "--check", str(js_file)], capture_output=True, text=True)
+            self.assertEqual(chk.returncode, 0, f"JS 语法错误 ({js_file}): {chk.stderr}")
+
+        # 抽取关键函数在 Node vm 中验证恶意载荷不会注入未转义标签或内联 JS
+        app_js_path = str(REPO_ROOT / "static" / "js" / "app.js")
+        node_script = f"""
+const fs = require('fs');
+const vm = require('vm');
+const src = fs.readFileSync({app_js_path!r}, 'utf8');
+
+function extractFn(name) {{
+  const marker = '\\nfunction ' + name + '(';
+  let start = src.indexOf(marker);
+  if (start !== -1) {{
+    start += 1;
+  }} else if (src.startsWith('function ' + name + '(')) {{
+    start = 0;
+  }} else {{
+    throw new Error('missing ' + name);
+  }}
+  const end = src.indexOf('\\n}}\\n', start);
+  if (end === -1) throw new Error('unterminated ' + name);
+  return src.slice(start, end + 2);
+}}
+
+let renderedFilterHtml = '';
+const sandbox = {{
+  window: {{ location: {{ origin: 'https://panel.example.test' }} }},
+  document: {{
+    getElementById: (id) => {{
+      if (id === 'messageFilterTableBody') return {{ set innerHTML(v) {{ renderedFilterHtml = v; }} }};
+      if (id === 'messageFilterTotalText') return {{ textContent: '' }};
+      return null;
+    }}
+  }},
+  messageFilterState: {{ total: 1 }},
+  formatDateTime: (v) => String(v || ''),
+  getMessageFilterScopeBadge: () => '<span>scope</span>',
+  getMessageFilterSourceLabel: () => '客户',
+  getMessageFilterActionsHtml: () => '<span>act</span>',
+  getMessageFilterMatchTypeLabel: () => '包含',
+  URL,
+}};
+
+vm.runInNewContext(
+  extractFn('escapeHtml') + '\\n' +
+  extractFn('sanitizeExternalUrl') + '\\n' +
+  extractFn('generateOutgoingFieldHtml') + '\\n' +
+  extractFn('renderMessageFilters'),
+  sandbox
+);
+
+const fieldHtml = sandbox.generateOutgoingFieldHtml(
+  {{ id: 'smtp_user', type: 'text', placeholder: '"><svg onload=alert(1)>' }},
+  '"><img src=x onerror=alert(1)>'
+);
+if (fieldHtml.includes('<img') || fieldHtml.includes('<svg')) {{
+  throw new Error('generateOutgoingFieldHtml failed to escape: ' + fieldHtml);
+}}
+
+sandbox.renderMessageFilters([{{
+  id: 42,
+  name: "bad');alert(1)//<img src=x onerror=alert(1)>",
+  patterns: ["p1'\\"<script>alert(1)</script>"],
+  cookie_id: 'acc_1',
+  is_enabled: true,
+}}]);
+if (renderedFilterHtml.includes('<img') || renderedFilterHtml.includes('<script') || renderedFilterHtml.includes('editMessageFilterRule(')) {{
+  throw new Error('renderMessageFilters unsafe HTML: ' + renderedFilterHtml);
+}}
+if (!renderedFilterHtml.includes('data-edit-filter-rule-id="42"')) {{
+  throw new Error('missing data-edit-filter-rule-id');
+}}
+if (sandbox.sanitizeExternalUrl('javascript:alert(1)') !== '') {{
+  throw new Error('javascript: URL not blocked');
+}}
+console.log('NODE_DOM_SECURITY_OK');
+"""
+        proc = subprocess.run([node_bin, "-e", node_script], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0, f"Node DOM 校验失败: {proc.stderr}\n{proc.stdout}")
+        self.assertIn("NODE_DOM_SECURITY_OK", proc.stdout)
+
+    def test_security_response_headers_present_on_api_and_pages(self):
+        with ExitStack() as stack:
+            cache_tmp = REPO_ROOT / ".agent-cache" / "test"
+            cache_tmp.mkdir(parents=True, exist_ok=True)
+            temp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=str(cache_tmp))))
+            stack.enter_context(mock.patch.object(sys, "path", [str(REPO_ROOT), *sys.path]))
+            stack.enter_context(chdir(temp_dir))
+            stack.enter_context(
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "DB_PATH": str(temp_dir / "p1-step27.db"),
+                        "SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+                        "SQL_LOG_ENABLED": "false",
+                    },
+                    clear=False,
+                )
+            )
+            stack.enter_context(mock.patch("file_log_collector.setup_file_logging"))
+            stack.enter_context(mock.patch("utils.node_runtime.configure_playwright_node"))
+
+            db_module = importlib.import_module("db_manager")
+            server = importlib.import_module("reply_server")
+            db = db_module.DBManager(str(temp_dir / "p1-step27.db"))
+            stack.callback(db.close)
+            stack.enter_context(mock.patch.object(db_module, "db_manager", db))
+            stack.enter_context(mock.patch.object(server, "db_manager", db))
+
+            stack.enter_context(mock.patch.object(server, "static_dir", str(REPO_ROOT / "static")))
+            client = TestClient(server.app)
+            stack.callback(client.close)
+
+            for path in ("/login.html", "/register.html", "/admin", "/health"):
+                resp = client.get(path)
+                if path != "/health":
+                    self.assertEqual(resp.status_code, 200, f"{path} returned {resp.status_code}")
+                else:
+                    self.assertIn(resp.status_code, (200, 503))
+                self.assertEqual(resp.headers.get("x-content-type-options"), "nosniff")
+                self.assertEqual(resp.headers.get("x-frame-options"), "DENY")
+                self.assertEqual(resp.headers.get("referrer-policy"), "same-origin")
+
+
 if __name__ == "__main__":
     unittest.main()

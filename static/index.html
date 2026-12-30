@@ -61,7 +61,7 @@
   <link rel="stylesheet" href="/static/lib/bootstrap-icons/bootstrap-icons.css">
 
   <link rel="stylesheet" href="/static/css/app.css?v=1.2.18">
-  <script src="https://cdn.jsdelivr.net/npm/chart.js"></script>
+  <script src="/static/lib/chart.js/chart.umd.min.js"></script>
 </head>
 <body>
   <!-- 移动端菜单切换按钮 -->
@@ -286,12 +286,6 @@
                 </li>
               </ul>
             </div>
-            <!-- 最新权益功能暂时隐藏
-            <span class="badge bg-gradient" id="benefitsBadge" style="cursor: pointer; background: linear-gradient(135deg, #ff6b6b, #feca57, #48dbfb) !important; color: #fff; animation: benefitsGlow 2s ease-in-out infinite;" onclick="showBenefitsModal()">
-              <i class="bi bi-gift me-1"></i>
-              最新权益
-            </span>
-            -->
           </div>
         </div>
       </div>
@@ -4831,7 +4825,7 @@
                 </div>
                 <div class="mb-3">
                   <label class="form-label">回调地址</label>
-                  <input type="url" class="form-control" id="yifanCallbackUrl" placeholder="http://116.196.116.76/yifan.php">
+                  <input type="url" class="form-control" id="yifanCallbackUrl" placeholder="https://your-domain.example/yifan/callback">
                   <small class="form-text text-muted">订单状态回调通知地址（选填，留空使用我自己搭建的回调地址，有条件的可以参考亦凡API文档自己搭建回调地址）</small>
                 </div>
                 <div class="mb-3">
@@ -5135,7 +5129,7 @@
                 </div>
                 <div class="mb-3">
                   <label class="form-label">回调地址</label>
-                  <input type="url" class="form-control" id="editYifanCallbackUrl" placeholder="http://116.196.116.76/yifan.php">
+                  <input type="url" class="form-control" id="editYifanCallbackUrl" placeholder="https://your-domain.example/yifan/callback">
                   <small class="form-text text-muted">订单状态回调通知地址（选填，留空使用我自己搭建的回调地址，有条件的可以参考亦凡API文档自己搭建回调地址）</small>
                 </div>
                 <div class="mb-3">

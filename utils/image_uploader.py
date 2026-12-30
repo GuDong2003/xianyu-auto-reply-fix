@@ -48,10 +48,44 @@ class ImageUploader:
             await self.session.close()
             self.session = None
     
+    MAX_INPUT_FILE_BYTES = 20 * 1024 * 1024  # 20MB
+    MAX_IMAGE_PIXELS = 25_000_000  # 防止高压缩率图片解压炸弹
+
+    def _resolve_upload_path(
+        self,
+        image_path: str,
+        allowed_dir: Optional[str] = None,
+    ) -> Optional[str]:
+        raw = str(image_path or "").strip()
+        if not raw or "\x00" in raw:
+            return None
+        if os.path.islink(raw):
+            return None
+        resolved = os.path.realpath(raw)
+        if allowed_dir is not None:
+            base_dir = os.path.realpath(allowed_dir)
+            try:
+                if os.path.commonpath([base_dir, resolved]) != base_dir or resolved == base_dir:
+                    return None
+            except ValueError:
+                return None
+            if os.path.basename(resolved).lower().startswith("face_verify_"):
+                return None
+        if not os.path.isfile(resolved):
+            return None
+        return resolved
+
     def _compress_image(self, image_path: str, max_size: int = 5 * 1024 * 1024, quality: int = 85) -> Optional[str]:
         """压缩图片"""
         try:
+            if os.path.getsize(image_path) > self.MAX_INPUT_FILE_BYTES:
+                logger.warning(f"图片文件超过上传上限({self.MAX_INPUT_FILE_BYTES} bytes)，拒绝压缩")
+                return None
             with Image.open(image_path) as img:
+                original_width, original_height = img.size
+                if original_width <= 0 or original_height <= 0 or (original_width * original_height) > self.MAX_IMAGE_PIXELS:
+                    logger.warning(f"图片像素超限({original_width}x{original_height})，拒绝处理")
+                    return None
                 # 转换为RGB模式（如果是RGBA或其他模式）
                 if img.mode in ('RGBA', 'LA', 'P'):
                     # 创建白色背景
@@ -62,9 +96,6 @@ class ImageUploader:
                     img = background
                 elif img.mode != 'RGB':
                     img = img.convert('RGB')
-                
-                # 获取原始尺寸
-                original_width, original_height = img.size
                 
                 # 如果图片太大，调整尺寸
                 max_dimension = 1920
@@ -102,16 +133,27 @@ class ImageUploader:
             logger.error(f"图片压缩失败: {e}")
             return None
     
-    async def upload_image(self, image_path: str) -> Optional[str]:
+    async def upload_image(
+        self,
+        image_path: str,
+        *,
+        allowed_dir: Optional[str] = None,
+    ) -> Optional[str]:
         """上传图片到闲鱼CDN"""
         temp_path = None
         self._set_last_error(None)
         try:
+            resolved_path = self._resolve_upload_path(image_path, allowed_dir=allowed_dir)
+            if not resolved_path:
+                self._set_last_error('invalid_path', '非法或不存在的本地图片路径')
+                logger.warning(f"拒绝上传非受控或不存在的本地图片路径: {image_path}")
+                return None
+
             if not self.session:
                 await self.create_session()
             
-            # 压缩图片
-            temp_path = self._compress_image(image_path)
+            # 在工作线程压缩图片，避免阻塞事件循环
+            temp_path = await asyncio.to_thread(self._compress_image, resolved_path)
             if not temp_path:
                 logger.error("图片压缩失败")
                 return None
@@ -121,7 +163,7 @@ class ImageUploader:
                 image_data = f.read()
             
             # 构造文件名
-            filename = os.path.basename(image_path)
+            filename = os.path.basename(resolved_path)
             if not filename.lower().endswith(('.jpg', '.jpeg')):
                 filename = os.path.splitext(filename)[0] + '.jpg'
             

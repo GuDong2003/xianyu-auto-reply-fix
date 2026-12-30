@@ -1,13 +1,22 @@
 """P0 安全加固回归测试（容器/VNC/Cookie隔离/路径围栏/IDOR/XSS/敏感日志）。"""
 
 import asyncio
+from contextlib import ExitStack, chdir
+import importlib
 import os
 from pathlib import Path
+import secrets
 import subprocess
+import sys
+import tempfile
+import time
 import unittest
 from unittest import mock
 
 import aiohttp
+from cryptography.fernet import Fernet
+from fastapi.testclient import TestClient
+from loguru import logger
 
 
 class ContainerSecurityConfigTests(unittest.TestCase):
@@ -131,6 +140,66 @@ class OutboundCookieIsolationTests(unittest.TestCase):
         self.assertEqual(recorded_requests[1][0], "POST")
         # 外部回复 URL 不得收到内部令牌和闲鱼 Cookie
         self.assertIsNone(recorded_requests[1][2].get("headers"))
+
+
+class ImagePathConfinementTests(unittest.TestCase):
+    def setUp(self):
+        self.repo_root = Path(__file__).resolve().parents[1]
+        cache_tmp = self.repo_root / ".agent-cache" / "test"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        self.temp_dir_obj = tempfile.TemporaryDirectory(dir=str(cache_tmp))
+        self.addCleanup(self.temp_dir_obj.cleanup)
+        self.work_dir = Path(self.temp_dir_obj.name)
+        self.upload_dir = self.work_dir / "static" / "uploads" / "images"
+        self.upload_dir.mkdir(parents=True, exist_ok=True)
+
+    def test_image_manager_blocks_traversal_absolute_symlink_and_face_verify_for_users(self):
+        from utils.image_utils import ImageManager
+        from utils.image_uploader import ImageUploader
+
+        outside = self.work_dir / "victim.db"
+        outside.write_text("do-not-delete", encoding="utf-8")
+        inside_ok = self.upload_dir / "normal.jpg"
+        inside_ok.write_bytes(b"img")
+        inside_verify = self.upload_dir / "face_verify_acc1_20261230_100000.jpg"
+        inside_verify.write_bytes(b"verify")
+        escape_link = self.upload_dir / "escape.jpg"
+        os.symlink(outside, escape_link)
+
+        with chdir(self.work_dir):
+            mgr = ImageManager(upload_dir="static/uploads/images")
+            # 拒绝目录外绝对路径、相对穿越与符号链接逃逸
+            self.assertFalse(mgr.delete_image(str(outside)))
+            self.assertFalse(mgr.delete_image("static/uploads/images/../../../victim.db"))
+            self.assertFalse(mgr.delete_image("../../../victim.db"))
+            self.assertFalse(mgr.delete_image("static/uploads/images/escape.jpg"))
+            self.assertFalse(mgr.delete_image("/static/uploads/images/face_verify_acc1_20261230_100000.jpg", allow_verification_screenshots=False))
+            self.assertTrue(outside.exists())
+            self.assertTrue(inside_verify.exists())
+
+            # 用户引用校验拒绝路径穿越与验证截图，允许正常上传路径与远程 HTTP(S)
+            self.assertFalse(mgr.is_valid_user_image_reference(str(outside)))
+            self.assertFalse(mgr.is_valid_user_image_reference("static/uploads/images/../../../victim.db"))
+            self.assertFalse(mgr.is_valid_user_image_reference("/static/uploads/images/face_verify_acc1_20261230_100000.jpg"))
+            self.assertTrue(mgr.is_valid_user_image_reference("/static/uploads/images/normal.jpg"))
+            self.assertTrue(mgr.is_valid_user_image_reference("https://img.alicdn.com/demo.jpg"))
+
+            # ImageUploader 启用目录围栏后同样拒绝穿越与验证截图
+            uploader = ImageUploader("cookie2=test")
+            self.assertIsNone(uploader._resolve_upload_path(str(outside), allowed_dir=mgr.upload_dir))
+            self.assertIsNone(uploader._resolve_upload_path(str(inside_verify), allowed_dir=mgr.upload_dir))
+            self.assertIsNone(uploader._resolve_upload_path(str(escape_link), allowed_dir=mgr.upload_dir))
+            self.assertEqual(
+                uploader._resolve_upload_path(str(inside_ok), allowed_dir=mgr.upload_dir),
+                os.path.realpath(str(inside_ok)),
+            )
+
+            # 合法上传目录内图片可正常删除
+            self.assertTrue(mgr.delete_image("/static/uploads/images/normal.jpg", allow_verification_screenshots=False))
+            self.assertFalse(inside_ok.exists())
+            # 内部调用允许清理过期验证截图
+            self.assertTrue(mgr.delete_image(str(inside_verify), allow_verification_screenshots=True))
+            self.assertFalse(inside_verify.exists())
 
 
 if __name__ == "__main__":

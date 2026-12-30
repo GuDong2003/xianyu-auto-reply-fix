@@ -11217,17 +11217,24 @@ class XianyuLive:
                 return f"__IMAGE_SEND__{image_url}"
 
             elif image_url.startswith('/static/uploads/') or image_url.startswith('static/uploads/'):
-                # 本地图片，需要上传到闲鱼CDN
-                local_image_path = image_url.replace('/static/uploads/', 'static/uploads/')
-                if os.path.exists(local_image_path):
-                    logger.info(f"准备上传本地图片到闲鱼CDN: {local_image_path}")
+                # 本地图片必须通过规范化目录围栏校验，禁止路径穿越与验证截图访问
+                from utils.image_utils import image_manager
+                local_image_path = image_manager.resolve_managed_image_path(
+                    image_url,
+                    allow_verification_screenshots=False,
+                )
+                if local_image_path and os.path.isfile(local_image_path):
+                    logger.info(f"准备上传本地图片到闲鱼CDN: {os.path.basename(local_image_path)}")
 
                     # 使用图片上传器上传到闲鱼CDN
                     from utils.image_uploader import ImageUploader
                     uploader = ImageUploader(self.cookies_str)
 
                     async with uploader:
-                        cdn_url = await uploader.upload_image(local_image_path)
+                        cdn_url = await uploader.upload_image(
+                            local_image_path,
+                            allowed_dir=image_manager.upload_dir,
+                        )
                         if cdn_url:
                             logger.info(f"图片上传成功，CDN URL: {cdn_url}")
                             # 更新数据库中的图片URL为CDN URL
@@ -19900,17 +19907,24 @@ class XianyuLive:
                 # 已经是CDN链接，直接使用
                 logger.info(f"【{self.cookie_id}】使用已有的CDN图片链接: {image_url}")
             elif image_url.startswith('/static/uploads/') or image_url.startswith('static/uploads/'):
-                # 本地图片，需要上传到闲鱼CDN
-                local_image_path = image_url.replace('/static/uploads/', 'static/uploads/')
-                if os.path.exists(local_image_path):
-                    logger.info(f"【{self.cookie_id}】准备上传本地图片到闲鱼CDN: {local_image_path}")
+                # 本地图片必须通过规范化目录围栏校验，禁止路径穿越与验证截图访问
+                from utils.image_utils import image_manager
+                local_image_path = image_manager.resolve_managed_image_path(
+                    image_url,
+                    allow_verification_screenshots=False,
+                )
+                if local_image_path and os.path.isfile(local_image_path):
+                    logger.info(f"【{self.cookie_id}】准备上传本地图片到闲鱼CDN: {os.path.basename(local_image_path)}")
 
                     # 使用图片上传器上传到闲鱼CDN
                     from utils.image_uploader import ImageUploader
                     uploader = ImageUploader(self.cookies_str)
 
                     async with uploader:
-                        cdn_url = await uploader.upload_image(local_image_path)
+                        cdn_url = await uploader.upload_image(
+                            local_image_path,
+                            allowed_dir=image_manager.upload_dir,
+                        )
                         if cdn_url:
                             logger.info(f"【{self.cookie_id}】图片上传成功，CDN URL: {cdn_url}")
                             image_url = cdn_url

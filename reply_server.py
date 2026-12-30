@@ -10421,6 +10421,8 @@ async def add_image_keyword_batch(
 
         if not image_url:
             raise HTTPException(status_code=400, detail="图片URL不能为空")
+        if not image_manager.is_valid_user_image_reference(image_url, allow_remote_http=True):
+            raise HTTPException(status_code=400, detail="图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
 
         if not keywords or len(keywords) == 0:
             raise HTTPException(status_code=400, detail="关键词列表不能为空")
@@ -10557,9 +10559,12 @@ def delete_keyword_by_index(cid: str, index: int, current_user: Dict[str, Any] =
             if not success:
                 raise HTTPException(status_code=400, detail="删除关键词失败")
 
-            # 如果是图片关键词，删除对应的图片文件
+            # 如果是图片关键词，仅删除受控上传目录内的图片文件（禁止删除验证截图与目录外文件）
             if keyword_data.get('type') == 'image' and keyword_data.get('image_url'):
-                image_manager.delete_image(keyword_data['image_url'])
+                image_manager.delete_image(
+                    keyword_data['image_url'],
+                    allow_verification_screenshots=False,
+                )
 
             log_with_user('info', f"删除关键词成功: {cid}, 索引: {index}, 关键词: {keyword_data.get('keyword')}", current_user)
 
@@ -10677,13 +10682,18 @@ def create_card(card_data: dict, current_user: Dict[str, Any] = Depends(require_
                     detail="外部授权 API Token 缺少所需权限: delivery:write",
                 )
 
+        incoming_image_url = card_data.get('image_url')
+        if incoming_image_url is not None and str(incoming_image_url).strip():
+            if not image_manager.is_valid_user_image_reference(str(incoming_image_url).strip(), allow_remote_http=True):
+                raise HTTPException(status_code=400, detail="卡券图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
+
         card_id = db_manager.create_card(
             name=card_data.get('name'),
             card_type=card_data.get('type'),
             api_config=card_data.get('api_config'),
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
-            image_url=card_data.get('image_url'),
+            image_url=incoming_image_url,
             description=card_data.get('description'),
             enabled=card_data.get('enabled', True),
             delay_seconds=card_data.get('delay_seconds', 0),
@@ -10767,6 +10777,11 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
                     existing_card.get('api_config'),
                 )
 
+        incoming_image_url = card_data.get('image_url')
+        if incoming_image_url is not None and str(incoming_image_url).strip():
+            if not image_manager.is_valid_user_image_reference(str(incoming_image_url).strip(), allow_remote_http=True):
+                raise HTTPException(status_code=400, detail="卡券图片URL非法，仅支持已上传目录内的图片或HTTP(S)链接")
+
         success = db_manager.update_card(
             card_id=card_id,
             name=card_data.get('name'),
@@ -10774,7 +10789,7 @@ def update_card(card_id: int, card_data: dict, current_user: Dict[str, Any] = De
             api_config=incoming_api_config,
             text_content=card_data.get('text_content'),
             data_content=card_data.get('data_content'),
-            image_url=card_data.get('image_url'),
+            image_url=incoming_image_url,
             description=card_data.get('description'),
             enabled=card_data.get('enabled', True),
             delay_seconds=card_data.get('delay_seconds'),

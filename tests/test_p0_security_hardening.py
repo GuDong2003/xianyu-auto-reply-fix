@@ -1,8 +1,13 @@
 """P0 安全加固回归测试（容器/VNC/Cookie隔离/路径围栏/IDOR/XSS/敏感日志）。"""
 
+import asyncio
+import os
 from pathlib import Path
 import subprocess
 import unittest
+from unittest import mock
+
+import aiohttp
 
 
 class ContainerSecurityConfigTests(unittest.TestCase):
@@ -39,6 +44,93 @@ class ContainerSecurityConfigTests(unittest.TestCase):
             self.assertNotIn('- "6080:6080"', active_lines, f"{filename} 不应默认公网暴露 6080")
             self.assertNotIn("- .:/app:rw", active_lines, f"{filename} 不应默认挂载整个宿主机源码目录")
             self.assertNotIn("default-secret-key", content, f"{filename} 不应残留无用默认密钥")
+
+
+class OutboundCookieIsolationTests(unittest.TestCase):
+    def test_outbound_ip_probe_and_api_reply_do_not_leak_xianyu_cookies(self):
+        import XianyuAutoAsync
+
+        created_sessions = []
+        recorded_requests = []
+
+        class _FakeResponse:
+            def __init__(self, payload, status=200):
+                self.status = status
+                self._payload = payload
+
+            async def json(self, content_type=None):
+                return self._payload
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+        class _FakeClientSession:
+            def __init__(self, **kwargs):
+                self.init_kwargs = kwargs
+                created_sessions.append(self)
+
+            async def __aenter__(self):
+                return self
+
+            async def __aexit__(self, exc_type, exc, tb):
+                return False
+
+            def get(self, url, **kwargs):
+                recorded_requests.append(("GET", url, kwargs))
+                return _FakeResponse({"ip": "203.0.113.10"}, status=200)
+
+            def post(self, url, **kwargs):
+                recorded_requests.append(("POST", url, kwargs))
+                return _FakeResponse(
+                    {"code": 200, "data": {"send_msg": "你好 {send_user_name} {raw_brace}"}},
+                    status=200,
+                )
+
+        live = XianyuAutoAsync.XianyuLive.__new__(XianyuAutoAsync.XianyuLive)
+        live.cookie_id = "acc_isolation_1"
+        live.cookies_str = "cookie2=secret_cookie2; _m_h5_tk=secret_tk_123"
+        live.proxy_config = {"proxy_type": "http", "proxy_host": "127.0.0.1", "proxy_port": 7890}
+        live._http_proxy_url = "http://127.0.0.1:7890"
+        live._safe_str = lambda err: str(err)
+        live.session = mock.MagicMock()
+        live.session.get.side_effect = AssertionError("禁止复用携带闲鱼 Cookie 的主 Session")
+        live.session.post.side_effect = AssertionError("禁止复用携带闲鱼 Cookie 的主 Session")
+
+        with mock.patch.object(XianyuAutoAsync.aiohttp, "ClientSession", _FakeClientSession):
+            ip_value = asyncio.run(live._probe_token_request_outbound_ip())
+            self.assertEqual(ip_value, "203.0.113.10")
+
+            with mock.patch.dict(
+                XianyuAutoAsync.AUTO_REPLY,
+                {"api": {"url": "https://third-party.example.invalid/reply", "timeout": 5}},
+                clear=False,
+            ):
+                reply = asyncio.run(
+                    live.get_api_reply(
+                        "2026-12-30",
+                        "https://www.goofish.com/u/1",
+                        "u1",
+                        "Alice",
+                        "item1",
+                        "hi",
+                        "chat1",
+                    )
+                )
+            self.assertEqual(reply, "你好 Alice {raw_brace}")
+
+        self.assertEqual(len(created_sessions), 2)
+        for sess in created_sessions:
+            self.assertIsInstance(sess.init_kwargs.get("cookie_jar"), aiohttp.DummyCookieJar)
+            self.assertNotIn("headers", sess.init_kwargs)
+
+        self.assertEqual(recorded_requests[0][0], "GET")
+        self.assertEqual(recorded_requests[0][2].get("proxy"), "http://127.0.0.1:7890")
+        self.assertEqual(recorded_requests[1][0], "POST")
+        # 外部回复 URL 不得收到内部令牌和闲鱼 Cookie
+        self.assertIsNone(recorded_requests[1][2].get("headers"))
 
 
 if __name__ == "__main__":

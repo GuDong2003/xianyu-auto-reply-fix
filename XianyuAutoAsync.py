@@ -8458,6 +8458,46 @@ class XianyuLive:
             logger.error(f"【{self.cookie_id}】检查是否需要滑块验证时出错: {self._safe_str(e)}")
             return False
 
+    def _create_isolated_http_session(
+        self,
+        *,
+        timeout: aiohttp.ClientTimeout,
+        use_account_proxy: bool = False,
+    ):
+        """创建不携带闲鱼 Cookie 与站点请求头的隔离 aiohttp Session。"""
+        connector = None
+        request_kwargs: Dict[str, Any] = {}
+        proxy_config = getattr(self, 'proxy_config', None) or {}
+        if use_account_proxy and proxy_config:
+            proxy_url = self._get_proxy_url() if hasattr(self, '_get_proxy_url') else None
+            proxy_type = str(proxy_config.get('proxy_type') or 'none').strip().lower()
+            if proxy_url and proxy_type == 'socks5':
+                try:
+                    from aiohttp_socks import ProxyConnector, ProxyType
+                    connector = ProxyConnector(
+                        proxy_type=ProxyType.SOCKS5,
+                        host=proxy_config.get('proxy_host'),
+                        port=proxy_config.get('proxy_port'),
+                        username=proxy_config.get('proxy_user') or None,
+                        password=proxy_config.get('proxy_pass') or None,
+                        rdns=True,
+                    )
+                except ImportError:
+                    logger.error(f"【{self.cookie_id}】SOCKS5代理需要安装 aiohttp-socks: pip install aiohttp-socks")
+            elif proxy_url and proxy_type in {'http', 'https'}:
+                request_kwargs['proxy'] = proxy_url
+            elif getattr(self, '_http_proxy_url', None):
+                request_kwargs['proxy'] = self._http_proxy_url
+        elif use_account_proxy and getattr(self, '_http_proxy_url', None):
+            request_kwargs['proxy'] = self._http_proxy_url
+
+        session = aiohttp.ClientSession(
+            timeout=timeout,
+            connector=connector,
+            cookie_jar=aiohttp.DummyCookieJar(),
+        )
+        return session, request_kwargs
+
     async def _probe_token_request_outbound_ip(self) -> Optional[str]:
         """探测当前 Token HTTP 链路的出口 IP；失败时放行，不阻断原流程。"""
         probe_url = os.environ.get(
@@ -8467,23 +8507,22 @@ class XianyuLive:
         if not probe_url:
             return None
         try:
-            if not self.session:
-                await self.create_session()
-            request_kwargs = {}
-            if getattr(self, '_http_proxy_url', None):
-                request_kwargs['proxy'] = self._http_proxy_url
-            async with self.session.get(
-                probe_url,
+            probe_session, request_kwargs = self._create_isolated_http_session(
                 timeout=aiohttp.ClientTimeout(total=5),
-                **request_kwargs,
-            ) as response:
-                if response.status != 200:
-                    return None
-                payload = await response.json(content_type=None)
-                ip_value = str((payload or {}).get('ip') or '').strip()
-                if ip_value:
-                    logger.info(f"【{self.cookie_id}】验证前已记录 Token 链路出口 IP 指纹")
-                    return ip_value
+                use_account_proxy=True,
+            )
+            async with probe_session:
+                async with probe_session.get(
+                    probe_url,
+                    **request_kwargs,
+                ) as response:
+                    if response.status != 200:
+                        return None
+                    payload = await response.json(content_type=None)
+                    ip_value = str((payload or {}).get('ip') or '').strip()
+                    if ip_value:
+                        logger.info(f"【{self.cookie_id}】验证前已记录 Token 链路出口 IP 指纹")
+                        return ip_value
         except Exception as probe_error:
             logger.debug(f"【{self.cookie_id}】Token 链路出口 IP 探测失败，按兼容模式继续: {probe_error}")
         return None
@@ -17294,11 +17333,8 @@ class XianyuLive:
         return {}
 
     async def get_api_reply(self, msg_time, user_url, send_user_id, send_user_name, item_id, send_message, chat_id):
-        """调用API获取回复消息"""
+        """调用API获取回复消息（使用隔离 Session，禁止向外部回复接口携带闲鱼 Cookie）"""
         try:
-            if not self.session:
-                await self.create_session()
-
             api_config = AUTO_REPLY.get('api', {})
             timeout = aiohttp.ClientTimeout(total=api_config.get('timeout', 10))
 
@@ -17324,30 +17360,40 @@ class XianyuLive:
             if is_loopback_url(target_url):
                 request_headers[INTERNAL_REPLY_TOKEN_HEADER] = get_internal_reply_token()
 
-            async with self.session.post(
-                target_url,
-                json=payload,
-                headers=request_headers or None,
-                timeout=timeout
-            ) as response:
-                result = await response.json()
+            reply_session, _ = self._create_isolated_http_session(
+                timeout=timeout,
+                use_account_proxy=False,
+            )
+            async with reply_session:
+                async with reply_session.post(
+                    target_url,
+                    json=payload,
+                    headers=request_headers or None,
+                    timeout=timeout
+                ) as response:
+                    result = await response.json()
 
-                # 将code转换为字符串进行比较，或者直接用数字比较
-                if str(result.get('code')) == '200' or result.get('code') == 200:
-                    send_msg = result.get('data', {}).get('send_msg')
-                    if send_msg:
-                        # 格式化消息中的占位符
-                        return send_msg.format(
-                            send_user_id=payload['send_user_id'],
-                            send_user_name=payload['send_user_name'],
-                            send_message=payload['send_message']
-                        )
+                    # 将code转换为字符串进行比较，或者直接用数字比较
+                    if str(result.get('code')) == '200' or result.get('code') == 200:
+                        send_msg = result.get('data', {}).get('send_msg')
+                        if send_msg:
+                            # 单遍安全替换占位符，避免 .format() 触发格式串属性访问或花括号异常
+                            replacements = {
+                                'send_user_id': str(payload['send_user_id'] or ''),
+                                'send_user_name': str(payload['send_user_name'] or ''),
+                                'send_message': str(payload['send_message'] or ''),
+                            }
+                            return re.sub(
+                                r'\{(send_user_id|send_user_name|send_message)\}',
+                                lambda m: replacements[m.group(1)],
+                                str(send_msg),
+                            )
+                        else:
+                            logger.warning("API返回成功但无回复消息")
+                            return None
                     else:
-                        logger.warning("API返回成功但无回复消息")
+                        logger.warning(f"API返回错误: {result.get('msg', '未知错误')}")
                         return None
-                else:
-                    logger.warning(f"API返回错误: {result.get('msg', '未知错误')}")
-                    return None
 
         except asyncio.TimeoutError:
             logger.error("API调用超时")

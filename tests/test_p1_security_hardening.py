@@ -254,5 +254,328 @@ class AuthCaptchaAndSessionHardeningTests(unittest.TestCase):
         )
 
 
+class OutboundSSRFAndPlaceholderHardeningTests(unittest.TestCase):
+    """验证第 2.3 步：统一出站 SSRF 防护、单轮占位符防二次展开与远程滑块接口加固。"""
+
+    def test_outbound_guard_blocks_internal_loopback_metadata_and_obfuscated_ips(self):
+        from utils.outbound_guard import (
+            OutboundURLBlockedError,
+            SLIDER_ALLOWED_DOMAINS,
+            validate_outbound_host,
+            validate_outbound_url,
+        )
+
+        blocked_urls = [
+            "http://127.0.0.1:8090/health",
+            "http://localhost:8090/health",
+            "http://[::1]:8090/health",
+            "http://[::ffff:127.0.0.1]:8090/health",
+            "http://0.0.0.0:8090/",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://10.0.0.1/internal",
+            "http://172.16.0.1/internal",
+            "http://192.168.1.1/admin",
+            "http://100.64.0.1/cgnat",
+            "http://198.18.5.240/direct-fake-ip",
+            "http://2130706433/",
+            "http://0x7f000001/",
+            "http://127.1/",
+            "http://metadata.google.internal/computeMetadata/v1/",
+            "http://redis:6379/",
+            "http://service.local/api",
+            "file:///etc/passwd",
+            "gopher://127.0.0.1:6379/_INFO",
+            "https://api.example.com/path\r\nX-Injected: 1",
+        ]
+        with mock.patch.dict(os.environ, {"ALLOW_INTERNAL_OUTBOUND_HOSTS": ""}, clear=False):
+            for bad_url in blocked_urls:
+                with self.subTest(url=bad_url):
+                    with self.assertRaises(OutboundURLBlockedError):
+                        validate_outbound_url(bad_url)
+
+            # DNS 解析返回内网/回环 IP 时也必须拦截
+            with mock.patch(
+                "utils.outbound_guard.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("169.254.169.254", 80))],
+            ):
+                with self.assertRaises(OutboundURLBlockedError):
+                    validate_outbound_url("https://rebind.example.com/hook")
+
+            # 公网解析结果与代理 TUN Fake-IP（198.18.0.0/15）允许通过
+            with mock.patch(
+                "utils.outbound_guard.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("93.184.216.34", 443))],
+            ):
+                self.assertEqual(
+                    validate_outbound_url("https://api.example.com/v1/chat"),
+                    "https://api.example.com/v1/chat",
+                )
+            with mock.patch(
+                "utils.outbound_guard.socket.getaddrinfo",
+                return_value=[(2, 1, 6, "", ("198.18.5.240", 443))],
+            ):
+                self.assertEqual(
+                    validate_outbound_url("https://openrouter.ai/api/v1/chat/completions"),
+                    "https://openrouter.ai/api/v1/chat/completions",
+                )
+
+            # 域名白名单严格生效（不受内网白名单绕过）
+            with self.assertRaises(OutboundURLBlockedError):
+                validate_outbound_url(
+                    "https://evil.example.com/punish",
+                    allowed_domains=SLIDER_ALLOWED_DOMAINS,
+                )
+
+            # SMTP 主机校验同样拦截回环/元数据地址
+            with self.assertRaises(OutboundURLBlockedError):
+                validate_outbound_host("127.0.0.1", 25)
+
+        # 显式 ALLOW_INTERNAL_OUTBOUND_HOSTS 按主机/端口/CIDR 精确放行
+        with mock.patch.dict(
+            os.environ,
+            {"ALLOW_INTERNAL_OUTBOUND_HOSTS": "127.0.0.1:11434,10.20.0.0/16"},
+            clear=False,
+        ):
+            self.assertEqual(
+                validate_outbound_url("http://127.0.0.1:11434/v1/models"),
+                "http://127.0.0.1:11434/v1/models",
+            )
+            with self.assertRaises(OutboundURLBlockedError):
+                validate_outbound_url("http://127.0.0.1:8090/admin")
+            self.assertEqual(
+                validate_outbound_url("http://10.20.1.5:8080/hook"),
+                "http://10.20.1.5:8080/hook",
+            )
+            with self.assertRaises(OutboundURLBlockedError):
+                validate_outbound_url("http://10.21.1.5:8080/hook")
+
+    def test_single_pass_placeholder_blocks_second_order_delivery_token_leak(self):
+        from utils.external_delivery import render_controlled_placeholders
+        from utils.notification_dispatcher import format_notification_template
+
+        mapping = {
+            "buyer_id": "{delivery_token}",
+            "spec_value": "prefix-{delivery_token}-suffix",
+            "order_id": "ORD-1001",
+            "delivery_token": "SECRET_ONE_TIME_TOKEN_999",
+        }
+        rendered, replaced = render_controlled_placeholders(
+            {
+                "buyer": "{buyer_id}",
+                "spec": "{spec_value}",
+                "order": "{order_id}",
+            },
+            mapping,
+        )
+        self.assertEqual(rendered["buyer"], "{delivery_token}")
+        self.assertEqual(rendered["spec"], "prefix-{delivery_token}-suffix")
+        self.assertEqual(rendered["order"], "ORD-1001")
+        self.assertNotIn("SECRET_ONE_TIME_TOKEN_999", str(rendered))
+        self.assertNotIn("delivery_token", replaced)
+
+        # 显式模板中出现 {delivery_token} 时仍可正常替换
+        header_rendered, header_keys = render_controlled_placeholders(
+            {"Authorization": "Bearer {delivery_token}"},
+            mapping,
+        )
+        self.assertEqual(header_rendered["Authorization"], "Bearer SECRET_ONE_TIME_TOKEN_999")
+        self.assertEqual(header_keys, ["delivery_token"])
+
+        # 通知模板同样单轮替换，买家消息中的 {account_id} 不得二次展开
+        notif = format_notification_template(
+            "消息: {message} | 账号: {account_id}",
+            message="测试 {account_id} 注入",
+            account_id="real_acc_777",
+        )
+        self.assertEqual(notif, "消息: 测试 {account_id} 注入 | 账号: real_acc_777")
+
+    def test_ai_engine_and_notification_dispatcher_and_api_card_block_ssrf(self):
+        import asyncio
+        import ai_reply_engine
+        from utils.notification_dispatcher import send_channel_notification
+
+        engine = ai_reply_engine.AIReplyEngine()
+
+        with mock.patch.dict(os.environ, {"ALLOW_INTERNAL_OUTBOUND_HOSTS": ""}, clear=False):
+            # AI 引擎阻断云元数据与宿主机其他端口
+            with mock.patch("ai_reply_engine.requests.post") as post_mock:
+                with self.assertRaises(ai_reply_engine.AIReplyGenerationError):
+                    engine._post_json(
+                        "OpenAI API",
+                        "http://169.254.169.254/latest/meta-data/",
+                        {},
+                        {},
+                        {"api_type": "openai"},
+                    )
+                with self.assertRaises(ai_reply_engine.AIReplyGenerationError):
+                    engine._post_json(
+                        "Ollama API",
+                        "http://127.0.0.1:8090/health",
+                        {},
+                        {},
+                        {"api_type": "ollama"},
+                    )
+                post_mock.assert_not_called()
+
+            # Gemini model_name 与 DashScope app_id 路径注入拦截
+            with mock.patch("ai_reply_engine.requests.post") as post_mock:
+                with self.assertRaises(ai_reply_engine.AIReplyGenerationError):
+                    engine._call_gemini_api(
+                        {"api_key": "k", "model_name": "../../admin?x=1"},
+                        [{"role": "user", "content": "hi"}],
+                    )
+                with self.assertRaises(ai_reply_engine.AIReplyGenerationError):
+                    engine._call_dashscope_api(
+                        {"api_key": "k", "base_url": "https://dashscope.aliyuncs.com/api/v1/apps/bad?x=1/completion"},
+                        [{"role": "user", "content": "hi"}],
+                    )
+                post_mock.assert_not_called()
+
+            # 通知分发器对内网 Webhook / Bark / Feishu / SMTP / 非法 Telegram token 均拦截
+            async def _check_notifications():
+                with mock.patch("utils.notification_dispatcher.aiohttp.ClientSession") as sess_mock:
+                    self.assertFalse(
+                        await send_channel_notification(
+                            "webhook",
+                            {"webhook_url": "http://169.254.169.254/latest/meta-data/"},
+                            "hello",
+                        )
+                    )
+                    self.assertFalse(
+                        await send_channel_notification(
+                            "feishu",
+                            {"webhook_url": "http://127.0.0.1:8090/hook"},
+                            "hello",
+                        )
+                    )
+                    self.assertFalse(
+                        await send_channel_notification(
+                            "bark",
+                            {"server_url": "http://10.0.0.1:8080", "device_key": "dev"},
+                            "hello",
+                        )
+                    )
+                    self.assertFalse(
+                        await send_channel_notification(
+                            "telegram",
+                            {"bot_token": "../../evil@127.0.0.1", "chat_id": "1"},
+                            "hello",
+                        )
+                    )
+                    sess_mock.assert_not_called()
+
+                self.assertFalse(
+                    await send_channel_notification(
+                        "email",
+                        {
+                            "smtp_server": "127.0.0.1",
+                            "smtp_port": 25,
+                            "email_user": "a@example.com",
+                            "email_password": "secret",
+                            "recipient_email": "b@example.com",
+                        },
+                        "hello",
+                    )
+                )
+
+            asyncio.run(_check_notifications())
+
+            # API 卡券外发同样拦截 SSRF 并返回 API_URL_BLOCKED
+            import XianyuAutoAsync
+
+            live = object.__new__(XianyuAutoAsync.XianyuLive)
+            live.cookie_id = "acc_ssrf"
+            with mock.patch("aiohttp.ClientSession") as card_sess_mock:
+                res = asyncio.run(
+                    live._fetch_api_card_result(
+                        {
+                            "id": 99,
+                            "card_name": "ssrf-card",
+                            "api_config": {
+                                "url": "http://169.254.169.254/latest/meta-data/",
+                                "method": "GET",
+                            },
+                        }
+                    )
+                )
+                self.assertEqual(res.get("outcome"), "failed")
+                self.assertEqual(res.get("error_code"), "API_URL_BLOCKED")
+                card_sess_mock.assert_not_called()
+
+    def test_remote_slider_solve_hardening(self):
+        import asyncio
+        from types import SimpleNamespace
+        import api_captcha_remote
+
+        req_bad_host = api_captcha_remote.SliderSolveRequest(
+            secret_key="slider-secret",
+            url="http://169.254.169.254/latest/meta-data/",
+            account_id="acc1",
+        )
+        req_evil_domain = api_captcha_remote.SliderSolveRequest(
+            secret_key="slider-secret",
+            url="https://evil.example.com/punish",
+            account_id="acc1",
+        )
+        req_bad_acc = api_captcha_remote.SliderSolveRequest(
+            secret_key="slider-secret",
+            url="https://www.goofish.com/punish",
+            account_id="../../etc/passwd",
+        )
+        req_valid = api_captcha_remote.SliderSolveRequest(
+            secret_key="slider-secret",
+            url="https://www.goofish.com/punish",
+            account_id="acc_ok_1",
+            show_browser=True,
+        )
+
+        with mock.patch.dict(
+            os.environ,
+            {
+                "XY_SLIDER_REMOTE_SECRET": "slider-secret",
+                "XY_SLIDER_REMOTE_ALLOW_HEADFUL": "",
+                "ALLOW_INTERNAL_OUTBOUND_HOSTS": "",
+            },
+            clear=False,
+        ), mock.patch(
+            "utils.outbound_guard.socket.getaddrinfo",
+            return_value=[(2, 1, 6, "", ("47.246.23.1", 443))],
+        ):
+            r1 = asyncio.run(api_captcha_remote.slider_solve(req_bad_host))
+            self.assertFalse(r1["success"])
+            r2 = asyncio.run(api_captcha_remote.slider_solve(req_evil_domain))
+            self.assertFalse(r2["success"])
+            r3 = asyncio.run(api_captcha_remote.slider_solve(req_bad_acc))
+            self.assertFalse(r3["success"])
+            self.assertIn("account_id", r3["message"])
+
+            # show_browser=True 在未显式允许时仍强制 headless=True，且异常不回传内部细节
+            captured_headless = []
+
+            class _FakeSlider:
+                def __init__(self, user_id, enable_learning=True, headless=True):
+                    captured_headless.append(headless)
+
+            async def _fake_run(*args, **kwargs):
+                return SimpleNamespace(success=True, message="ok", engine="playwright", cookies={"a": "1"}, x5_cookies={})
+
+            async def _boom_run(*args, **kwargs):
+                raise RuntimeError("INTERNAL_SECRET_TRACEBACK_999")
+
+            with mock.patch("utils.xianyu_slider_stealth.XianyuSliderStealth", _FakeSlider), mock.patch(
+                "utils.slider_orchestrator.run_slider_async_with_fallback", _fake_run
+            ):
+                r4 = asyncio.run(api_captcha_remote.slider_solve(req_valid))
+                self.assertTrue(r4["success"])
+                self.assertEqual(captured_headless, [True])
+
+            with mock.patch("utils.xianyu_slider_stealth.XianyuSliderStealth", _FakeSlider), mock.patch(
+                "utils.slider_orchestrator.run_slider_async_with_fallback", _boom_run
+            ):
+                r5 = asyncio.run(api_captcha_remote.slider_solve(req_valid))
+                self.assertFalse(r5["success"])
+                self.assertNotIn("INTERNAL_SECRET_TRACEBACK_999", r5["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

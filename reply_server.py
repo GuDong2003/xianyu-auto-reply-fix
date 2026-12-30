@@ -9067,10 +9067,11 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
             }
         }
 
-        # 格式化模板
-        template = data.template
-        for key, value in test_data.get(data.template_type, {}).items():
-            template = template.replace(f'{{{key}}}', str(value))
+        # 格式化模板（单轮替换，防止二次展开）
+        from utils.notification_dispatcher import format_notification_template
+        from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+
+        template = format_notification_template(data.template, **test_data.get(data.template_type, {}))
 
         # 发送测试通知到所有已启用的渠道
         success_channels = []
@@ -9092,6 +9093,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                     secret = config_data.get('secret', '')
                     logger.info(f"飞书渠道测试: has_webhook={bool(webhook_url)}, has_secret={bool(secret)}")
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         import hmac
                         import hashlib
                         import base64
@@ -9125,7 +9127,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         logger.info(f"发送飞书测试通知: channel={channel_name}, signed={bool(sign)}")
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 resp_text = await resp.text()
                                 logger.info(f"飞书响应: status={resp.status}, body={resp_text}")
                                 if resp.status == 200:
@@ -9145,6 +9147,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                 elif channel_type == 'dingtalk' or channel_type == 'ding_talk':
                     webhook_url = config_data.get('webhook_url', '')
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         payload = {
                             "msgtype": "text",
                             "text": {
@@ -9153,7 +9156,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 resp_text = await resp.text()
                                 logger.info(f"钉钉响应: status={resp.status}, body={resp_text}")
                                 if resp.status == 200:
@@ -9162,24 +9165,29 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                                     failed_channels.append(f"{channel_name} (HTTP {resp.status})")
 
                 elif channel_type == 'bark':
-                    server_url = config_data.get('server_url', 'https://api.day.app')
-                    device_key = config_data.get('device_key', '')
+                    server_url = str(config_data.get('server_url', 'https://api.day.app') or 'https://api.day.app').rstrip('/')
+                    device_key = str(config_data.get('device_key', '') or '').strip()
                     if device_key:
                         import urllib.parse
-                        encoded_template = urllib.parse.quote(template)
-                        url = f"{server_url}/{device_key}/测试通知/{encoded_template}"
+                        encoded_key = urllib.parse.quote(device_key, safe='')
+                        encoded_template = urllib.parse.quote(template, safe='')
+                        url = f"{server_url}/{encoded_key}/测试通知/{encoded_template}"
+                        validate_outbound_url(url)
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.get(url) as resp:
+                            async with session.get(url, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
                                     failed_channels.append(f"{channel_name} (HTTP {resp.status})")
 
                 elif channel_type == 'telegram':
-                    bot_token = config_data.get('bot_token', '')
+                    bot_token = str(config_data.get('bot_token', '') or '').strip()
                     chat_id = config_data.get('chat_id', '')
                     if bot_token and chat_id:
+                        if not re.fullmatch(r'[A-Za-z0-9:_-]{3,128}', bot_token):
+                            failed_channels.append(f"{channel_name} (Bot Token 格式非法)")
+                            continue
                         url = f"https://api.telegram.org/bot{bot_token}/sendMessage"
                         payload = {
                             "chat_id": chat_id,
@@ -9187,7 +9195,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(url, json=payload) as resp:
+                            async with session.post(url, json=payload, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
@@ -9196,6 +9204,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                 elif channel_type == 'webhook':
                     webhook_url = config_data.get('webhook_url', '')
                     if webhook_url:
+                        validate_outbound_url(webhook_url)
                         payload = {
                             "title": "测试通知",
                             "content": template,
@@ -9203,7 +9212,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         }
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
-                            async with session.post(webhook_url, json=payload) as resp:
+                            async with session.post(webhook_url, json=payload, allow_redirects=False) as resp:
                                 if resp.status == 200:
                                     success_channels.append(channel_name)
                                 else:
@@ -9214,6 +9223,10 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
 
                 else:
                     failed_channels.append(f"{channel_name} (不支持的渠道类型)")
+
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"渠道 {channel_name} 测试通知地址被安全策略拦截: {sec_err}")
+                failed_channels.append(f"{channel_name} (安全拦截: {sec_err})")
 
             except Exception as e:
                 logger.error(f"渠道 {channel_name} 发送失败: {e}")

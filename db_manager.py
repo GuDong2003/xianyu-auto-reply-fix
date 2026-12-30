@@ -5342,6 +5342,13 @@ Cookie数量: {cookie_count}
             import smtplib
             from email.mime.text import MIMEText
             from email.mime.multipart import MIMEMultipart
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_host
+
+            try:
+                validate_outbound_host(smtp_server, int(smtp_port))
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"SMTP 服务器地址被安全策略拦截: {sec_err}")
+                return False
 
             msg = MIMEMultipart()
             msg['Subject'] = subject
@@ -5382,6 +5389,12 @@ Cookie数量: {cookie_count}
             if not api_url:
                 logger.warning(f"未配置 verification_email_api_url，无法通过 API 渠道发送验证码邮件: {email}")
                 return False
+            from utils.outbound_guard import OutboundURLBlockedError, validate_outbound_url
+            try:
+                validate_outbound_url(api_url)
+            except OutboundURLBlockedError as sec_err:
+                logger.warning(f"验证码邮件 API 地址被安全策略拦截: {sec_err}")
+                return False
             params = {
                 'subject': subject,
                 'receiveUser': email,
@@ -5391,7 +5404,7 @@ Cookie数量: {cookie_count}
             async with aiohttp.ClientSession() as session:
                 try:
                     logger.info(f"使用API发送验证码邮件: {email}")
-                    async with session.get(api_url, params=params, timeout=15) as response:
+                    async with session.get(api_url, params=params, timeout=15, allow_redirects=False) as response:
                         response_text = await response.text()
                         logger.info(f"邮件API响应: {response.status}")
 

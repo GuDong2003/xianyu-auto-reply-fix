@@ -221,6 +221,7 @@ class ExternalDeliveryControlTests(unittest.TestCase):
                 'DB_PATH': str(cls._temp_dir / 'external-delivery-init.db'),
                 'SECRET_ENCRYPTION_KEY': Fernet.generate_key().decode('ascii'),
                 'SQL_LOG_ENABLED': 'false',
+                'ALLOW_INTERNAL_OUTBOUND_HOSTS': '127.0.0.1',
             },
             clear=False,
         ))

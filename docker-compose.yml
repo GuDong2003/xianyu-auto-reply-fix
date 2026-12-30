@@ -24,8 +24,9 @@ services:
     entrypoint: ["/bin/bash", "-c", "dos2unix /app/entrypoint.sh 2>/dev/null || true; bash /app/entrypoint.sh"]
     ports:
       - "9000:8090"
-      - "5900:5900"    # VNC 端口（可选，用于远程查看浏览器）
-      - "6080:6080"    # noVNC Web 端口（浏览器手动接管）
+      # 仅在本地受控排障时按需开启，并务必配置 VNC_PASSWORD，且建议绑定到 127.0.0.1 避免公网裸奔：
+      # - "127.0.0.1:5900:5900"    # VNC 端口（可选）
+      # - "127.0.0.1:6080:6080"    # noVNC Web 端口（可选）
     volumes:
       # 数据持久化
       - ./data:/app/data:rw
@@ -35,14 +36,15 @@ services:
       # - ./custom_config.yml:/app/global_config.yml:ro
       # 可选：备份目录
       - ./backups:/app/backups:rw
-      # 开发模式：挂载源代码（修改代码后只需重启容器）
-      - .:/app:rw
+      # 仅本地开发热更新代码时按需取消注释，生产部署切勿将整个宿主机目录挂载到 /app：
+      # - .:/app:rw
     environment:
       # 启用虚拟显示（有头模式）
-      - USE_XVFB=true           # 启用 Xvfb 虚拟显示
-      - ENABLE_HEADFUL=true     # 启用有头模式
-      - ENABLE_VNC=true         # 启用 VNC 服务器（可选）
-      - DISPLAY=:99             # 虚拟显示编号
+      - USE_XVFB=${USE_XVFB:-true}            # 启用 Xvfb 虚拟显示
+      - ENABLE_HEADFUL=${ENABLE_HEADFUL:-true} # 启用有头模式
+      - ENABLE_VNC=${ENABLE_VNC:-false}       # 默认关闭 VNC；开启时必须同时设置 VNC_PASSWORD
+      # - VNC_PASSWORD=${VNC_PASSWORD:-}      # 开启 VNC 时的访问密码（不能为空）
+      - DISPLAY=${DISPLAY:-:99}               # 虚拟显示编号
       
       - PYTHONUNBUFFERED=${PYTHONUNBUFFERED:-1}
       - PYTHONDONTWRITEBYTECODE=${PYTHONDONTWRITEBYTECODE:-1}
@@ -57,7 +59,8 @@ services:
       - ADMIN_USERNAME=${ADMIN_USERNAME:-admin}
       # 首次初始化管理员密码（留空时将在首次启动自动生成随机强密码并输出到容器日志 docker logs）
       - ADMIN_PASSWORD=${ADMIN_PASSWORD:-}
-      - JWT_SECRET_KEY=${JWT_SECRET_KEY:-default-secret-key}
+      # 可选：外部注入数据库敏感字段加密密钥（Fernet Key），未设置时将自动生成并持久化在 data 目录
+      # - SECRET_ENCRYPTION_KEY=${SECRET_ENCRYPTION_KEY:-}
       - SESSION_TIMEOUT=${SESSION_TIMEOUT:-3600}
       # 多用户系统配置
       - MULTIUSER_ENABLED=${MULTIUSER_ENABLED:-true}

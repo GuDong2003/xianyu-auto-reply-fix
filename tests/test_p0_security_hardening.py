@@ -202,5 +202,219 @@ class ImagePathConfinementTests(unittest.TestCase):
             self.assertFalse(inside_verify.exists())
 
 
+class MultiTenantAccessControlTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.resources = ExitStack()
+        cls.addClassCleanup(cls.resources.close)
+        cls.repo_root = Path(__file__).resolve().parents[1]
+        cache_tmp = cls.repo_root / ".agent-cache" / "test"
+        cache_tmp.mkdir(parents=True, exist_ok=True)
+        cls.temp_dir = cls.resources.enter_context(tempfile.TemporaryDirectory(dir=str(cache_tmp)))
+        cls.resources.enter_context(mock.patch.object(sys, "path", [str(cls.repo_root), *sys.path]))
+        cls.resources.enter_context(chdir(cls.temp_dir))
+        cls.resources.enter_context(mock.patch.dict(os.environ, {
+            "DB_PATH": str(Path(cls.temp_dir) / "p0-acl-base.db"),
+            "SECRET_ENCRYPTION_KEY": Fernet.generate_key().decode(),
+            "ADMIN_PASSWORD": "P0TestAdmin!2026",
+            "SQL_LOG_ENABLED": "false",
+        }))
+        cls.resources.enter_context(mock.patch.object(logger, "_log"))
+        cls.resources.enter_context(mock.patch("file_log_collector.setup_file_logging"))
+        cls.resources.enter_context(mock.patch("utils.node_runtime.configure_playwright_node"))
+
+        cls.db_module = importlib.import_module("db_manager")
+        cls.server = importlib.import_module("reply_server")
+
+    def setUp(self):
+        self.db_path = str(Path(self.temp_dir) / f"case-{secrets.token_hex(6)}.db")
+        self.db = self.db_module.DBManager(self.db_path)
+        self.addCleanup(self.db.close)
+        self.enterContext(mock.patch.object(self.db_module, "db_manager", self.db))
+        self.enterContext(mock.patch.object(self.server, "db_manager", self.db))
+
+        self.client = TestClient(self.server.app)
+        self.addCleanup(self.client.close)
+
+        self.admin_user = self.db.get_user_by_username("admin")
+        self.assertTrue(self.db.create_user("alice_p0", "alice_p0@example.invalid", "AlicePass!123"))
+        self.assertTrue(self.db.create_user("bob_p0", "bob_p0@example.invalid", "BobPass!123"))
+        self.alice = self.db.get_user_by_username("alice_p0")
+        self.bob = self.db.get_user_by_username("bob_p0")
+
+        self.admin_token = secrets.token_urlsafe(32)
+        self.alice_token = secrets.token_urlsafe(32)
+        self.bob_token = secrets.token_urlsafe(32)
+        sessions = {
+            self.admin_token: {"user_id": self.admin_user["id"], "username": "admin", "is_admin": True, "timestamp": time.time()},
+            self.alice_token: {"user_id": self.alice["id"], "username": "alice_p0", "is_admin": False, "timestamp": time.time()},
+            self.bob_token: {"user_id": self.bob["id"], "username": "bob_p0", "is_admin": False, "timestamp": time.time()},
+        }
+        self.enterContext(mock.patch.object(self.server, "SESSION_TOKENS", sessions))
+
+        self.db.save_cookie("alice_acc", "unb=1001; cookie2=alice_secret", user_id=self.alice["id"])
+        self.db.save_cookie("bob_acc", "unb=2002; cookie2=bob_secret", user_id=self.bob["id"])
+        self.db.save_item_basic_info("bob_acc", "item_bob_1", "Bob商品", "10.00")
+
+    def _hdr(self, token: str) -> dict:
+        return {"Authorization": f"Bearer {token}"}
+
+    def test_cross_tenant_login_refresh_qr_session_and_idor_endpoints_blocked(self):
+        from utils.qr_login import QRLoginSession, qr_login_manager
+
+        # 1) POST /qr-login/refresh-cookies 跨用户越权拦截
+        r = self.client.post(
+            "/qr-login/refresh-cookies",
+            headers=self._hdr(self.alice_token),
+            json={"cookie_id": "bob_acc", "qr_cookies": "cookie2=hijack"},
+        )
+        self.assertEqual(r.status_code, 403)
+
+        # 2) POST /password-login 默认 refresh_mode=False 跨用户覆盖拦截
+        r = self.client.post(
+            "/password-login",
+            headers=self._hdr(self.alice_token),
+            json={"account_id": "bob_acc", "account": "13800138000", "password": "pwd"},
+        )
+        self.assertEqual(r.status_code, 403)
+        # DB 层 update_cookie_account_info 传 user_id 时也拒绝跨用户覆盖
+        self.assertFalse(
+            self.db.update_cookie_account_info("bob_acc", cookie_value="cookie2=evil", user_id=self.alice["id"])
+        )
+        self.assertEqual(self.db.get_cookie_details("bob_acc")["value"], "unb=2002; cookie2=bob_secret")
+
+        # 3) GET /qr-login/check/{session_id} 归属校验 + 不泄露明文 cookies
+        sid = f"qr-{secrets.token_hex(8)}"
+        sess = QRLoginSession(sid, user_id=self.bob["id"])
+        sess.status = "success"
+        sess.unb = "2002"
+        sess.cookies = {"cookie2": "bob_qr_secret"}
+        qr_login_manager.sessions[sid] = sess
+        self.addCleanup(lambda: qr_login_manager.sessions.pop(sid, None))
+
+        # get_session_status 不得回传明文 cookies
+        status_payload = qr_login_manager.get_session_status(sid)
+        self.assertNotIn("cookies", status_payload)
+        self.assertEqual(status_payload["status"], "success")
+
+        # Alice 轮询 Bob 的扫码会话 -> 403
+        r = self.client.get(f"/qr-login/check/{sid}", headers=self._hdr(self.alice_token))
+        self.assertEqual(r.status_code, 403)
+
+        # 4) QR 冷却接口跨用户拦截
+        self.assertEqual(
+            self.client.post("/qr-login/reset-cooldown/bob_acc", headers=self._hdr(self.alice_token)).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/qr-login/cooldown-status/bob_acc", headers=self._hdr(self.alice_token)).status_code,
+            403,
+        )
+
+        # 5) 批量删除商品 & 多规格/多数量开关跨用户拦截
+        r = self.client.request(
+            "DELETE",
+            "/items/batch",
+            headers=self._hdr(self.alice_token),
+            json={"items": [{"cookie_id": "bob_acc", "item_id": "item_bob_1"}]},
+        )
+        self.assertEqual(r.status_code, 403)
+        self.assertEqual(
+            self.client.put(
+                "/items/bob_acc/item_bob_1/multi-spec",
+                headers=self._hdr(self.alice_token),
+                json={"is_multi_spec": True},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.put(
+                "/items/bob_acc/item_bob_1/multi-quantity-delivery",
+                headers=self._hdr(self.alice_token),
+                json={"multi_quantity_delivery": True},
+            ).status_code,
+            403,
+        )
+
+        # 6) 好评模板跨账号篡改/删除拦截（Alice 传自己的 cid 但传 Bob 的 template_id）
+        bob_tpl_id = self.db.add_comment_template("bob_acc", "Bob模板", "好评", is_active=True)
+        self.assertIsNotNone(bob_tpl_id)
+        fake_cm = mock.MagicMock()
+        with mock.patch.object(self.server.cookie_manager, "manager", fake_cm):
+            self.assertEqual(
+                self.client.put(
+                    f"/cookies/alice_acc/comment-templates/{bob_tpl_id}",
+                    headers=self._hdr(self.alice_token),
+                    json={"name": "篡改", "content": "恶意文案"},
+                ).status_code,
+                404,
+            )
+            self.assertEqual(
+                self.client.delete(
+                    f"/cookies/alice_acc/comment-templates/{bob_tpl_id}",
+                    headers=self._hdr(self.alice_token),
+                ).status_code,
+                404,
+            )
+            # Bob 自己的模板完好无损
+            bob_tpls = self.db.get_comment_templates("bob_acc")
+            self.assertEqual(len(bob_tpls), 1)
+            self.assertEqual(bob_tpls[0]["content"], "好评")
+
+        # 7) 定时擦亮任务跨用户创建拦截
+        self.assertEqual(
+            self.client.post(
+                "/scheduled-tasks",
+                headers=self._hdr(self.alice_token),
+                json={"account_id": "bob_acc", "run_hour": 9},
+            ).status_code,
+            403,
+        )
+
+        # 8) 全局通知模板修改/重置、系统重载缓存、调试接口收口至管理员
+        self.assertEqual(
+            self.client.put(
+                "/notification-templates/order",
+                headers=self._hdr(self.alice_token),
+                json={"template": "hacked"},
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post(
+                "/notification-templates/order/reset",
+                headers=self._hdr(self.alice_token),
+            ).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.post("/system/reload-cache", headers=self._hdr(self.alice_token)).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/debug/keywords-table-info", headers=self._hdr(self.alice_token)).status_code,
+            403,
+        )
+        self.assertEqual(
+            self.client.get("/debug/keywords-table-info", headers=self._hdr(self.admin_token)).status_code,
+            200,
+        )
+
+        # 9) 图片关键词批量接口拒绝路径穿越与验证截图
+        with mock.patch.object(self.server.cookie_manager, "manager", fake_cm):
+            bad_kw = self.client.post(
+                "/keywords/alice_acc/image-batch",
+                headers=self._hdr(self.alice_token),
+                json={"image_url": "../../data/xianyu_data.db", "keywords": ["k1"]},
+            )
+            self.assertEqual(bad_kw.status_code, 400)
+            bad_verify = self.client.post(
+                "/keywords/alice_acc/image-batch",
+                headers=self._hdr(self.alice_token),
+                json={"image_url": "/static/uploads/images/face_verify_bob_20261230.jpg", "keywords": ["k2"]},
+            )
+            self.assertEqual(bad_verify.status_code, 400)
+
+
 if __name__ == "__main__":
     unittest.main()

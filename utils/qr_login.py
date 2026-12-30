@@ -52,8 +52,9 @@ class NotLoginError(Exception):
 class QRLoginSession:
     """二维码登录会话"""
 
-    def __init__(self, session_id: str):
+    def __init__(self, session_id: str, user_id: Optional[int] = None):
         self.session_id = session_id
+        self.user_id = user_id
         self.status = 'waiting'  # waiting, scanned, success, expired, cancelled, verification_required
         self.qr_code_url = None
         self.qr_content = None
@@ -478,12 +479,12 @@ class QRLoginManager:
                 logger.error("获取登录参数时连接错误")
                 raise
     
-    async def generate_qr_code(self) -> Dict[str, Any]:
+    async def generate_qr_code(self, user_id: Optional[int] = None) -> Dict[str, Any]:
         """生成二维码"""
         try:
             # 创建新的会话
             session_id = str(uuid.uuid4())
-            session = QRLoginSession(session_id)
+            session = QRLoginSession(session_id, user_id=user_id)
 
             # 1. 获取m_h5_tk
             await self._get_mh5tk(session)
@@ -689,8 +690,13 @@ class QRLoginManager:
             if session_id in self.sessions:
                 self.sessions[session_id].status = 'expired'
     
+    def get_session_owner(self, session_id: str) -> Optional[int]:
+        """获取会话归属用户ID"""
+        session = self.sessions.get(session_id)
+        return session.user_id if session is not None else None
+
     def get_session_status(self, session_id: str) -> Dict[str, Any]:
-        """获取会话状态"""
+        """获取会话状态（不返回明文 Cookie，Cookie 仅由服务端内部经 get_session_cookies 读取）"""
         session = self.sessions.get(session_id)
         if not session:
             return {'status': 'not_found'}
@@ -702,16 +708,15 @@ class QRLoginManager:
             'status': session.status,
             'session_id': session_id
         }
-        logger.info(f"获取会话状态: {result}")
+        logger.debug(f"获取扫码会话状态: session_id={session_id}, status={session.status}")
         # 如果需要验证，返回验证URL
         if session.status == 'verification_required':
             result['verification_url'] = session.verification_url
             result['screenshot_path'] = session.screenshot_path
             result['message'] = '账号被风控，需要扫码验证' if session.screenshot_path else '账号被风控，正在准备验证二维码'
 
-        # 如果登录成功，返回Cookie信息
-        if session.status == 'success' and session.cookies and session.unb:
-            result['cookies'] = self._cookie_marshal(session.cookies)
+        # 如果登录成功，仅返回非敏感标识，不直接向客户端/日志回传明文 Cookie
+        if session.status == 'success' and session.unb:
             result['unb'] = session.unb
 
         return result

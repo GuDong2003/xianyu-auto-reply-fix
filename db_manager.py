@@ -2746,9 +2746,10 @@ Cookie数量: {cookie_count}
             try:
                 cursor = self.conn.cursor()
                 
-                # 检查记录是否存在
-                self._execute_sql(cursor, "SELECT id FROM cookies WHERE id = ?", (cookie_id,))
-                exists = cursor.fetchone() is not None
+                # 检查记录是否存在及其归属
+                self._execute_sql(cursor, "SELECT user_id FROM cookies WHERE id = ?", (cookie_id,))
+                existing_row = cursor.fetchone()
+                exists = existing_row is not None
                 
                 if not exists:
                     # 记录不存在，需要创建新记录
@@ -2789,7 +2790,11 @@ Cookie数量: {cookie_count}
                     logger.info(f"创建新账号 {cookie_id} 并保存信息成功: {insert_fields}")
                     return True
                 else:
-                    # 记录存在，执行更新
+                    # 记录存在时若显式传入了 user_id，必须校验归属，防止跨用户覆盖
+                    if user_id is not None and existing_row[0] != user_id:
+                        logger.warning(f"拒绝跨用户更新账号 {cookie_id} 信息: owner={existing_row[0]}, caller={user_id}")
+                        return False
+
                     # 构建动态SQL更新语句
                     update_fields = []
                     params = []
@@ -2815,9 +2820,15 @@ Cookie数量: {cookie_count}
                         return False
                     
                     params.append(cookie_id)
-                    sql = f"UPDATE cookies SET {', '.join(update_fields)} WHERE id = ?"
+                    if user_id is not None:
+                        params.append(user_id)
+                        sql = f"UPDATE cookies SET {', '.join(update_fields)} WHERE id = ? AND user_id = ?"
+                    else:
+                        sql = f"UPDATE cookies SET {', '.join(update_fields)} WHERE id = ?"
                     
                     self._execute_sql(cursor, sql, tuple(params))
+                    if cursor.rowcount <= 0:
+                        return False
                     self.conn.commit()
                     logger.info(f"更新账号 {cookie_id} 信息成功: {update_fields}")
                     return True
@@ -3129,48 +3140,68 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return None
 
-    def update_comment_template(self, template_id: int, name: str = None, content: str = None, is_active: bool = None) -> bool:
-        """更新好评模板"""
+    def update_comment_template(
+        self,
+        template_id: int,
+        name: str = None,
+        content: str = None,
+        is_active: bool = None,
+        cookie_id: str = None,
+    ) -> bool:
+        """更新好评模板（传入 cookie_id 时强制校验模板归属）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                
+
                 # 获取模板所属的cookie_id
-                self._execute_sql(cursor, "SELECT cookie_id FROM comment_templates WHERE id = ?", (template_id,))
+                if cookie_id is not None:
+                    self._execute_sql(
+                        cursor,
+                        "SELECT cookie_id FROM comment_templates WHERE id = ? AND cookie_id = ?",
+                        (template_id, cookie_id),
+                    )
+                else:
+                    self._execute_sql(cursor, "SELECT cookie_id FROM comment_templates WHERE id = ?", (template_id,))
                 result = cursor.fetchone()
                 if not result:
-                    logger.warning(f"好评模板不存在: id={template_id}")
+                    logger.warning(f"好评模板不存在或不属于指定账号: id={template_id}, cookie_id={cookie_id}")
                     return False
-                cookie_id = result[0]
-                
+                owner_cookie_id = result[0]
+
                 # 如果设置为激活状态，先将其他模板设为非激活
                 if is_active:
-                    self._execute_sql(cursor, "UPDATE comment_templates SET is_active = 0 WHERE cookie_id = ?", (cookie_id,))
-                
+                    self._execute_sql(cursor, "UPDATE comment_templates SET is_active = 0 WHERE cookie_id = ?", (owner_cookie_id,))
+
                 # 构建动态更新语句
                 update_fields = []
                 params = []
-                
+
                 if name is not None:
                     update_fields.append("name = ?")
                     params.append(name)
-                
+
                 if content is not None:
                     update_fields.append("content = ?")
                     params.append(content)
-                
+
                 if is_active is not None:
                     update_fields.append("is_active = ?")
                     params.append(int(is_active))
-                
+
                 if not update_fields:
                     return True
-                
+
                 update_fields.append("updated_at = CURRENT_TIMESTAMP")
                 params.append(template_id)
-                
-                sql = f"UPDATE comment_templates SET {', '.join(update_fields)} WHERE id = ?"
+
+                if cookie_id is not None:
+                    params.append(cookie_id)
+                    sql = f"UPDATE comment_templates SET {', '.join(update_fields)} WHERE id = ? AND cookie_id = ?"
+                else:
+                    sql = f"UPDATE comment_templates SET {', '.join(update_fields)} WHERE id = ?"
                 self._execute_sql(cursor, sql, tuple(params))
+                if cursor.rowcount <= 0:
+                    return False
                 self.conn.commit()
                 logger.info(f"更新好评模板成功: id={template_id}")
                 return True
@@ -3179,12 +3210,21 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return False
 
-    def delete_comment_template(self, template_id: int) -> bool:
-        """删除好评模板"""
+    def delete_comment_template(self, template_id: int, cookie_id: str = None) -> bool:
+        """删除好评模板（传入 cookie_id 时强制校验模板归属）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
-                self._execute_sql(cursor, "DELETE FROM comment_templates WHERE id = ?", (template_id,))
+                if cookie_id is not None:
+                    self._execute_sql(
+                        cursor,
+                        "DELETE FROM comment_templates WHERE id = ? AND cookie_id = ?",
+                        (template_id, cookie_id),
+                    )
+                    if cursor.rowcount <= 0:
+                        return False
+                else:
+                    self._execute_sql(cursor, "DELETE FROM comment_templates WHERE id = ?", (template_id,))
                 self.conn.commit()
                 logger.info(f"删除好评模板成功: id={template_id}")
                 return True

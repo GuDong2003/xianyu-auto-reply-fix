@@ -12,8 +12,8 @@ import uuid
 RUNTIME_PROBE = '''
 from utils.node_runtime import configure_playwright_node
 configure_playwright_node()
-import execjs
-assert execjs.eval('1 + 1') == 2
+from utils.xianyu_utils import generate_sign
+assert len(generate_sign('1700000000000', 'tok', '{}')) == 32
 from playwright.sync_api import sync_playwright
 with sync_playwright() as playwright:
     browser = playwright.chromium.launch(headless=True, args=['--no-sandbox'])
@@ -70,7 +70,7 @@ def smoke(image, timeout=120):
         'run', '--rm', '--network', 'none', '--entrypoint', 'python', image,
         '-c', RUNTIME_PROBE, timeout=120,
     )
-    print('Node security check, PyExecJS and Playwright Chromium passed', flush=True)
+    print('Node security check, pure-Python signing and Playwright Chromium passed', flush=True)
     name = f'xianyu-smoke-{uuid.uuid4().hex[:12]}'
     environment = dict(os.environ)
     environment.update({

@@ -1499,6 +1499,12 @@ async def start_scheduled_task_checker():
         logger.info("自动求小红花任务已启动")
     except Exception as exc:
         logger.error(f"自动求小红花任务启动失败: {exc}")
+    try:
+        from utils.slider_debug_cleanup import slider_debug_cleanup_loop
+        asyncio.create_task(slider_debug_cleanup_loop())
+        logger.info("滑块调试快照定期清理任务已启动")
+    except Exception as exc:
+        logger.error(f"滑块调试快照定期清理任务启动失败: {exc}")
 
 
 # 添加请求日志中间件

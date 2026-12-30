@@ -852,4 +852,5 @@ test_php_stats.py
 !tests/test_slider_handler_close.py
 !tests/test_static_assets.py
 !tests/test_item_publisher_local_images.py
+!tests/test_slider_debug_cleanup.py
 !docs/maintenance-progress.md

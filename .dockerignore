@@ -361,3 +361,11 @@ ENV/
 # order_status_handler.py - 保留，是核心订单处理模块
 php/
 # simple_stats_server.py - 保留，是可选的统计服务器
+
+# 浏览器持久化登录态、登录二维码、热更新备份与轮转日志（避免打包进镜像）
+browser_data/
+qr_screenshots/
+update_backup/
+.playwright-browsers/
+.agent-cache/
+*.log.*

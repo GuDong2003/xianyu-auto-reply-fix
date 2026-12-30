@@ -11601,7 +11601,7 @@ class XianyuLive:
         try:
             import aiohttp
 
-            logger.info(f"📱 QQ通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 QQ通知 - 开始处理配置(已配置字段: {sorted(config_data.keys()) if isinstance(config_data, dict) else []})")
 
             # 解析配置（QQ号码）
             qq_number = config_data.get('qq_number') or config_data.get('config', '')
@@ -11721,13 +11721,13 @@ class XianyuLive:
             import hashlib
             import base64
 
-            logger.info(f"📱 飞书通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 飞书通知 - 开始处理通知配置(字段数: {len(config_data) if isinstance(config_data, dict) else 0})")
 
             # 解析配置
             webhook_url = config_data.get('webhook_url', '')
             secret = config_data.get('secret', '')
 
-            logger.info(f"📱 飞书通知 - Webhook URL: {webhook_url[:50]}...")
+            logger.info(f"📱 飞书通知 - Webhook: {self._sanitize_api_url_for_log(webhook_url) if webhook_url else '未设置'}")
             logger.info(f"📱 飞书通知 - 是否有签名密钥: {'是' if secret else '否'}")
 
             if not webhook_url:
@@ -11799,7 +11799,7 @@ class XianyuLive:
             import json
             from urllib.parse import quote
 
-            logger.info(f"📱 Bark通知 - 开始处理配置数据: {config_data}")
+            logger.info(f"📱 Bark通知 - 开始处理通知配置(字段数: {len(config_data) if isinstance(config_data, dict) else 0})")
 
             # 解析配置
             server_url = config_data.get('server_url', 'https://api.day.app').rstrip('/')
@@ -11810,8 +11810,8 @@ class XianyuLive:
             group = config_data.get('group', 'xianyu')
             url = config_data.get('url', '')
 
-            logger.info(f"📱 Bark通知 - 服务器: {server_url}")
-            logger.info(f"📱 Bark通知 - 设备密钥: {device_key[:10]}..." if device_key else "📱 Bark通知 - 设备密钥: 未设置")
+            logger.info(f"📱 Bark通知 - 服务器: {self._sanitize_api_url_for_log(server_url)}")
+            logger.info(f"📱 Bark通知 - 设备密钥: {'已设置' if device_key else '未设置'}")
             logger.info(f"📱 Bark通知 - 标题: {title}")
 
             if not device_key:
@@ -15844,12 +15844,10 @@ class XianyuLive:
                     })
 
             await context.add_cookies(cookies)
-            logger.info(f"【{target_cookie_id}】已设置 {len(cookies)} 个扫码Cookie到浏览器")
-
-            # 打印设置的扫码Cookie详情
-            logger.info(f"【{target_cookie_id}】=== 设置到浏览器的扫码Cookie ===")
-            for i, cookie in enumerate(cookies, 1):
-                logger.info(f"【{target_cookie_id}】{i:2d}. {cookie['name']}: {cookie['value'][:50]}{'...' if len(cookie['value']) > 50 else ''}")
+            logger.info(
+                f"【{target_cookie_id}】已设置 {len(cookies)} 个扫码Cookie到浏览器"
+                f"（摘要: {self._summarize_cookie_string(qr_cookies_str)}）"
+            )
 
             # 创建页面
             page = await context.new_page()
@@ -16652,21 +16650,14 @@ class XianyuLive:
             # 打印完整的更新后Cookie（可选择性启用）
             logger.info(f"【{self.cookie_id}】更新后的Cookie摘要: {self._summarize_cookie_string(self.cookies_str)}")
 
-            # 打印主要的Cookie字段详情
+            # 仅记录重要 Cookie 字段的长度与变化标记，不输出明文或长前后缀
             important_cookies = ['_m_h5_tk', '_m_h5_tk_enc', 'cookie2', 't', 'sgcookie', 'unb', 'uc1', 'uc3', 'uc4']
-            logger.info(f"【{self.cookie_id}】重要Cookie字段详情:")
+            logger.info(f"【{self.cookie_id}】重要Cookie字段状态:")
             for cookie_name in important_cookies:
                 if cookie_name in new_cookies_dict:
                     cookie_value = new_cookies_dict[cookie_name]
-                    # 对于敏感信息，只显示前后几位
-                    if len(cookie_value) > 20:
-                        display_value = f"{cookie_value[:8]}...{cookie_value[-8:]}"
-                    else:
-                        display_value = cookie_value
-
-                    # 标记是否发生了变化
                     change_mark = " [已变化]" if cookie_name in changed_cookies else " [新增]" if cookie_name in new_cookies else ""
-                    logger.info(f"【{self.cookie_id}】  {cookie_name}: {display_value}{change_mark}")
+                    logger.info(f"【{self.cookie_id}】  {cookie_name}: len={len(cookie_value)}{change_mark}")
 
             # 更新数据库中的Cookie
             await self.update_config_cookies()

@@ -374,7 +374,7 @@ class MultiTenantAccessControlTests(unittest.TestCase):
         # 8) 全局通知模板修改/重置、系统重载缓存、调试接口收口至管理员
         self.assertEqual(
             self.client.put(
-                "/notification-templates/order",
+                "/notification-templates/message",
                 headers=self._hdr(self.alice_token),
                 json={"template": "hacked"},
             ).status_code,
@@ -382,7 +382,7 @@ class MultiTenantAccessControlTests(unittest.TestCase):
         )
         self.assertEqual(
             self.client.post(
-                "/notification-templates/order/reset",
+                "/notification-templates/message/reset",
                 headers=self._hdr(self.alice_token),
             ).status_code,
             403,
@@ -466,6 +466,73 @@ class MultiTenantAccessControlTests(unittest.TestCase):
         register_html = (self.repo_root / "static" / "register.html").read_text(encoding="utf-8")
         self.assertNotIn("alertContainer.innerHTML = alertHtml;", register_html)
         self.assertIn("document.createTextNode(String(message || ''))", register_html)
+
+    def test_sensitive_card_sql_and_notification_logs_are_redacted(self):
+        # 1) 开启 SQL_LOG 时，update_card 与 _log_sql 均不得泄露卡密正文与 API 密钥
+        card_secret = "CARD-SECRET-99887766"
+        api_key_secret = "Bearer SUPER_SECRET_API_TOKEN_XYZ"
+        card_id = self.db.create_card(
+            name="测试卡券",
+            card_type="data",
+            data_content="initial-line",
+            user_id=self.alice["id"],
+        )
+        self.assertIsNotNone(card_id)
+
+        captured_logs = []
+
+        def _capture_info(msg, *args, **kwargs):
+            captured_logs.append(str(msg))
+
+        prev_sql_log = self.db.sql_log_enabled
+        prev_sql_level = self.db.sql_log_level
+        self.db.sql_log_enabled = True
+        self.db.sql_log_level = "INFO"
+        try:
+            with mock.patch.object(self.db_module.logger, "info", side_effect=_capture_info):
+                self.assertTrue(
+                    self.db.update_card(
+                        card_id=card_id,
+                        data_content=card_secret,
+                        api_config={"headers": {"Authorization": api_key_secret}},
+                        user_id=self.alice["id"],
+                    )
+                )
+        finally:
+            self.db.sql_log_enabled = prev_sql_log
+            self.db.sql_log_level = prev_sql_level
+
+        joined_db_logs = "\n".join(captured_logs)
+        self.assertNotIn(card_secret, joined_db_logs)
+        self.assertNotIn(api_key_secret, joined_db_logs)
+
+        # 2) 通知测试接口不得向 INFO 日志打印渠道 secret / bot_token / device_key
+        feishu_secret = "FEISHU_HMAC_SECRET_9999"
+        self.db.create_notification_channel(
+            name="飞书测试通道",
+            channel_type="feishu",
+            config='{"webhook_url": "", "secret": "' + feishu_secret + '"}',
+            user_id=self.alice["id"],
+        )
+        server_logs = []
+        with mock.patch.object(self.server.logger, "info", side_effect=lambda m, *a, **k: server_logs.append(str(m))):
+            resp = self.client.post(
+                "/notification-templates/test",
+                headers=self._hdr(self.alice_token),
+                json={"template_type": "message", "template": "hello"},
+            )
+            self.assertEqual(resp.status_code, 400)
+            self.assertIn("未配置webhook_url", resp.text)
+        self.assertTrue(server_logs)
+        self.assertNotIn(feishu_secret, "\n".join(server_logs))
+
+        # 3) 源码回归：不得再存在 Cookie 前50字符或明文 _m_h5_tk 打印
+        xianyu_src = (self.repo_root / "XianyuAutoAsync.py").read_text(encoding="utf-8")
+        self.assertNotIn("cookie['value'][:50]", xianyu_src)
+        self.assertNotIn("display_value = f\"{cookie_value[:8]}...{cookie_value[-8:]}\"", xianyu_src)
+        for rel in ("secure_confirm_decrypted.py", "secure_freeshipping_decrypted.py"):
+            content = (self.repo_root / rel).read_text(encoding="utf-8")
+            self.assertNotIn('logger.info(f"使用cookies中的_m_h5_tk token: {token}")', content)
 
 
 if __name__ == "__main__":

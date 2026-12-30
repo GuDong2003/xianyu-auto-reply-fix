@@ -8811,11 +8811,13 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
         if data.template_type not in SUPPORTED_NOTIFICATION_TEMPLATE_TYPES:
             raise HTTPException(status_code=400, detail='无效的模板类型')
 
-        # 获取所有已启用的通知渠道
+        # 获取所有已启用的通知渠道（不记录渠道 config 里的密钥/Token）
         channels = db_manager.get_notification_channels(current_user['user_id'])
-        logger.info(f"获取到的通知渠道: {channels}")
         enabled_channels = [c for c in channels if c.get('enabled', False)]
-        logger.info(f"已启用的通知渠道: {enabled_channels}")
+        logger.info(
+            f"测试通知渠道统计: total={len(channels)}, enabled={len(enabled_channels)}, "
+            f"types={[c.get('type') for c in enabled_channels]}"
+        )
 
         if not enabled_channels:
             raise HTTPException(status_code=400, detail='没有已启用的通知渠道，请先在「通知渠道」页面配置')
@@ -8892,18 +8894,17 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
             channel_type = channel.get('type', '')
             channel_name = channel.get('name', channel_type)
             config_str = channel.get('config', '{}')
-            logger.info(f"处理通知渠道: name={channel_name}, type={channel_type}, config={config_str}")
+            logger.info(f"处理测试通知渠道: name={channel_name}, type={channel_type}")
 
             try:
                 import json
                 config_data = json.loads(config_str) if isinstance(config_str, str) else config_str
-                logger.info(f"解析后的配置: {config_data}")
 
                 # 根据渠道类型发送通知
                 if channel_type == 'feishu' or channel_type == 'lark':
                     webhook_url = config_data.get('webhook_url', '')
                     secret = config_data.get('secret', '')
-                    logger.info(f"飞书渠道配置: webhook_url={webhook_url}, has_secret={bool(secret)}")
+                    logger.info(f"飞书渠道测试: has_webhook={bool(webhook_url)}, has_secret={bool(secret)}")
                     if webhook_url:
                         import hmac
                         import hashlib
@@ -8935,7 +8936,7 @@ async def test_notification_template(data: TestNotificationIn, current_user: Dic
                         if sign:
                             payload["sign"] = sign
 
-                        logger.info(f"发送飞书通知: {payload}")
+                        logger.info(f"发送飞书测试通知: channel={channel_name}, signed={bool(sign)}")
                         timeout = aiohttp.ClientTimeout(total=10)
                         async with aiohttp.ClientSession(timeout=timeout) as session:
                             async with session.post(webhook_url, json=payload) as resp:

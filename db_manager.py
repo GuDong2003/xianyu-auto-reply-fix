@@ -2424,7 +2424,26 @@ Cookie数量: {cookie_count}
         # 格式化SQL（移除多余空白）
         formatted_sql = ' '.join(sql.split())
         sql_lower = formatted_sql.lower()
-        sensitive_keywords = ('password', 'proxy_pass', 'smtp_password', 'admin_password_hash')
+        sensitive_keywords = (
+            'password',
+            'proxy_pass',
+            'smtp_password',
+            'admin_password_hash',
+            'api_key',
+            'api_config',
+            'data_content',
+            'reserved_content',
+            'text_content',
+            'token',
+            'secret',
+            'cookies',
+            'cards',
+            'notification_channels',
+            'ai_reply_settings',
+            'ai_config_presets',
+            'external_api_tokens',
+            'system_settings',
+        )
         contains_sensitive = any(keyword in sql_lower for keyword in sensitive_keywords)
 
         # 格式化参数
@@ -5645,8 +5664,6 @@ Cookie数量: {cookie_count}
                 else:
                     sql = f"UPDATE cards SET {', '.join(update_fields)} WHERE id = ?"
 
-                logger.info(f"[DEBUG DB] 执行SQL: {sql}")
-                logger.info(f"[DEBUG DB] 参数: {params}")
                 self._execute_sql(cursor, sql, params)
 
                 if cursor.rowcount > 0:

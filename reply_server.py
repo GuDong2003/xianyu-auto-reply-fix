@@ -11678,6 +11678,7 @@ class ProductMaterialRequest(BaseModel):
     condition: Optional[str] = "全新"
     remark: Optional[str] = None
     sku_config: Optional[Dict[str, Any]] = None
+    quantity: Optional[int] = None
 
 
 class ProductMaterialUpdateRequest(BaseModel):
@@ -11694,6 +11695,7 @@ class ProductMaterialUpdateRequest(BaseModel):
     condition: Optional[str] = None
     remark: Optional[str] = None
     sku_config: Optional[Dict[str, Any]] = None
+    quantity: Optional[int] = None
 
 
 class ProductBatchPublishRequest(BaseModel):
@@ -11715,6 +11717,7 @@ class ProductSinglePublishRequest(BaseModel):
     brand: Optional[str] = None
     condition: Optional[str] = "全新"
     sku_config: Optional[Dict[str, Any]] = None
+    quantity: Optional[int] = None
 
 
 def _parse_optional_non_negative_float(value: Any, field_label: str) -> Optional[float]:
@@ -11732,6 +11735,30 @@ def _parse_optional_non_negative_float(value: Any, field_label: str) -> Optional
 
     if parsed < 0:
         raise HTTPException(status_code=400, detail=f"{field_label}必须大于等于 0")
+
+    return parsed
+
+
+def _parse_optional_item_quantity(value: Any, field_label: str = "库存数量") -> Optional[int]:
+    from utils.item_publisher import MAX_ITEM_QUANTITY
+
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        raise HTTPException(status_code=400, detail=f"{field_label}必须是 1 到 {MAX_ITEM_QUANTITY} 之间的整数")
+
+    if isinstance(value, int):
+        parsed = value
+    else:
+        raw_value = str(value).strip()
+        if not raw_value:
+            return None
+        if not re.fullmatch(r"[+-]?\d+", raw_value):
+            raise HTTPException(status_code=400, detail=f"{field_label}必须是 1 到 {MAX_ITEM_QUANTITY} 之间的整数")
+        parsed = int(raw_value)
+
+    if parsed < 1 or parsed > MAX_ITEM_QUANTITY:
+        raise HTTPException(status_code=400, detail=f"{field_label}必须在 1 到 {MAX_ITEM_QUANTITY} 之间")
 
     return parsed
 
@@ -11959,6 +11986,10 @@ def _normalize_product_publish_data(data: Dict[str, Any], *, partial: bool = Fal
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
     sku_enabled = bool((normalized.get('sku_config') or {}).get('enabled'))
+    if 'quantity' in data or not partial:
+        normalized['quantity'] = None if sku_enabled else _parse_optional_item_quantity(data.get('quantity'), "库存数量")
+    elif sku_enabled:
+        normalized['quantity'] = None
     if original_price is not None and current_price is None and not sku_enabled:
         raise HTTPException(status_code=400, detail="填写原价时必须同时填写现价")
 
@@ -12039,6 +12070,7 @@ async def _publish_product_to_account(
     can_self_pickup: bool,
     category_hint: Optional[str] = None,
     sku_config: Optional[Dict[str, Any]] = None,
+    quantity: Optional[Any] = None,
     material_id: Optional[int] = None,
     batch_id: Optional[str] = None,
     log_id: Optional[int] = None,
@@ -12102,10 +12134,12 @@ async def _publish_product_to_account(
         else:
             db_manager.update_publish_log(created_log_id, status='publishing')
 
+        normalized_quantity = None if normalized_sku_config else _parse_optional_item_quantity(quantity, "库存数量")
+
         logger.info(
             f"{user_prefix} 开始发布商品: cookie_id={cleaned_account_id}, "
             f"title={cleaned_title}, images={len(image_payloads)}, delivery_choice={delivery_choice}, "
-            f"multi_sku={bool(normalized_sku_config)}"
+            f"multi_sku={bool(normalized_sku_config)}, quantity={normalized_quantity if normalized_quantity is not None else 'auto'}"
         )
 
         current_stage = "初始化发布会话"
@@ -12126,6 +12160,7 @@ async def _publish_product_to_account(
                     can_self_pickup=bool(can_self_pickup),
                     category_hint=category_hint,
                     sku_config=normalized_sku_config,
+                    quantity=normalized_quantity,
                 )
                 latest_cookies_str = publisher.cookies_str
                 published_item_id = publisher.extract_published_item_id(publish_result)
@@ -12134,7 +12169,7 @@ async def _publish_product_to_account(
                 # 确认是否已发布成功，避免把前置步骤（传图/取类目）断网误判成发布成功。
                 if not _is_network_publish_error(publish_exc):
                     raise
-                if publisher.current_step != "提交商品发布":
+                if publisher.current_step not in ("提交商品发布", "降级单库存重试发布"):
                     raise
                 from publish_reconcile_task import reconcile_publish_log_after_submit_network_error
                 latest_cookies_str = publisher.cookies_str or cookies_str
@@ -12151,6 +12186,8 @@ async def _publish_product_to_account(
                 error_message = publisher.extract_error_message(publish_result)
                 if publisher.is_category_path_error(publish_result):
                     error_message = publisher.build_category_path_error_message(publish_result)
+                elif publisher.is_multi_inventory_error(publish_result):
+                    error_message = publisher.build_multi_inventory_error_message(publish_result)
                 if created_log_id:
                     db_manager.update_publish_log(
                         created_log_id,
@@ -12250,11 +12287,23 @@ async def _publish_product_to_account(
                 )
 
         sync_success = bool(sync_result.get('success'))
+        quantity_fallback = (
+            publish_result.get('_quantity_fallback')
+            if isinstance(publish_result, dict)
+            else None
+        )
+        effective_quantity = (
+            publish_result.get('_effective_quantity')
+            if isinstance(publish_result, dict)
+            else normalized_quantity
+        )
         success_message = "商品发布成功"
         if sync_success:
             success_message = "商品发布成功，已同步到商品管理"
         elif sync_result.get('message'):
             success_message = f"商品发布成功，{sync_result['message']}"
+        if quantity_fallback:
+            success_message = f"{success_message}（当前账号暂不支持多库存，已自动按单库存 1 发布）"
 
         logger.info(
             f"{user_prefix} 商品发布完成: cookie_id={cleaned_account_id}, "
@@ -12268,6 +12317,8 @@ async def _publish_product_to_account(
             "item_url": item_url,
             "log_id": created_log_id,
             "batch_id": batch_id,
+            "quantity": effective_quantity,
+            "quantity_fallback": quantity_fallback,
             "publish_result": publish_result,
             "sync_result": sync_result,
         }
@@ -12510,6 +12561,7 @@ class _AccountPublishWorker:
                 can_self_pickup=bool(material.get('can_self_pickup')),
                 category_hint=material.get('category'),
                 sku_config=material.get('sku_config'),
+                quantity=material.get('quantity'),
                 material_id=material.get('id'),
                 batch_id=batch_id,
                 log_id=log_id,
@@ -12899,6 +12951,7 @@ async def publish_product_json(
         "brand": request.brand,
         "condition": request.condition,
         "sku_config": request.sku_config,
+        "quantity": request.quantity,
     }, partial=False)
     return await _publish_product_to_account(
         current_user=current_user,
@@ -12913,6 +12966,7 @@ async def publish_product_json(
         can_self_pickup=bool(data.get('can_self_pickup')),
         category_hint=data.get('category'),
         sku_config=data.get('sku_config'),
+        quantity=data.get('quantity'),
     )
 
 
@@ -12995,6 +13049,7 @@ async def publish_item(
     post_price: str = Form(default=""),
     can_self_pickup: str = Form(default="false"),
     sku_config: str = Form(default=""),
+    quantity: str = Form(default=""),
     images: List[UploadFile] = File(...),
     current_user: Dict[str, Any] = Depends(require_user_or_external_scope('products:publish')),
 ):
@@ -13026,6 +13081,7 @@ async def publish_item(
         can_self_pickup=_parse_form_bool(can_self_pickup),
         category_hint=category,
         sku_config=sku_config,
+        quantity=quantity,
     )
 
 

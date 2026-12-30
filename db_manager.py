@@ -5083,17 +5083,17 @@ Cookie数量: {cookie_count}
                 return False
 
     def generate_verification_code(self) -> str:
-        """生成6位数字验证码"""
-        return ''.join(random.choices(string.digits, k=6))
+        """生成6位密码学安全数字验证码"""
+        return ''.join(secrets.choice(string.digits) for _ in range(6))
 
     def generate_captcha(self) -> Tuple[str, str]:
         """生成图形验证码
         返回: (验证码文本, base64编码的图片)
         """
         try:
-            # 生成4位随机验证码（数字+字母）
+            # 生成4位密码学安全随机验证码（数字+字母）
             chars = string.ascii_uppercase + string.digits
-            captcha_text = ''.join(random.choices(chars, k=4))
+            captcha_text = ''.join(secrets.choice(chars) for _ in range(4))
 
             # 创建图片
             width, height = 120, 40
@@ -5149,7 +5149,7 @@ Cookie数量: {cookie_count}
         except Exception as e:
             logger.error(f"生成图形验证码失败: {e}")
             # 返回简单的文本验证码作为备用
-            simple_code = ''.join(random.choices(string.digits, k=4))
+            simple_code = ''.join(secrets.choice(string.digits) for _ in range(4))
             return simple_code, ""
 
     def save_captcha(self, session_id: str, captcha_text: str, expires_minutes: int = 5) -> bool:
@@ -5176,29 +5176,34 @@ Cookie数量: {cookie_count}
                 return False
 
     def verify_captcha(self, session_id: str, user_input: str) -> bool:
-        """验证图形验证码"""
+        """验证图形验证码（无论成功与否单次消费，防止在线爆破同一验证码）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 current_time = time.time()
 
-                # 查找有效的验证码
+                # 查找该会话最新有效验证码
                 cursor.execute('''
-                SELECT id FROM captcha_codes
-                WHERE session_id = ? AND code = ? AND expires_at > ?
+                SELECT id, code FROM captcha_codes
+                WHERE session_id = ? AND expires_at > ?
                 ORDER BY created_at DESC LIMIT 1
-                ''', (session_id, user_input.upper(), current_time))
+                ''', (session_id, current_time))
 
                 row = cursor.fetchone()
-                if row:
-                    # 删除已使用的验证码
-                    cursor.execute('DELETE FROM captcha_codes WHERE id = ?', (row[0],))
-                    self.conn.commit()
+                if not row:
+                    logger.warning(f"图形验证码不存在或已过期: {session_id}")
+                    return False
+
+                code_id, expected_code = row[0], str(row[1] or '')
+                matched = hmac.compare_digest(str(user_input or '').strip().upper(), expected_code.upper())
+                # 无论匹配与否均立即作废该会话当前验证码，防止暴力猜测
+                cursor.execute('DELETE FROM captcha_codes WHERE session_id = ?', (session_id,))
+                self.conn.commit()
+                if matched:
                     logger.debug(f"图形验证码验证成功: {session_id}")
                     return True
-                else:
-                    logger.warning(f"图形验证码验证失败: {session_id} - {user_input}")
-                    return False
+                logger.warning(f"图形验证码验证失败（已作废需刷新）: {session_id}")
+                return False
             except Exception as e:
                 logger.error(f"验证图形验证码失败: {e}")
                 return False
@@ -5216,6 +5221,8 @@ Cookie数量: {cookie_count}
                 ''', (email, code, code_type, expires_at))
 
                 self.conn.commit()
+                if hasattr(self, '_email_code_failed_attempts'):
+                    self._email_code_failed_attempts.pop((email.strip().lower(), code_type), None)
                 logger.info(f"保存验证码成功: {email} ({code_type})")
                 return True
             except Exception as e:
@@ -5223,32 +5230,51 @@ Cookie数量: {cookie_count}
                 self.conn.rollback()
                 return False
 
-    def verify_email_code(self, email: str, code: str, code_type: str = 'register') -> bool:
-        """验证邮箱验证码"""
+    def verify_email_code(self, email: str, code: str, code_type: str = 'register', max_attempts: int = 5) -> bool:
+        """验证邮箱验证码（增加连续失败次数上限，超过上限立即作废当前活跃验证码）"""
         with self.lock:
             try:
                 cursor = self.conn.cursor()
                 current_time = time.time()
+                attempt_key = (str(email or '').strip().lower(), str(code_type or 'register'))
+                if not hasattr(self, '_email_code_failed_attempts'):
+                    self._email_code_failed_attempts = {}
 
-                # 查找有效的验证码
+                # 查找该邮箱最新未使用的有效验证码
                 cursor.execute('''
-                SELECT id FROM email_verifications
-                WHERE email = ? AND code = ? AND type = ? AND expires_at > ? AND used = FALSE
-                ORDER BY created_at DESC LIMIT 1
-                ''', (email, code, code_type, current_time))
+                SELECT id, code FROM email_verifications
+                WHERE email = ? AND type = ? AND expires_at > ? AND used = FALSE
+                ORDER BY created_at DESC, id DESC LIMIT 1
+                ''', (email, code_type, current_time))
 
                 row = cursor.fetchone()
-                if row:
-                    # 标记验证码为已使用
+                if row and hmac.compare_digest(str(code or '').strip(), str(row[1] or '').strip()):
                     cursor.execute('''
                     UPDATE email_verifications SET used = TRUE WHERE id = ?
                     ''', (row[0],))
                     self.conn.commit()
+                    self._email_code_failed_attempts.pop(attempt_key, None)
                     logger.info(f"验证码验证成功: {email} ({code_type})")
                     return True
-                else:
-                    logger.warning(f"验证码验证失败: {email} - {code} ({code_type})")
-                    return False
+
+                # 记录失败次数，达到上限后作废该邮箱同类型未使用的活跃验证码
+                if row:
+                    if len(self._email_code_failed_attempts) > 10000:
+                        self._email_code_failed_attempts.clear()
+                    failures = self._email_code_failed_attempts.get(attempt_key, 0) + 1
+                    self._email_code_failed_attempts[attempt_key] = failures
+                    if failures >= max(1, int(max_attempts)):
+                        cursor.execute('''
+                        UPDATE email_verifications SET used = TRUE
+                        WHERE email = ? AND type = ? AND used = FALSE
+                        ''', (email, code_type))
+                        self.conn.commit()
+                        self._email_code_failed_attempts.pop(attempt_key, None)
+                        logger.warning(f"邮箱验证码连续失败达到上限({failures}次)，已自动作废: {email} ({code_type})")
+                        return False
+
+                logger.warning(f"验证码验证失败: {email} ({code_type})")
+                return False
             except Exception as e:
                 logger.error(f"验证邮箱验证码失败: {e}")
                 return False

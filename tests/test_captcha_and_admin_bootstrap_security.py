@@ -258,6 +258,7 @@ class CaptchaAndAdminBootstrapSecurityTests(unittest.TestCase):
             return fake_now[0]
 
         with (
+            mock.patch.dict(os.environ, {'TRUSTED_PROXIES': 'testclient'}, clear=False),
             mock.patch.object(self.server, 'CAPTCHA_GENERATE_MAX_REQUESTS_PER_IP', 3),
             mock.patch.object(self.server, 'CAPTCHA_GENERATE_WINDOW_SECONDS', 60),
             mock.patch.object(self.server.time, 'time', side_effect=get_now),
@@ -288,6 +289,7 @@ class CaptchaAndAdminBootstrapSecurityTests(unittest.TestCase):
             return fake_now[0]
 
         with (
+            mock.patch.dict(os.environ, {'TRUSTED_PROXIES': 'testclient'}, clear=False),
             mock.patch.object(self.server, 'CAPTCHA_MAX_STORAGE_SIZE', 4),
             mock.patch.object(self.server, 'CAPTCHA_GENERATE_MAX_REQUESTS_PER_IP', 10),
             mock.patch.object(self.server.time, 'time', side_effect=get_now),

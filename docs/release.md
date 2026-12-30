@@ -2,7 +2,7 @@
 
 > 返回：[README](../README.md) ｜ 相关：[部署与运行指南](deployment.md) ｜ [配置说明](configuration.md)
 
-当前仓库在 `push` 到 `main` 后先构建镜像，并用临时容器验证 Node、PyExecJS、Playwright Chromium 和默认入口的 `/health`。检查通过后才推送多架构镜像；镜像工作流成功后，再读取该次受测提交的 `static/version.txt`，生成 `update_files.json` 并创建同名 Release。构建或启动验证失败时不创建正式 Release。
+当前仓库在 `push` 到 `main` 后先构建镜像，并用临时容器验证 Node、Playwright Chromium 和默认入口的 `/health`。检查通过后才推送多架构镜像；镜像工作流成功后，再读取该次受测提交的 `static/version.txt`，生成 `update_files.json` 并创建同名 Release。构建或启动验证失败时不创建正式 Release。
 
 ## 自动纳入热更新清单的文件
 

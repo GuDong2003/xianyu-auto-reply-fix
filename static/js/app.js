@@ -22010,32 +22010,38 @@ function createUserCard(user) {
     }
     const isSelf = user.id === currentUserId;
 
+    const rawUsername = String(user.username || '');
+    const safeUsername = escapeHtml(rawUsername);
+    const safeEmail = escapeHtml(user.email || '未设置邮箱');
+    const safeCreatedAt = escapeHtml(formatDateTime(user.created_at));
+    const safeCookieCount = Number(user.cookie_count || 0);
+    const safeCardCount = Number(user.card_count || 0);
+
     col.innerHTML = `
         <div class="card user-card h-100">
             <div class="card-body">
                 <div class="d-flex justify-content-between align-items-start mb-2">
-                    <h6 class="card-title mb-0">${user.username}</h6>
+                    <h6 class="card-title mb-0">${safeUsername}</h6>
                     <span class="badge ${badgeClass}">${badgeText}</span>
                 </div>
                 <p class="card-text text-muted small">
-                    <i class="bi bi-envelope me-1"></i>${user.email || '未设置邮箱'}
+                    <i class="bi bi-envelope me-1"></i>${safeEmail}
                 </p>
                 <p class="card-text text-muted small">
-                    <i class="bi bi-calendar me-1"></i>注册时间：${formatDateTime(user.created_at)}
+                    <i class="bi bi-calendar me-1"></i>注册时间：${safeCreatedAt}
                 </p>
                 <div class="d-flex justify-content-between align-items-center">
                     <small class="text-muted">
-                        Cookie数: ${user.cookie_count || 0} |
-                        卡券数: ${user.card_count || 0}
+                        Cookie数: ${safeCookieCount} |
+                        卡券数: ${safeCardCount}
                     </small>
                     <div class="btn-group btn-group-sm">
                         ${!isSelf ? `
-                            <button class="btn ${isAdmin ? 'btn-warning' : 'btn-outline-success'}"
-                                    onclick="toggleUserAdmin('${user.id}', '${user.username}', ${!isAdmin})"
+                            <button type="button" class="btn ${isAdmin ? 'btn-warning' : 'btn-outline-success'} js-toggle-user-admin"
                                     title="${isAdmin ? '取消管理员权限' : '设置为管理员'}">
                                 <i class="bi ${isAdmin ? 'bi-person-dash' : 'bi-person-check'}"></i>
                             </button>
-                            <button class="btn btn-outline-danger" onclick="deleteUser('${user.id}', '${user.username}')">
+                            <button type="button" class="btn btn-outline-danger js-delete-user" title="删除用户">
                                 <i class="bi bi-trash"></i>
                             </button>
                         ` : `
@@ -22046,6 +22052,17 @@ function createUserCard(user) {
             </div>
         </div>
     `;
+
+    if (!isSelf) {
+        const toggleBtn = col.querySelector('.js-toggle-user-admin');
+        if (toggleBtn) {
+            toggleBtn.addEventListener('click', () => toggleUserAdmin(user.id, rawUsername, !isAdmin));
+        }
+        const deleteBtn = col.querySelector('.js-delete-user');
+        if (deleteBtn) {
+            deleteBtn.addEventListener('click', () => deleteUser(user.id, rawUsername));
+        }
+    }
 
     return col;
 }

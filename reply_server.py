@@ -2833,64 +2833,89 @@ async def send_verification_code(request: SendCodeRequest):
 
 
 # 用户注册接口
+_REGISTER_USERNAME_RE = re.compile(r'^[A-Za-z0-9_-]{3,32}$')
+_REGISTER_EMAIL_RE = re.compile(r'^[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}$')
+
+
 @app.post('/register')
 async def register(request: RegisterRequest):
     from db_manager import db_manager
 
+    username = str(request.username or '').strip()
+    email = str(request.email or '').strip()
+    password = str(request.password or '')
+
     # 检查注册是否开启（同时受环境变量与数据库设置约束）
     registration_enabled = db_manager.get_system_setting('registration_enabled')
     if not is_registration_enabled(registration_enabled):
-        logger.warning(f"【{request.username}】注册失败: 注册功能已关闭")
+        logger.warning(f"【{username}】注册失败: 注册功能已关闭")
         return RegisterResponse(
             success=False,
             message="注册功能已关闭，请联系管理员"
         )
 
+    # 严格校验用户名、邮箱与密码格式，防止在管理界面持久化脚本/HTML 字符
+    if not _REGISTER_USERNAME_RE.fullmatch(username):
+        return RegisterResponse(
+            success=False,
+            message="用户名仅支持 3-32 位字母、数字、下划线或连字符"
+        )
+    if len(email) > 254 or not _REGISTER_EMAIL_RE.fullmatch(email):
+        return RegisterResponse(
+            success=False,
+            message="请输入有效的邮箱地址"
+        )
+    if len(password) < 6:
+        return RegisterResponse(
+            success=False,
+            message="密码长度至少为 6 个字符"
+        )
+
     try:
-        logger.info(f"【{request.username}】尝试注册，邮箱: {request.email}")
+        logger.info(f"【{username}】尝试注册，邮箱: {email}")
 
         # 验证邮箱验证码
-        if not db_manager.verify_email_code(request.email, request.verification_code):
-            logger.warning(f"【{request.username}】注册失败: 验证码错误或已过期")
+        if not db_manager.verify_email_code(email, request.verification_code):
+            logger.warning(f"【{username}】注册失败: 验证码错误或已过期")
             return RegisterResponse(
                 success=False,
                 message="验证码错误或已过期"
             )
 
         # 检查用户名是否已存在
-        existing_user = db_manager.get_user_by_username(request.username)
+        existing_user = db_manager.get_user_by_username(username)
         if existing_user:
-            logger.warning(f"【{request.username}】注册失败: 用户名已存在")
+            logger.warning(f"【{username}】注册失败: 用户名已存在")
             return RegisterResponse(
                 success=False,
                 message="用户名已存在"
             )
 
         # 检查邮箱是否已注册
-        existing_email = db_manager.get_user_by_email(request.email)
+        existing_email = db_manager.get_user_by_email(email)
         if existing_email:
-            logger.warning(f"【{request.username}】注册失败: 邮箱已被注册")
+            logger.warning(f"【{username}】注册失败: 邮箱已被注册")
             return RegisterResponse(
                 success=False,
                 message="该邮箱已被注册"
             )
 
         # 创建用户
-        if db_manager.create_user(request.username, request.email, request.password):
-            logger.info(f"【{request.username}】注册成功")
+        if db_manager.create_user(username, email, password):
+            logger.info(f"【{username}】注册成功")
             return RegisterResponse(
                 success=True,
                 message="注册成功，请登录"
             )
         else:
-            logger.error(f"【{request.username}】注册失败: 数据库操作失败")
+            logger.error(f"【{username}】注册失败: 数据库操作失败")
             return RegisterResponse(
                 success=False,
                 message="注册失败，请稍后重试"
             )
 
     except Exception as e:
-        logger.error(f"【{request.username}】注册异常: {e}")
+        logger.error(f"【{username}】注册异常: {e}")
         return RegisterResponse(
             success=False,
             message="注册失败，请稍后重试"

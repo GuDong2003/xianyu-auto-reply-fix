@@ -415,6 +415,58 @@ class MultiTenantAccessControlTests(unittest.TestCase):
             )
             self.assertEqual(bad_verify.status_code, 400)
 
+    def test_register_rejects_html_or_script_metacharacters_and_user_card_escapes_output(self):
+        self.db.set_system_setting("registration_enabled", "true")
+
+        # 后端 /register 拒绝含 HTML/引号的用户名或邮箱以及过短密码
+        bad_username_resp = self.client.post(
+            "/register",
+            json={
+                "username": "<img src=x>",
+                "email": "safe_user@example.com",
+                "password": "ValidPassword123",
+                "verification_code": "123456",
+            },
+        )
+        self.assertEqual(bad_username_resp.status_code, 200)
+        self.assertFalse(bad_username_resp.json()["success"])
+
+        bad_email_resp = self.client.post(
+            "/register",
+            json={
+                "username": "valid_user_01",
+                "email": "a<b>@example.com",
+                "password": "ValidPassword123",
+                "verification_code": "123456",
+            },
+        )
+        self.assertEqual(bad_email_resp.status_code, 200)
+        self.assertFalse(bad_email_resp.json()["success"])
+
+        short_pwd_resp = self.client.post(
+            "/register",
+            json={
+                "username": "valid_user_02",
+                "email": "valid2@example.com",
+                "password": "123",
+                "verification_code": "123456",
+            },
+        )
+        self.assertEqual(short_pwd_resp.status_code, 200)
+        self.assertFalse(short_pwd_resp.json()["success"])
+
+        # 前端 createUserCard 不再使用内联 onclick 且对 username/email 转义
+        app_js = (self.repo_root / "static" / "js" / "app.js").read_text(encoding="utf-8")
+        self.assertNotIn("onclick=\"toggleUserAdmin('${user.id}', '${user.username}'", app_js)
+        self.assertNotIn("onclick=\"deleteUser('${user.id}', '${user.username}')\"", app_js)
+        self.assertIn("js-toggle-user-admin", app_js)
+        self.assertIn("js-delete-user", app_js)
+
+        # 前端 register.html showAlert 使用 textContent/TextNode 而非直接插值 innerHTML
+        register_html = (self.repo_root / "static" / "register.html").read_text(encoding="utf-8")
+        self.assertNotIn("alertContainer.innerHTML = alertHtml;", register_html)
+        self.assertIn("document.createTextNode(String(message || ''))", register_html)
+
 
 if __name__ == "__main__":
     unittest.main()
